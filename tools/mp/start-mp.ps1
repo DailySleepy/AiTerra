@@ -4,6 +4,8 @@
 # Quick start (PowerShell, from anywhere):
 #   & "<ModSources>\AiTerra\tools\mp\start-mp.ps1"                      server + 2 AI clients, new world "AiTerraWorld"
 #   & "<ModSources>\AiTerra\tools\mp\start-mp.ps1" -Human               ... plus a window for you (AI off in that window)
+#   & "<ModSources>\AiTerra\tools\mp\start-mp.ps1" -World "D:\...\Worlds\My.wld" -Human -HumanPlayer "D:\...\Players\Me.plr"
+#                                                                        use an existing world file in place + your own character
 #   & "<ModSources>\AiTerra\tools\mp\start-mp.ps1" -Status              who is running, HTTP ports
 #   & "<ModSources>\AiTerra\tools\mp\start-mp.ps1" -Save                save the world now
 #   & "<ModSources>\AiTerra\tools\mp\start-mp.ps1" -Stop                save the world, AI clients save + quit, stop the server
@@ -13,13 +15,17 @@
 #     files. The mods enabled in -SourceDir (your normal tModLoader folder) are copied into each one, with AiTerra enabled.
 #   - AI client k listens on HTTP port HttpBase+k-1 (17878, 17879, ...) via AITERRA_HTTP_PORT, has "AI client" (AiClient)
 #     switched on, and joins the server automatically. Its character file is <Root>\AIk\Players\ai<k>.plr; if it does not
-#     exist the mod creates a new classic character named after -AiNames (AITERRA_NEW_PLAYER).
+#     exist the mod creates a new classic character named after -AiNames (AITERRA_NEW_PLAYER). Pass -AiPlayers with
+#     full .plr paths (index-aligned with -AiNames) to make an AI use an existing character instead; that file is then
+#     used in place and its own progress is what gets saved.
 #   - Your window (-Human) has AiClient off. It uses -HumanPlayer (path to one of your .plr files) or creates -HumanName.
 #   - AI windows are muted (sound/music/ambient 0) unless -KeepSound.
 #   - The mod's old TCP bot bridge stays off (it only opens when AITERRA_BOT_PORT is set); pass -BotBase 7781 to open it
 #     on 7781, 7782, ... for each client.
 #   - The server creates the world if <Root>\Server\Worlds\<World>.wld is missing (size/difficulty/seed below), saves it
 #     every 10 minutes while someone is online, and on -Save / -Stop.
+#   - -World may also be a full path to an existing .wld (with a path separator or a .wld suffix). Then that file is
+#     used in place: nothing is copied into <Root>\Server\Worlds, and the server saves/backs up right next to it.
 param(
 	[switch]$Stop,
 	[switch]$Save,
@@ -34,6 +40,8 @@ param(
 	[string]$Seed = "",                  # new world only
 	[ValidateRange(1, 4)][int]$AiCount = 2,
 	[string[]]$AiNames = @("AI-1", "AI-2", "AI-3", "AI-4"),
+	[string[]]$AiPlayers = @(),          # optional: per-AI path to an existing .plr (index-aligned with AiNames).
+	                                     # empty entry = <Root>\AIk\Players\ai<k>.plr, created if missing
 	[switch]$Human,
 	[string]$HumanName = "Player",
 	[string]$HumanPlayer = "",           # full path of an existing .plr to play with (e.g. from <SourceDir>\Players)
@@ -109,9 +117,11 @@ if ($Status) {
 if ($Save) { SaveWorld | Out-Host; return }
 if ($Stop) {
 	$last = ReadLast
-	$human = MpProcs | Where-Object { $_.CommandLine -like "*$(Join-Path $Root 'Human')*" } | Select-Object -First 1
-	if ($human -and -not $Force) {
-		"your own window (pid $($human.ProcessId)) is still open: save & quit in that window first, then run -Stop again."
+	# NOTE: do not name this $human - PowerShell variable names are case-insensitive, so it would
+	# collide with the [switch]$Human parameter above and throw "cannot convert Win32_Process to SwitchParameter".
+	$humanWin = MpProcs | Where-Object { $_.CommandLine -like "*$(Join-Path $Root 'Human')*" } | Select-Object -First 1
+	if ($humanWin -and -not $Force) {
+		"your own window (pid $($humanWin.ProcessId)) is still open: save & quit in that window first, then run -Stop again."
 		"(-Stop -Force kills it WITHOUT saving your character)"
 		return
 	}
@@ -188,16 +198,29 @@ function PrepareDir($dir, [bool]$aiClient, [bool]$mute) {
 
 # 1. server
 PrepareDir $srv $false $true
-$wld = Join-Path $srv "Worlds\$World.wld"
+# -World accepts either a plain world name (<Root>\Server\Worlds\<name>.wld, created if missing; the
+# .wld suffix is optional) or a path to an existing .wld. A path must contain a separator and the file
+# is used IN PLACE: nothing is copied into the MP folder, the world and its .twld stay where they are.
+$wldFromPath = $World -match '[\\/]'
+if ($wldFromPath) {
+	$wld = if ($World -match '\.wld$') { [IO.Path]::GetFullPath($World) } else { [IO.Path]::GetFullPath("$World.wld") }
+	if (-not (Test-Path $wld)) { throw "world file not found: $wld" }
+	if (-not (Test-Path ([IO.Path]::ChangeExtension($wld, '.twld')))) { "WARNING: no .twld next to $wld - modded world data may be missing" }
+	"using existing world in place: $wld"
+} else {
+	$worldBase = if ($World -match '\.wld$') { $World.Substring(0, $World.Length - 4) } else { $World }
+	$wld = Join-Path $srv "Worlds\$worldBase.wld"
+}
+$wldName = [IO.Path]::GetFileNameWithoutExtension($wld)
 $sargs = @("tModLoader.dll", "-server", $marker, "1", "-tmlsavedirectory", "`"$srv`"", "-world", "`"$wld`"", "-port", "$ServerPort", "-players", "8", "-noupnp")
-if (-not (Test-Path $wld)) {
+if (-not $wldFromPath -and -not (Test-Path $wld)) {
 	# the dedicated server ignores -difficulty on the command line; it is only read from a config file
 	$cfg = Join-Path $srv "serverconfig-create.txt"
-	$lines = "world=$wld`r`nautocreate=$WorldSize`r`nworldname=$World`r`ndifficulty=$Difficulty`r`n"
+	$lines = "world=$wld`r`nautocreate=$WorldSize`r`nworldname=$wldName`r`ndifficulty=$Difficulty`r`n"
 	if ($Seed) { $lines += "seed=$Seed`r`n" }
 	[IO.File]::WriteAllText($cfg, $lines, $utf8)
 	$sargs += @("-config", "`"$cfg`"")
-	"world $World not found -> creating it (size $WorldSize, difficulty $Difficulty), this takes a few minutes"
+	"world $wldName not found -> creating it (size $WorldSize, difficulty $Difficulty), this takes a few minutes"
 }
 $s = Start-Process $dotnet -WorkingDirectory $TmlDir -PassThru -ArgumentList $sargs
 "server pid $($s.Id), waiting for port $ServerPort ..."
@@ -221,13 +244,28 @@ function StartClient($dir, $plr, $newName, $http, $bot) {
 	return $p
 }
 $ai = @()
+$usedPlr = @{}
 for ($k = 1; $k -le $AiCount; $k++) {
 	$dir = Join-Path $Root "AI$k"
 	PrepareDir $dir $true (-not $KeepSound)
-	$plr = Join-Path $dir "Players\ai$k.plr"
-	$name = $AiNames[$k - 1]
+	# -AiPlayers[k-1] given: use that character file in place; otherwise the per-AI file inside AIk\Players
+	$given = if ($AiPlayers.Count -ge $k -and -not [string]::IsNullOrWhiteSpace($AiPlayers[$k - 1])) { [IO.Path]::GetFullPath($AiPlayers[$k - 1]) } else { "" }
+	if ($given) {
+		if (-not (Test-Path $given)) { throw "AI$k character file not found: $given" }
+		if (-not (Test-Path ([IO.Path]::ChangeExtension($given, '.tplr')))) { "WARNING: no .tplr next to $given - modded character data may be missing" }
+		$plr = $given
+		$name = [IO.Path]::GetFileNameWithoutExtension($plr)
+		$newName = ""
+	} else {
+		$plr = Join-Path $dir "Players\ai$k.plr"
+		$name = $AiNames[$k - 1]
+		$newName = $name
+	}
+	$key = $plr.ToLowerInvariant()
+	if ($usedPlr.ContainsKey($key)) { throw "AI$k and $($usedPlr[$key]) point at the same character file: $plr (each AI needs its own .plr)" }
+	$usedPlr[$key] = "AI$k"
 	$http = $HttpBase + $k - 1
-	$p = StartClient $dir $plr $name $http (BotPort ($k - 1))
+	$p = StartClient $dir $plr $newName $http (BotPort ($k - 1))
 	"AI$k pid $($p.Id): character '$name' ($plr), HTTP http://127.0.0.1:$http"
 	$ai += [pscustomobject]@{ Dir = "AI$k"; Name = $name; Http = $http; Bot = (BotPort ($k - 1)); Player = $plr }
 	Start-Sleep -Seconds 5
@@ -240,7 +278,7 @@ if ($Human) {
 	$p = StartClient $dir $plr $newName ($HttpBase + $AiCount) (BotPort $AiCount)
 	"your window pid $($p.Id): character $plr (AI is off in this window)"
 }
-$o = [ordered]@{ World = $World; ServerPort = $ServerPort; Ai = $ai; Human = [bool]$Human }
+$o = [ordered]@{ World = $wldName; ServerPort = $ServerPort; Ai = $ai; Human = [bool]$Human }
 [IO.File]::WriteAllText($lastFile, ($o | ConvertTo-Json -Depth 4), $utf8)
 
 # 3. -join fails silently (the window just stays on the menu): poll each AI's /team until its feet leave the menu
