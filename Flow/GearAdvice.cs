@@ -1,4 +1,4 @@
-﻿using System.Collections.Generic;
+using System.Collections.Generic;
 using System.Linq;
 using System.Text;
 using System.Text.Json;
@@ -9,8 +9,9 @@ using Terraria.ModLoader;
 namespace AiTerra
 {
 	// 【装备建议】(11-14 主播:"装备建议根据 wiki 走",https://terraria.wiki.gg/zh/wiki/Guide:职业设置)。
-	// 数据 Data/class_setups.json:wiki 四个职业 × 9 个阶段的盔甲/武器/配饰/增益/其它(子代理按 wiki 整理,
-	// 物品名已对成 1.4.4 游戏内名字,1.4.5 才有的列在 not_in_1_4_4 里跳过)。
+	// 数据 Data/class_setups.json:wiki 四个职业 × 9 个阶段的盔甲/武器/配饰/增益/其它(子代理按 wiki 整理)。
+	// 物品名只用游戏内中文名:解析顺序 item_keys(名字→内部名,模组写 "Port145/CobWhip")→ 直接按名字 → wiki_names(wiki 译名兜底)。
+	// 认不出的(没装 Port145、或译名再次对不上)自动跳过并记一条诊断，不需要任何"哪些物品不存在"的静态名单。
 	// GET/POST /gear_advice {"class":"melee|ranged|magic|summoner"(不写按热键栏武器猜),"stage":"wof"(不写按打过的 boss 判)}
 	//   回:现在在哪个阶段、这一阶段每件推荐装备有没有(身上/背包/存钱罐/账上的箱子)、没有的能不能现在做(缺什么、要什么工作站),
 	//   "next":最该先弄的几样(wiki 标最佳的优先、能做的优先、缺得少的优先),"next_stage":下一阶段的名单
@@ -75,16 +76,55 @@ namespace AiTerra
 			return score.Count == 0 ? "ranged" : score.OrderByDescending(kv => kv.Value).First().Key;
 		}
 
-		static int TypeOf(string name)
+		static int ResolveSingle(JsonElement root, string name)
 		{
-			var root = Root;
-			if (root.TryGetProperty("item_keys", out var keys) && keys.TryGetProperty(name, out var k) && k.ValueKind == JsonValueKind.String
-				&& ItemID.Search.TryGetId(k.GetString(), out int id)) return id;
+			if (root.TryGetProperty("item_keys", out var keys) && keys.TryGetProperty(name, out var k) && k.ValueKind == JsonValueKind.String)
+			{
+				string key = k.GetString();
+				if (ItemID.Search.TryGetId(key, out int id)) return id;
+				int mod = HttpServerSystem.ResolveItemNameExact(key);
+				if (mod > 0) return mod;
+			}
 			return System.Math.Max(0, HttpServerSystem.ResolveItemNameExact(name));
 		}
 
-		static bool NotIn144(string name) =>
-			Root.TryGetProperty("not_in_1_4_4", out var arr) && arr.EnumerateArray().Any(e => e.GetString() == name);
+		// 名字 → 物品 id。三条路依次试：
+		//   1) item_keys：名字 → 内部名。原版走 ItemID.Search；模组物品写 "模组名/内部名"（如 Port145/CobWhip），走 ResolveItemNameExact
+		//   2) 直接按名字（游戏内中文名 / 英文名）
+		//   3) wiki_names：wiki 译名 → 游戏内名，再走 1)→2)（12-10：wiki 和游戏译名不一致时靠它兜底）
+		static int TypeOf(string name)
+		{
+			var root = Root;
+			int direct = ResolveSingle(root, name);
+			if (direct > 0) return direct;
+			if (root.TryGetProperty("wiki_names", out var wn) && wn.TryGetProperty(name, out var v) && v.ValueKind == JsonValueKind.String)
+				return ResolveSingle(root, v.GetString());
+			return 0;
+		}
+
+		// 单物品或 groups 组名（如 "平衡锤" → 6 色平衡锤）→ 可解析的物品 id 列表
+		static List<int> TypesOf(string name)
+		{
+			int single = TypeOf(name);
+			if (single > 0) return new List<int> { single };
+			var list = new List<int>();
+			if (Root.TryGetProperty("groups", out var groups) && groups.TryGetProperty(name, out var arr) && arr.ValueKind == JsonValueKind.Array)
+			{
+				foreach (var e in arr.EnumerateArray())
+				{
+					int t = TypeOf(e.GetString());
+					if (t > 0 && !list.Contains(t)) list.Add(t);
+				}
+			}
+			return list;
+		}
+
+		// 认不出的名字(没装 Port145、或译名对不上)只记一次诊断，不往输出里塞垃圾
+		static readonly HashSet<string> _missing = new();
+		static void LogMissing(string name)
+		{
+			try { if (_missing.Add(name)) DiagLog.Write("[gear_advice] 认不出、已跳过: " + name); } catch { }
+		}
 
 		// 有几个:身上(护甲/饰品/时装/杂项)、背包、存钱罐/保险箱/护卫熔炉/虚空袋、账上的箱子
 		static (int body, int bag, int bank, int chest) Owned(Player p, int type)
@@ -151,7 +191,7 @@ namespace AiTerra
 		{
 			var rec = st.TryGetProperty("accessories", out var arr) ? arr.EnumerateArray().Select(e => e.GetString()).Where(n => n != null).ToList() : new List<string>();
 			var bestSet = new HashSet<string>(st.TryGetProperty("best", out var b) ? b.EnumerateArray().Select(e => e.GetString()) : Enumerable.Empty<string>());
-			var recTypes = rec.Select(n => (name: n, type: TypeOf(n))).Where(x => x.type > 0).ToList();
+			var recGroups = rec.Select(n => (name: n, types: TypesOf(n))).Where(x => x.types.Count > 0).ToList();
 			var equipped = new List<string>();
 			var notRec = new List<string>();
 			int usable = 0, empty = 0;
@@ -163,12 +203,22 @@ namespace AiTerra
 				var it = p.armor[i];
 				if (it == null || it.IsAir) { empty++; continue; }
 				wearing.Add(it.type);
-				bool inRec = recTypes.Any(r => r.type == it.type);
+				bool inRec = recGroups.Any(r => r.types.Contains(it.type));
 				equipped.Add($"{{\"slot\":{i},\"name\":\"{Esc(it.AffixName())}\",\"id\":{it.type},\"recommended\":{(inRec ? "true" : "false")}}}");
 				if (!inRec) notRec.Add(it.Name);
 			}
-			var candidates = recTypes.Where(r => !wearing.Contains(r.type))
-				.Select(r => (r.name, r.type, own: Owned(p, r.type)))
+			var candidates = recGroups.Where(r => !r.types.Any(t => wearing.Contains(t)))
+				.Select(r =>
+				{
+					int body = 0, bag = 0, bank = 0, chest = 0, pickType = r.types[0];
+					foreach (int t in r.types)
+					{
+						var o = Owned(p, t);
+						if (o.bag + o.bank + o.chest > 0 && bag + bank + chest == 0) pickType = t;
+						body += o.body; bag += o.bag; bank += o.bank; chest += o.chest;
+					}
+					return (r.name, type: pickType, own: (body, bag, bank, chest));
+				})
 				.Where(x => x.own.bag + x.own.bank + x.own.chest > 0)
 				.OrderByDescending(x => bestSet.Contains(x.name)).ThenByDescending(x => x.own.bag)
 				.Select(x => $"{{\"name\":\"{Esc(x.name)}\",\"id\":{x.type},\"best\":{(bestSet.Contains(x.name) ? "true" : "false")},\"where\":{{\"inventory\":{x.own.bag},\"bank\":{x.own.bank},\"chests\":{x.own.chest}}}}}")
@@ -201,16 +251,28 @@ namespace AiTerra
 			var next = new List<(string name, string kind, bool best, bool craftNow, int missing, string json)>();
 			string ItemJson(string name, string kind)
 			{
-				if (NotIn144(name)) return null;
-				int type = TypeOf(name);
-				if (type <= 0) return $"{{\"name\":\"{Esc(name)}\",\"known\":false}}";
-				var (body, bag, bank, chest) = Owned(p, type);
+				// 认不出就不列：装了 Port145 这些 1.4.5 物品都能解析；没装时自然消失，
+				// 和以前用 not_in_1_4_4 名单的效果一样，但不需要维护任何名单。
+				var types = TypesOf(name);
+				if (types.Count == 0) { LogMissing(name); return null; }
+				int body = 0, bag = 0, bank = 0, chest = 0, type = types[0];
+				foreach (int t in types)
+				{
+					var o = Owned(p, t);
+					if (o.body + o.bag + o.bank + o.chest > 0 && body + bag + bank + chest == 0) type = t;
+					body += o.body; bag += o.bag; bank += o.bank; chest += o.chest;
+				}
 				bool have = body + bag + bank + chest > 0;
 				var sb = new StringBuilder($"{{\"name\":\"{Esc(name)}\",\"id\":{type},\"have\":{(have ? "true" : "false")}");
 				if (have) sb.Append($",\"where\":{{\"equipped\":{body},\"inventory\":{bag},\"bank\":{bank},\"chests\":{chest}}}");
 				else
 				{
-					var (any, missing, text, stations) = Craft(p, type);
+					bool any = false; int missing = int.MaxValue; string text = "", stations = "";
+					foreach (int t in types)
+					{
+						var c = Craft(p, t);
+						if (c.any && (!any || c.missing < missing)) { any = true; missing = c.missing; text = c.missText; stations = c.stations; }
+					}
 					if (any) sb.Append($",\"craft\":{{\"missing\":{missing},\"lack\":\"{Esc(text)}\",\"stations\":\"{Esc(stations)}\"}}");
 					else sb.Append(",\"craft\":null");
 					// 同一件在几套里都出现(神圣头饰在三套混搭里)只记一次
@@ -243,7 +305,7 @@ namespace AiTerra
 				.Select(n => $"{{\"name\":\"{Esc(n.name)}\",\"kind\":\"{n.kind}\",\"best\":{(n.best ? "true" : "false")},\"craft_now\":{(n.craftNow ? "true" : "false")},\"missing\":{(n.missing == 9999 ? "null" : n.missing.ToString())}}}");
 			string slots = AccessorySlotsJson(p, st);
 			string nextStage = cur + 1 < list.Count
-				? $"{{\"stage\":\"{Esc(list[cur + 1].GetProperty("stage").GetString())}\",\"gate\":\"{list[cur + 1].GetProperty("gate").GetString()}\",\"weapons\":[{string.Join(",", list[cur + 1].GetProperty("weapons").EnumerateArray().Select(e => $"\"{Esc(e.GetString())}\""))}]}}"
+				? $"{{\"stage\":\"{Esc(list[cur + 1].GetProperty("stage").GetString())}\",\"gate\":\"{list[cur + 1].GetProperty("gate").GetString()}\",\"weapons\":[{string.Join(",", list[cur + 1].GetProperty("weapons").EnumerateArray().Select(e => e.GetString()).Where(n => TypesOf(n).Count > 0).Select(n => $"\"{Esc(n)}\""))}]}}"
 				: "null";
 			return $"{{\"ok\":true,\"class\":\"{cls}\",\"class_guessed\":{(clsGuessed ? "true" : "false")},\"class_from\":\"{(clsGuessed ? LastClassFrom : "调用方给的")}\",\"stage\":\"{Esc(st.GetProperty("stage").GetString())}\",\"gate\":\"{st.GetProperty("gate").GetString()}\""
 				+ $",\"note\":\"{Esc(st.TryGetProperty("note", out var nt) ? nt.GetString() : "")}\""
