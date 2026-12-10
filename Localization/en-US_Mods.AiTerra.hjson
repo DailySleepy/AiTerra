@@ -149,6 +149,16 @@ Configs: {
 			Label: Auto Loot
 			Tooltip: ""
 		}
+
+		AutoConsume: {
+			Label: Auto Consume
+			Tooltip: While idle, automatically uses potions, food and permanent upgrade items (Life Crystal, Mana Crystal, Life Fruit, ...) from the inventory. Turn off if crafted items keep getting consumed without asking.
+		}
+
+		ShowFeetMark: {
+			Label: Show Feet Mark
+			Tooltip: Draws a translucent white box on the tile under your feet, handy for reading coordinates. Turn off if it gets in the way. Site frames and placement hints are controlled by Show Overlay instead.
+		}
 	}
 
 	BossOverride: {

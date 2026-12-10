@@ -74,6 +74,9 @@ namespace AiTerra
 		// /clear_graves {"auto":false} 也会写回这里(11-23)
 		[DefaultValue(true)] public bool AutoClearGraves = true;
 
+		// 进游戏时的初值:自动用消耗品(药水、吃的、生命水晶/魔力水晶这类永久提升)。默认开=原来的行为
+		[DefaultValue(true)] public bool AutoConsume = true;
+
 		// 赶路骑疾旋鼬(11-23)。出事时 /chillet {"nav":false} 一键关并写回,重启后仍是关
 		[DefaultValue(true)] public bool ChilletNav = true;
 
@@ -137,6 +140,9 @@ namespace AiTerra
 		[Header("Debug"), DefaultValue(true)]
 		public bool ShowOverlay;
 
+		// 脚下站位白框(PathVisSystem 每帧在人脚那一格描的白框)。默认开=原来的行为
+		[DefaultValue(true)] public bool ShowFeetMark = true;
+
 		// A* 轨迹/探索点最密、最挡画面,单独一个开关
 		[DefaultValue(false)] public bool ShowPlannerTrails = false;
 
@@ -153,6 +159,10 @@ namespace AiTerra
 		// 上次真正套用过的 AutoLoot。OnChanged 很多时候是别的项触发的(/chillet 存配置、主播改别的),
 		// 只有这一项真变了才去动拾取开关,免得冲掉本局 /loot 设的值
 		static bool? _lootSeen;
+
+		// 同上:AutoConsume 这项真变了才动自动用消耗品,免得别的配置一保存就把本局
+		// /auto_consume {"on":false} 关掉的又开回来
+		static bool? _consumeSeen;
 
 		public override void OnChanged()
 		{
@@ -180,6 +190,14 @@ namespace AiTerra
 			Harvest.AutoGraves = AutoClearGraves;
 			global::AiTerra.Chillet.UseNav = ChilletNav;
 			global::AiTerra.Nav.Game.NavRunner.ChilletOnlyUnder = ChilletSurface == false;
+
+			// 自动用消耗品:只在配置项本身变了(含进游戏第一次加载)时才套用初值
+			bool consumeUnchanged = _consumeSeen.HasValue && _consumeSeen.Value == AutoConsume;
+			if (!consumeUnchanged)
+			{
+				_consumeSeen = AutoConsume;
+				global::AiTerra.AutoConsume.Enabled = AutoConsume;
+			}
 		}
 
 		void ApplyNavAndFight()
@@ -197,6 +215,7 @@ namespace AiTerra
 		void ApplyDebug()
 		{
 			PathVisSystem.Enabled = ShowOverlay; PathVisSystem.ShowPlanner = ShowPlannerTrails;
+			PathVisSystem.ShowFeet = ShowFeetMark;
 			Jev.Debugging.PlannerDebugHudSystem.Enabled = ShowPlannerDebugHud;
 			Jev.Debugging.PlannerDebugHudSystem.LoadLayout(PlannerHudX, PlannerHudY, PlannerHudCollapsed);
 		}

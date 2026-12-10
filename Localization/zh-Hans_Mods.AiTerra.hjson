@@ -149,6 +149,16 @@ Configs: {
 			// Label: Auto Loot
 			// Tooltip: ""
 		}
+
+		AutoConsume: {
+			Label: 自动使用消耗品
+			Tooltip: 闲着时自动用掉背包里的药水、食物和永久提升道具(生命水晶、魔力水晶、生命果等)。如果做好的消耗品总是不问自取,把这项关掉。
+		}
+
+		ShowFeetMark: {
+			Label: 显示脚底方块标记
+			Tooltip: 在角色脚下那一格画一个半透明白框,对坐标用。觉得挡视线就关掉;场地框和放块提示归「显示覆盖层」管,不受这项影响。
+		}
 	}
 
 	BossOverride: {

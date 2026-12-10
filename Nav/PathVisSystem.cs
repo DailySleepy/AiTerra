@@ -13,6 +13,8 @@ namespace AiTerra
     public class PathVisSystem : ModSystem
     {
         public static bool Enabled = true;
+        // 配置项"显示脚下站位框":人脚下那一格的白框。默认开=原来的行为
+        public static bool ShowFeet = true;
         // 配置项"显示规划轨迹"。旧规划器删了以后没有轨迹可画,留着让老配置能读
         public static bool ShowPlanner = false;
 
@@ -73,9 +75,9 @@ namespace AiTerra
             var sb = Main.spriteBatch;
             sb.Begin(SpriteSortMode.Deferred, BlendState.AlphaBlend, Main.DefaultSamplerState, DepthStencilState.None, Main.Rasterizer, null, Main.GameViewMatrix.TransformationMatrix);
 
-            // 人脚下那格描一下,对坐标用
+            // 人脚下那格描一下,对坐标用(ShowFeet 关掉就不画)
             var me = Main.LocalPlayer;
-            if (me != null && me.active)
+            if (ShowFeet && me != null && me.active)
                 Fill(sb, (int)((me.position.X + me.width / 2f) / 16f), (int)((me.position.Y + me.height) / 16f), new Color(255, 255, 255, 160));
 
             if (showSite) DrawSite(sb, site, siteBase, x0, x1, title);
