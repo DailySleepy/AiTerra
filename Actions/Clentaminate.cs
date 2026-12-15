@@ -51,6 +51,9 @@ namespace AiTerra
 
 		public static string Outcome = "idle";
 		public static string Reason = "";
+		// 12-06 克 K15:喷的范围碰到的晶塔(开工时能不能用)和提醒
+		static List<(Terraria.GameContent.TeleportPylonInfo p, bool ok)> _pylons = new();
+		public static string PylonWarn = "";
 		public static bool IsRunning => _ph is Ph.Spray or Ph.Walk;
 		// 这一帧手归喷枪。Combat/FightCoordinator 看到就不换武器
 		public static bool HoldsHand => IsRunning && _holding;
@@ -107,6 +110,19 @@ namespace AiTerra
 			_targets0 = CountLeft(out int walls0);
 			Outcome = "running";
 			Reason = "";
+			// 12-06 克 K15:喷之前记下环境扫描框碰到这片的晶塔能不能用,按要变成的地预判会不会失效;喷完在 Finish 里比
+			{
+				int sy1 = _rect ? _y1 : int.MaxValue, sy2 = _rect ? _y2 : int.MinValue;
+				if (!_rect) foreach (int s in _surf) if (s > 0) { sy1 = System.Math.Min(sy1, s - AboveSurface); sy2 = System.Math.Max(sy2, s + _depth); }
+				if (sy1 > sy2) { sy1 = pr - 30; sy2 = pr + 30; }
+				_pylons = Pylons.InScan(_x1, sy1, _x2, sy2);
+				PylonWarn = Pylons.RiskNote(_pylons, _result switch { Bio.Pure => "pure", Bio.Hallow => "hallow", Bio.Corrupt => "corrupt", _ => "crimson" });
+				if (PylonWarn.Length > 0)
+				{
+					DiagLog.Write($"{Log} {PylonWarn}");
+					EventBus.Emit("pylon_biome_risk", "{\"text\":\"" + HttpServerSystem.JsonEscPublic(PylonWarn) + "\"}");
+				}
+			}
 			DiagLog.Write($"{Log} 开始 x{_x1}..{_x2} " + (_rect ? $"y{_y1}..{_y2}" : $"地表带 上{AboveSurface} 下{_depth}") +
 				$" 射程{_reach}格 溶液{(_solution > 0 ? Lang.GetItemNameValue(_solution) : "原版挑")} 共{_bottles0}瓶 变成{ResultName(_result)}{(_result == Bio.Pure ? (_hallow ? " 神圣也转" : " 神圣不动") : "")}" +
 				$" 要转的方块 {_targets0} 格 墙 {walls0} 格 人在({pc},{pr})");
@@ -126,6 +142,18 @@ namespace AiTerra
 			if (_job != 0 && NavRunner.IsActive && NavRunner.CurrentId == _job) NavRunner.Cancel();
 			_job = 0;
 			Release();
+			// 12-06 克 K15:开工时能用、喷完环境不对了的晶塔,写进结束原因并推 pylon_biome_broken
+			if (_pylons.Count > 0)
+			{
+				string broke = Pylons.BrokenNote(_pylons, out int nBroke);
+				if (nBroke > 0)
+				{
+					PylonWarn = broke + "。要传送就在那附近放一座对应环境的晶塔,或者用绿溶液把塔周围喷回来";
+					reason = reason.Length > 0 ? reason + ";" + PylonWarn : PylonWarn;
+					EventBus.Emit("pylon_biome_broken", "{\"text\":\"" + HttpServerSystem.JsonEscPublic(PylonWarn) + "\"}");
+				}
+				_pylons.Clear();
+			}
 			Outcome = outcome;
 			Reason = reason;
 			_ph = Ph.Done;
@@ -527,6 +555,7 @@ namespace AiTerra
 			  .Append(",\"reach\":").Append(_reach)
 			  .Append(",\"solution\":\"").Append(HttpServerSystem.JsonEscPublic(_solution > 0 ? Lang.GetItemNameValue(_solution) : (p != null ? SolutionName(p) : ""))).Append('"')
 			  .Append(",\"turns_into\":\"").Append(ResultName(_result)).Append('"')
+			  .Append(",\"pylon_warn\":\"").Append(HttpServerSystem.JsonEscPublic(PylonWarn)).Append('"')   // 12-06 克 K15:附近晶塔会/已经因环境失效
 			  .Append(",\"bottles_used\":").Append(used)
 			  .Append(",\"bottles_left\":").Append(p != null ? CountSolution(p, _solution) : 0)
 			  .Append(",\"tiles_start\":").Append(_targets0)

@@ -43,6 +43,19 @@ namespace AiTerra
 		// 按住才留在外面打,一松手就收回。原来只认带弹药的,悠悠球扔出去下一帧就松手,伤害几乎为零
 		public static bool Channel(Item it) => it != null && !it.IsAir && it.channel && !Port145Weapons.Slash(it.type);   // 11-22:燧石点按出斩击,不按住蓄力
 
+		// 【越按越快的手持枪】(12-07 直播 bug 汇总 #8:激光机枪排第一,输出低,主播让换回泡泡枪)。原版 AI_075 激光机枪(弹幕 439,tML 1.4.4.9 核对):
+		// 按住第 0~40 帧每 24 帧一轮、40~80 帧 18、80~120 帧 12、120 帧以后 6 帧一轮,每轮两道激光(440:每帧 14px×3 次更新 = 42px/帧);
+		// 一松手枪就收掉、下次从 24 帧重来。幻影弓同一套(BossFire 那条注释)。以前:
+		//   - 打小怪那条路每 ChannelRepickTicks(90 帧)松一帧让轮换重挑 → 永远到不了满速(满速要按住 120 帧),平均一轮十几帧;
+		//   - 每帧伤害按"每 useTime(20 帧)一道"算,满速时其实是 20 帧里六七道,轮换和 rate 都低估;
+		//   - 提前量按物品出手速度 20px/帧算,真激光 42px/帧,对快的(火星飞碟)提前量推了一倍多,打到它前面去
+		public static bool RampsUp(Item it) => it != null && !it.IsAir && it.type is ItemID.LaserMachinegun or ItemID.Phantasm;
+		// 激光机枪按住 600 帧(BossChannelRepickTicks)平均每 useTime 出几道激光:(1.7+2.2+3.3+80) 轮 × 2 道 / 30 个 useTime ≈ 5.8,往下取 5(缺蓝时会慢)
+		const float LaserShotsPerUse = 5f;
+		static float ChannelShotsPerUse(Item it) => it.type == ItemID.LaserMachinegun ? LaserShotsPerUse : 1f;
+		// 手持枪真正飞出去的子弹每帧走多少 px(提前量用);不是这类返回 null
+		public static float? HoldoutBulletSpeed(Item it) => it != null && !it.IsAir && it.type == ItemID.LaserMachinegun ? 14f * 3f : null;
+
 		public static bool IsWhip(Item it) => it != null && !it.IsAir && it.shoot > ProjectileID.None && ProjectileID.Sets.IsAWhip[it.shoot];
 
 		public static bool IsYoyo(Item it) => it != null && !it.IsAir && it.shoot > 0 && ItemID.Sets.Yoyo[it.type];
@@ -344,7 +357,7 @@ namespace AiTerra
 			: IsYoyo(it) ? ShotDamage(p, it) * HandFrames(p, it) / YoyoHitEvery
 			// 11-30 蓄力法杖(冰川之牙):一轮只出满蓄的一发(×4),一轮 = 蓄满 + 出手后占手(见 Port145Weapons.ChargeShot)
 			: Port145Weapons.ChargeShot(it.type) ? ShotDamage(p, it) * Port145Weapons.ChargeMult * HandFrames(p, it) / Port145Weapons.ChargeCycleFrames(p, it)
-			: Channel(it) ? ShotDamage(p, it) * HandFrames(p, it) / (float)System.Math.Max(1, CombinedHooks.TotalUseTime(it.useTime, p, it))
+			: Channel(it) ? ShotDamage(p, it) * ChannelShotsPerUse(it) * HandFrames(p, it) / (float)System.Math.Max(1, CombinedHooks.TotalUseTime(it.useTime, p, it))   // 12-07 激光机枪满速一轮两道、6 帧一轮
 			: ShotLedger.PerUse(it.type) is { } measured ? measured : ShotDamage(p, it) * (ShotLedger.Tried(it.type) ? 1f : UntriedBoost);
 
 		// 手雷这类打一发少一个,留给人自己决定。

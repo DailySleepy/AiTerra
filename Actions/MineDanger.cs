@@ -25,6 +25,17 @@ namespace AiTerra
 		}
 
 		const uint Ug = (uint)(Biome.Dirt | Biome.Rock);
+		// 蜘蛛洞不在 Biome 里(群系地图没有这一类):借第 31 位,只在 Ctx.Judge 里按样点周围的蜘蛛墙数补上
+		public const uint SpiderBit = 1u << 31;
+		const int SpiderR = 12, SpiderMinWalls = 12;
+		static bool SpiderNear(int cx, int cy)
+		{
+			int n = 0;
+			for (int x = Math.Max(1, cx - SpiderR); x <= Math.Min(Main.maxTilesX - 2, cx + SpiderR); x++)
+				for (int y = Math.Max(1, cy - SpiderR); y <= Math.Min(Main.maxTilesY - 2, cy + SpiderR); y++)
+					if (Main.tile[x, y].WallType == WallID.SpiderUnsafe && ++n >= SpiderMinWalls) return true;
+			return false;
+		}
 
 		static float Mul => Main.masterMode ? 1.25f : Main.expertMode ? 1.1f : 1f;
 		static int Def(Player p) => p == null ? 0 : (int)p.statDefense;
@@ -39,6 +50,10 @@ namespace AiTerra
 				Judge = p => !NPC.downedBoss3 ? (true, 0, "没打骷髅王,地牢守卫一下秒人") : (false, 60, "地牢怪多") },
 			new() { Key = "temple", Name = "神庙", In = b => (b & (uint)Biome.Temple) != 0,
 				Judge = p => !NPC.downedPlantBoss ? (true, 0, "没打世纪之花,神庙进不去") : (false, 120, "神庙怪和机关") },
+			// 12-06 克 K5:蜘蛛洞(蜘蛛墙 WallID.SpiderUnsafe 那片)群系地图里没有这一类,挖叶绿挑了紧挨蜘蛛窝的矿脉被丛林蜘蛛一口 400 秒杀,
+			// 地下神圣的蜘蛛洞也被黑隐士围死过。样点周围蜘蛛墙够多就算(SpiderBit,见 Ctx.Judge),默认不去
+			new() { Key = "spider", Name = "蜘蛛洞", In = b => (b & SpiderBit) != 0,
+				Judge = p => (true, 0, Main.hardMode ? "黑隐士/丛林蜘蛛扎堆,一口几百血" : "墙壁爬虫扎堆,会被围") },
 			new() { Key = "ugdesert", Name = "地下沙漠", In = b => (b & (uint)Biome.UgDesert) != 0,
 				Judge = p => !Main.hardMode
 					? (Need(p, 20) ? (true, 0, "蚁狮蜂、沙虫、仙人球," + DefNote(20)) : (false, 250, "蚁狮蜂、沙虫"))
@@ -109,6 +124,7 @@ namespace AiTerra
 				case "地狱层": case "hell": return "underworld";
 				case "大理石": return "marble";
 				case "花岗岩": return "granite";
+				case "蜘蛛": case "蜘蛛窝": case "蜘蛛巢": case "蜘蛛墙": case "spider_nest": case "spidernest": case "spiders": return "spider";
 			}
 			int bit = BiomeZone.ParseBit(t);
 			if (bit < 0) return null;
@@ -146,6 +162,7 @@ namespace AiTerra
 				var key = (x / BiomeMap.Step, y / BiomeMap.Step);
 				if (_cache.TryGetValue(key, out var v)) return v;
 				uint bits = BiomeMap.At(x, y);
+				if (!AllowAll && !Allow.Contains("spider") && SpiderNear(key.Item1 * BiomeMap.Step + BiomeMap.Step / 2, key.Item2 * BiomeMap.Step + BiomeMap.Step / 2)) bits |= SpiderBit;
 				v = (null, false, 0, "", bits);
 				if (!AllowAll)
 				{

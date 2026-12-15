@@ -364,6 +364,16 @@ namespace AiTerra
 		// 可疑眼球、蠕虫诱饵、机械魔眼、哥布林战旗、南瓜勋章……)也当"要打 boss 了",不加速。
 		// 服务器和客户端都跑(时间以服务器为准,服务器知道每个人的选中格和背包),所以两边判的是同一件事
 		// skip:不看这个人(/sleep 发出前不看自己手上拿的)
+		// 【12-06 克 K10:鱼手上拿着魔镜被当成召唤物,/sleep 回 summon_in_hand,只能 force】原版这张排序表里还混着
+		// 回城/传送工具和永久增益品(背包排序把它们和召唤物排一块,见 tML ItemID.cs SortingPriorityBossSpawns):
+		// 魔镜、冰雪镜、手机、贝壳电话(各模式)、魔法海螺、恶魔海螺、生命水晶、魔力水晶、生命果。它们召不出 boss/事件,不算
+		internal static readonly HashSet<int> NotSummon = new()
+		{
+			ItemID.MagicMirror, ItemID.IceMirror, ItemID.CellPhone, ItemID.ShellphoneDummy, ItemID.Shellphone, ItemID.ShellphoneSpawn,
+			ItemID.ShellphoneOcean, ItemID.ShellphoneHell, ItemID.MagicConch, ItemID.DemonConch,
+			ItemID.LifeCrystal, ItemID.ManaCrystal, ItemID.LifeFruit,
+		};
+
 		public static bool SummonerNear(out string who, int skip = -1)
 		{
 			who = "";
@@ -373,7 +383,7 @@ namespace AiTerra
 				var pl = Main.player[i];
 				if (i == skip || pl == null || !pl.active || pl.dead || pl.sleeping.isSleeping) continue;
 				var it = pl.HeldItem;
-				if (it == null || it.IsAir || it.type <= 0 || it.type >= set.Length || set[it.type] < 0) continue;
+				if (it == null || it.IsAir || it.type <= 0 || it.type >= set.Length || set[it.type] < 0 || NotSummon.Contains(it.type)) continue;
 				who = $"{pl.name} 手上拿着{it.Name}";
 				return true;
 			}

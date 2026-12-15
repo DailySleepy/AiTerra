@@ -701,6 +701,10 @@ namespace AiTerra
 			_t0 = Main.GameUpdateCount;
 			_deadline = Main.GameUpdateCount + (uint)(Math.Clamp(seconds <= 0 ? 900 : seconds, 60, 3600) * 60);
 			Outcome = "running"; Reason = "";
+			// 12-06 克 K15:扫描框碰到的晶塔先记下能不能用(克那次就是 /biome_build + /clentaminate 把家喷成神圣,森林晶塔失效没人提醒)
+			_pylons = Pylons.InScan(pl.Scan.Left, pl.Scan.Top, pl.Scan.Right - 1, pl.Scan.Bottom - 1);
+			PylonWarn = Pylons.RiskNote(_pylons, "biome");
+			if (PylonWarn.Length > 0) { DiagLog.Write($"{Log} {PylonWarn}"); EventBus.Emit("pylon_biome_risk", "{\"text\":\"" + HttpServerSystem.JsonEscPublic(PylonWarn) + "\"}"); }
 			DiagLog.Write($"{Log} 开始 {pl.T.Label} 站点({pl.Cx},{pl.Ground}) 地毯{pl.Cells.Count}格 喷{pl.Sprays.Count}次 现在 " +
 				string.Join(" ", pl.T.Need.Select(c => $"{BiomeRules.Names[(int)c]}{pl.Net0[(int)c]}/{BiomeRules.Threshold(c)}")));
 			return true;
@@ -712,6 +716,9 @@ namespace AiTerra
 			Finish("stopped", why);
 		}
 
+		// 12-06 克 K15:扫描框碰到的晶塔(开工时能不能用)和提醒
+		static List<(Terraria.GameContent.TeleportPylonInfo p, bool ok)> _pylons = new();
+		public static string PylonWarn = "";
 		static int _swapPrev = -1;
 		static bool _curDig;
 		static int _digType0, _useFrames;
@@ -721,6 +728,18 @@ namespace AiTerra
 		{
 			if (_swapPrev >= 0 && Main.LocalPlayer != null) { Main.LocalPlayer.builderAccStatus[10] = _swapPrev; _swapPrev = -1; }
 			CancelSub();
+			// 12-06 克 K15:开工时能用、做完环境不对了的晶塔写进结束原因,推 pylon_biome_broken
+			if (_pylons.Count > 0)
+			{
+				string broke = Pylons.BrokenNote(_pylons, out int nBroke);
+				if (nBroke > 0)
+				{
+					PylonWarn = broke + "。要传送就在那附近放一座对应环境的晶塔(比如神圣晶塔),或者把塔周围改回来";
+					reason = reason.Length > 0 ? reason + ";" + PylonWarn : PylonWarn;
+					EventBus.Emit("pylon_biome_broken", "{\"text\":\"" + HttpServerSystem.JsonEscPublic(PylonWarn) + "\"}");
+				}
+				_pylons.Clear();
+			}
 			Outcome = outcome; Reason = reason; _ph = Ph.Done;
 			DiagLog.Write($"{Log} 结束 {outcome} {reason} 用时{(Main.GameUpdateCount - _t0) / 60}秒 " +
 				(_pl != null ? $"地毯 {_pl.Cells.Count(c => Filled(c))}/{_pl.Cells.Count} 跳过 {_pl.Cells.Count(c => c.Skip)}" : ""));
@@ -1139,7 +1158,7 @@ namespace AiTerra
 			var d = new Dictionary<string, object>
 			{
 				["outcome"] = Outcome, ["running"] = IsRunning, ["done"] = Outcome == "done", ["phase"] = _ph.ToString(),
-				["reason"] = Reason, ["waiting_on"] = _waiting,
+				["reason"] = Reason, ["waiting_on"] = _waiting, ["pylon_warn"] = PylonWarn,   // 12-06 克 K15
 				// 诊断:离上次 Tick 几帧(Tick 链前面有分支提前 return 时这里会一直涨)、协调器在不在跑
 				["tick_age"] = IsRunning ? (long)(Main.GameUpdateCount - _lastTick) : -1,
 				["item_use_active"] = ItemUseCoordinator.IsActive, ["cur_kind"] = _curKind,

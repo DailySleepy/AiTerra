@@ -30,6 +30,8 @@ namespace AiTerra
 
 		public static string Outcome = "idle";
 		public static string Reason = "";
+		// 召 boss 的格(石巨人祭坛)按之前的检查结果,见 Flow/BossPrecheck.cs
+		public static System.Collections.Generic.List<string> Precheck = new();
 		public static bool IsBed => _type == TileID.Beds && _ph != Ph.Idle;
 		public static bool IsRunning => _ph is Ph.Walk or Ph.Release or Ph.Press or Ph.Check or Ph.Traps;
 
@@ -46,6 +48,9 @@ namespace AiTerra
 				if (!Main.hardMode || !NPC.downedPlantBoss) { why = "plantera_not_downed(要先打过世纪之花,祭坛才认电池)"; return false; }
 				if (Count(p, ItemID.LihzahrdPowerCell) <= 0) { why = "no_power_cell(背包里没有丛林蜥蜴电池)"; return false; }
 			}
+			// 12-06 克 K12:召石巨人前看一眼重生点离护士、祭坛一圈亮不亮、队友在不在,只警告不拦(回包/状态的 precheck,按下去之前再查一次)
+			Precheck = _type == TileID.LihzahrdAltar ? BossPrecheck.Check(p, x, y) : new System.Collections.Generic.List<string>();
+			if (Precheck.Count > 0) DiagLog.Write($"{Log} 召石巨人前的提醒:{string.Join(" | ", Precheck)}");
 			if (IsRunning) Finish("stopped", "重新开始");
 			// 11-30 bug 15:右键床 = 设重生点。点床头那半边是睡觉,挪到床尾那半边;已经是重生点就不按(再按一次原版会取消)
 			_spawnResult = "";
@@ -189,12 +194,23 @@ namespace AiTerra
 				case Ph.Release:
 					p.controlUseTile = false;
 					Cursor.AimTile(_x, _y);
-					if (++_frames >= 2) { _ph = Ph.Press; _frames = 0; }
+					if (++_frames >= 2)
+					{
+						// 12-06 K12:人到了祭坛边,按下去之前再查一次(光照只有到了一屏以内才算得出)
+						if (_type == TileID.LihzahrdAltar)
+						{
+							Precheck = BossPrecheck.Check(p, _x, _y);
+							if (Precheck.Count > 0) DiagLog.Write($"{Log} 召石巨人前的提醒(到了再查):{string.Join(" | ", Precheck)}");
+						}
+						_ph = Ph.Press; _frames = 0;
+					}
 					return;
 				case Ph.Press:
 					if (!InRange(p)) { Finish("failed", "按的时候够不着了(被打退?)再发一次"); return; }
 					Cursor.AimTile(_x, _y);
 					p.controlUseTile = true;
+					// 12-07:点名右键床 = 设重生点,SpawnWatch 不当误改拦回去
+					if (_type == TileID.Beds) SpawnWatch.Allow("/tile_use 右键床", PressFrames + BedCheckFrames + 10);
 					if (++_frames >= PressFrames) { _ph = Ph.Check; _frames = 0; }
 					return;
 				case Ph.Check:
@@ -207,7 +223,8 @@ namespace AiTerra
 						{
 							GolemRoom(p);
 							int batNow = Count(p, ItemID.LihzahrdPowerCell), batUsed = _batteries0 - batNow;
-							Finish("done", "summoned_golem(石头人出来了," + (batUsed > 0 ? $"电池扣了 {batUsed} 个,还剩 {batNow} 个" : $"电池没扣,还是 {batNow} 个(「更好的体验」召唤物不消耗这类)") + ")");
+							Finish("done", "summoned_golem(石头人出来了," + (batUsed > 0 ? $"电池扣了 {batUsed} 个,还剩 {batNow} 个" : $"电池没扣,还是 {batNow} 个(「更好的体验」召唤物不消耗这类)") + ")"
+								+ (Precheck.Count > 0 ? ";召之前的提醒:" + string.Join(";", Precheck) : ""));
 							return;
 						}
 						if (++_frames >= CheckFrames)
@@ -237,6 +254,7 @@ namespace AiTerra
 			  .Append(",\"tile_type\":").Append(_type)
 			  .Append(",\"tile_name\":\"").Append(HttpServerSystem.JsonEscPublic(_ph == Ph.Idle ? "" : MineTable.TileName(_type))).Append('"')
 			  .Append(",\"reason\":\"").Append(HttpServerSystem.JsonEscPublic(Reason)).Append('"');
+			if (_type == TileID.LihzahrdAltar && _ph != Ph.Idle) sb.Append(",\"precheck\":").Append(BossPrecheck.Json(Precheck));
 			if (_type == TileID.Beds && _ph != Ph.Idle)
 			{
 				var p = Main.LocalPlayer;

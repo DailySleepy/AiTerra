@@ -19,7 +19,7 @@ namespace AiTerra
 	//   4. 地面到岛边落脚点竖直距离在钩爪射程内:先让寻路直接钩上去;不行或太高就 RopeLadder 搭到绳顶,爬上去
 	//   5. 从绳顶走上岛(寻路,短距离)
 	//   6. 开岛上所有没开过的箱子(TreasureGrab:开、全拿、照规矩挖走箱子;{"keep_chest":true} 不挖)
-	//   7. 下来:{"down":"recall"} 魔镜/回忆药水回城(有就默认这个)、{"down":"rope"} 寻路回绳底、{"down":"none"} 留在岛上
+	//   7. 下来:默认 {"down":"none"} 留在岛上(12-06 克 K9:以前默认有魔镜就回城,一上岛就被送回家);{"down":"recall"} 魔镜/回忆药水回城、{"down":"rope"} 寻路回绳底
 	// 统计(/sky_side_status 的 stats,/sky_climb 跑着时也记,方便对比):各段用时、绳用了几根、出钩几次/挂钩帧、钩跑帧、巡航帧、
 	// 挨打几次(摔伤几次、多少血)、最低血、死没死
 	public static class SkySide
@@ -583,7 +583,9 @@ namespace AiTerra
 			}
 			// 箱子都开完了:下来
 			string down = _down;
-			if (down == "auto") down = Recall.HasTool(p) ? "recall" : "none";
+			// 12-06 克 K9:以前 auto = 身上有魔镜/回忆药水就回城,克用 /sky_side 上 (2895,185) 的小空岛去拿羽毛,一上岛就被送回家。
+			// 上空岛多半是要在岛上干活(刷鸟妖、钓鱼、开箱),现在不给 down 就留在岛上;回城要显式 {"down":"recall"} 或另发 /recall
+			if (down is "auto" or "") down = "none";
 			_down = down;
 			if (down == "recall")
 			{
@@ -597,7 +599,7 @@ namespace AiTerra
 				RecedingNav.Start(_plan.Col, _plan.Ground - 1, RecedingNav.Mode.Stand, resumable: true);
 				return;
 			}
-			Finish("done", ChestSummary() + ";留在岛上");
+			Finish("done", ChestSummary() + $";到了,留在岛上(人在 ({ActExecutor.OriginCx(p)},{ActExecutor.OriginCy(p)}));要回城发 /recall(或下次 /sky_side 带 \"down\":\"recall\")");
 		}
 
 		static string ChestSummary() => _chests.Count == 0 && _chestLog.Count == 0 ? "上岛了,岛上没有没开过的箱子" : $"开箱 {_chestLog.Count}/{_chests.Count}:" + string.Join(";", _chestLog);

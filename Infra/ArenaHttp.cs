@@ -22,7 +22,7 @@ namespace AiTerra
     internal static class ArenaHttp
     {
         public static bool Handles(string path) =>
-            path is "/arena_build" or "/arena_build_status" or "/arena_build_stop" or "/arena_list"
+            path is "/arena_build" or "/arena_build_status" or "/arena_build_stop" or "/arena_list" or "/arena_build_pause" or "/arena_build_resume"
                 or "/arena_go" or "/arena_go_status" or "/arena_leave" or "/arena_remove"
                 or "/gem_farm" or "/gem_farm_status" or "/gem_farm_stop"
                 or "/plantera_lure" or "/plantera_lure_status" or "/plantera_lure_stop";
@@ -89,6 +89,20 @@ namespace AiTerra
                 var o = doc.RootElement;
                 if (o.ValueKind != JsonValueKind.Object) return Day2Http.Fail("bad_request");
 
+                // 【暂停 / 接着建】(12-06 鱼 #5:/arena_build_stop 会把整座停掉,只想先停一下去干别的)。
+                // /arena_build_pause 或 /arena_build {"pause":true}:停在这一步,蓝图和进度留着(Halt、回城都停不掉暂停的);
+                // /arena_build_resume 或 /arena_build {"resume":true}:接着建(从去中线底部开始,按地图做剩下的)。
+                // 回家存箱/寻路插队时自动暂停,见 Infra/ArenaYield.cs
+                bool wantPause = path == "/arena_build_pause" || path == "/arena_build" && o.TryGetProperty("pause", out var pzv) && pzv.ValueKind == JsonValueKind.True;
+                bool wantResume = path == "/arena_build_resume" || path == "/arena_build" && o.TryGetProperty("resume", out var rmv) && rmv.ValueKind == JsonValueKind.True;
+                if (wantPause)
+                    return Game(() => Arena.Suspend("", false, out string pn)
+                        ? (200, "{\"ok\":true,\"paused\":true,\"note\":\"" + Esc(pn) + "\",\"status\":" + Arena.StatusJson() + "}")
+                        : (409, "{\"ok\":false,\"paused\":" + (Arena.IsSuspended ? "true" : "false") + ",\"reason\":\"" + Esc(Arena.IsSuspended ? "already_paused:" + pn : "not_running:" + pn) + "\"}"));
+                if (wantResume)
+                    return Game(() => Arena.Resume("调用方要接着建", out string rn)
+                        ? (200, "{\"ok\":true,\"accepted\":true,\"note\":\"" + Esc(rn) + ",poll /arena_build_status\",\"status\":" + Arena.StatusJson() + "}")
+                        : (409, "{\"ok\":false,\"accepted\":false,\"reason\":\"" + Esc(rn) + "\"}"));
                 if (path == "/arena_build")
                 {
                     string k = Str(o, "kind") ?? "";
@@ -150,7 +164,7 @@ namespace AiTerra
                     {
                         if (Dd2Defense.IsRunning && !force && !preview)
                             return (409, "{\"accepted\":false,\"reason\":\"busy_dd2:撒旦军队守门正在跑(/dd2_status),施工会把人拽走。打完再建,或者先 /dd2_stop;真要同时做加 \\\"force\\\":true\"}");
-                        string pickNote = "";
+                        string pickNote = "", sitePick = "", overlapHint = "";
                         // 【不给坐标时接着建哪一座】(11-19 联机第五天 鱼 bug 6:鱼发 part=help,取了"离人最近的没建完的" = 进度 0% 的旧刷怪场1,
                         // 克正在建的撒旦军队平台1 反而没人帮)。现在 Arena.PickResume:队友正在建的 → 有进度的(近的先)→ 0% 的旧蓝图最后。
                         // 给了 kind 没给坐标也按这个顺序挑同种的(以前取同种里最后一座没建完的)。坐标一起带上,Start 认的就是这一座
@@ -166,9 +180,27 @@ namespace AiTerra
                         }
                         else if (kind.Length == 0)
                         {
-                            // 给了坐标没给 kind:盖着这一格的那座没建完的;没有就按默认种类在那儿新开(和以前一样)
-                            var at = Arena.Sites().FirstOrDefault(b => !b.Finished && b.Covers(x.Value, y.Value));
-                            kind = at?.Kind ?? (Main.hardMode ? Blueprints.BigArena : Blueprints.Arena);
+                            // 给了坐标没给 kind:盖着这一格的那座;没有就按默认种类在那儿新开(和以前一样)。
+                            // 【12-06 鱼 #4】以前只认"没建完的",战斗平台1(300 宽,建好了、被骷髅王炸了)要补时 {"x":3420,"y":430} 被当成
+                            // 困难模式默认的 400 宽大战斗平台新开,回 overlaps_blueprint。现在建好了的也认(没建完的优先),按它原来的种类和尺寸补,
+                            // 坐标换成它的中心(Start 走"给了坐标、点到一座建好的 → 核对一遍缺的补上")
+                            var cover = Arena.Sites().Where(b => b.Covers(x.Value, y.Value)).ToList();
+                            var at = cover.FirstOrDefault(b => !b.Finished) ?? cover.FirstOrDefault();
+                            if (at != null)
+                            {
+                                kind = at.Kind; x = at.X; y = at.Y;
+                                sitePick = Arena.Name(at);
+                                pickNote = $"x,y 落在已有的 {sitePick} 上(种类 {Arena.KindKey(at)},{at.Right - at.Left + 1}×{at.Bottom - at.Top + 1},{at.Size} 层,"
+                                    + (at.Finished ? "建好过的:按蓝图核对一遍,缺的/被炸的补上" : "没建完:接着建") + "),按它原来的种类和尺寸来;要在这附近另开新场地就带 kind、x/y 挪到它外面";
+                            }
+                            else kind = Main.hardMode ? Blueprints.BigArena : Blueprints.Arena;
+                        }
+                        else
+                        {
+                            // 给了 kind 和坐标,坐标却落在别的种类的场地上:开工多半会 overlaps_blueprint,失败时提示补老场地怎么写
+                            var other = Arena.Sites().FirstOrDefault(b => b.Kind != kind && b.Covers(x.Value, y.Value));
+                            if (other != null && !Arena.Sites().Any(b => b.Kind == kind && b.Covers(x.Value, y.Value)))
+                                overlapHint = $"x,y 落在 {Arena.Name(other)}(种类 {Arena.KindKey(other)})上:要补它就不带 kind(或带 \"kind\":\"{Arena.KindKey(other)}\")";
                         }
                         string helpNote = "";
                         if (help && part == 0)
@@ -206,9 +238,11 @@ namespace AiTerra
                         if (helpNote.Length > 0) warn = warn.Length > 0 ? helpNote + ";" + warn : helpNote;
                         // 联机:开工时就缺材料(warn 里"缺 平台x298…"),先向队友要(Infra/Supply.cs),边建边等
                         if (ok && warn.Contains("缺")) Supply.AskText(warn, "建场地缺料");
+                        if (!ok && overlapHint.Length > 0 && why.StartsWith("overlaps_blueprint")) why += "。" + overlapHint;
+                        // site_pick(12-06 鱼 #4):给了坐标没给 kind、认成了哪座已有的场地(空 = 没认,按 kind 新开/接着建)
                         return ok
-                            ? (200, "{\"accepted\":true,\"note\":\"poll /arena_build_status\",\"warn\":\"" + Esc(warn) + "\",\"status\":" + Arena.StatusJson() + "}")
-                            : (409, "{\"accepted\":false,\"reason\":\"" + Esc(why) + "\"}");
+                            ? (200, "{\"accepted\":true,\"note\":\"poll /arena_build_status\",\"site_pick\":\"" + Esc(sitePick) + "\",\"warn\":\"" + Esc(warn) + "\",\"status\":" + Arena.StatusJson() + "}")
+                            : (409, "{\"accepted\":false,\"site_pick\":\"" + Esc(sitePick) + "\",\"reason\":\"" + Esc(why) + "\"}");
                     });
                 }
                 if (path == "/gem_farm")
@@ -249,7 +283,7 @@ namespace AiTerra
                 if (path == "/gem_farm_stop") return Game(() => { GemFarm.Stop(); return (200, GemFarm.StatusJson()); });
 
                 if (path == "/arena_build_status") return Game(() => (200, Arena.StatusJson()));
-                if (path == "/arena_build_stop") return Game(() => { Arena.Stop(); return (200, Arena.StatusJson()); });
+                if (path == "/arena_build_stop") return Game(() => { Arena.StopAll(); return (200, Arena.StatusJson()); });   // 暂停着的也停(12-06 鱼 #5)
                 if (path == "/arena_list") return Game(() => (200, Arena.ListJson(Main.LocalPlayer)));
 
                 if (path == "/arena_go")

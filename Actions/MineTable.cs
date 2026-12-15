@@ -171,6 +171,46 @@ namespace AiTerra
 			return hits;
 		}
 
+		// 【tile 认名字】(12-06 克 K14:/mine_item {"tile":"LihzahrdAltar"} 不认,只认数字)。顺序:数字 → 常用中文俗名 → TileID 内部名(一模一样)
+		// → 游戏里的中文地图名(一模一样)→ 放下来是这个格的物品名 → 名字里含查的字且只有一个。都不行返回 -1,candidates 写几个像的
+		static readonly Dictionary<string, int> TileAlias = new()
+		{
+			["丛林蜥蜴祭坛"] = TileID.LihzahrdAltar, ["蜥蜴祭坛"] = TileID.LihzahrdAltar, ["神庙祭坛"] = TileID.LihzahrdAltar,
+			["恶魔祭坛"] = TileID.DemonAltar, ["猩红祭坛"] = TileID.DemonAltar, ["祭坛"] = TileID.DemonAltar,
+			["生命果"] = TileID.LifeFruit, ["生命水晶"] = TileID.Heart,
+			["暗影珠"] = TileID.ShadowOrbs, ["暗影宝珠"] = TileID.ShadowOrbs, ["猩红之心"] = TileID.ShadowOrbs,
+			["世纪之花球茎"] = TileID.PlanteraBulb, ["世花球茎"] = TileID.PlanteraBulb, ["世纪之花花苞"] = TileID.PlanteraBulb, ["球茎"] = TileID.PlanteraBulb, ["花苞"] = TileID.PlanteraBulb,
+			["宝箱"] = TileID.Containers, ["箱子"] = TileID.Containers, ["罐子"] = TileID.Pots, ["陶罐"] = TileID.Pots,
+		};
+
+		static string MapName(int type)
+		{
+			try { return Lang.GetMapObjectName(Terraria.Map.MapHelper.TileToLookup(type, 0)) ?? ""; } catch { return ""; }
+		}
+
+		public static int ResolveTileName(string raw, out string candidates)
+		{
+			candidates = "[]";
+			string s = (raw ?? "").Trim();
+			if (s.Length == 0) return -1;
+			if (int.TryParse(s, out int n)) return n;
+			if (TileAlias.TryGetValue(s, out int al)) return al;
+			string q = Norm(s);
+			var loose = new List<int>();
+			for (int type = 0; type < TileLoader.TileCount; type++)
+			{
+				string en = Norm(TileName(type)), zh = Norm(MapName(type));
+				if (en == q || zh.Length > 0 && zh == q) return type;
+				if (en.Contains(q) || zh.Length > 0 && (zh.Contains(q) || zh.Length >= 2 && q.Contains(zh))) loose.Add(type);
+			}
+			// 物品名:放下来是这个格(如"叶绿矿"、"生命水晶")
+			int item = HttpServerSystem.ResolveItemNameExact(s);
+			if (item > 0 && item < ItemLoader.ItemCount && ContentSamples.ItemsByType.TryGetValue(item, out var it) && it.createTile >= 0) return it.createTile;
+			if (loose.Count == 1) return loose[0];
+			candidates = "[" + string.Join(",", loose.Take(8).Select(t => "\"" + HttpServerSystem.JsonEscPublic($"{TileName(t)}{(MapName(t) is { Length: > 0 } z ? "/" + z : "")}({t})") + "\"")) + "]";
+			return -1;
+		}
+
 		public static List<(int type, int level)> MatchTiles(string query)
 		{
 			string q = Norm(query);
@@ -189,8 +229,11 @@ namespace AiTerra
 			var found = new List<(int x, int y)>();
 			var seen = new HashSet<(int, int)>();
 			var types = new HashSet<int>(sources.Select(s => s.Type));
-			for (int x = cx - radius; x <= cx + radius; x++)
-				for (int y = cy - radius; y <= cy + radius; y++)
+			// 12-07 #9:max_radius 放到 3000 后方框常比世界大,先夹到世界里再扫(以前靠 InBounds 一格格跳)
+			int x0 = System.Math.Max(0, cx - radius), x1 = System.Math.Min(Main.maxTilesX - 1, cx + radius);
+			int y0 = System.Math.Max(0, cy - radius), y1 = System.Math.Min(Main.maxTilesY - 1, cy + radius);
+			for (int x = x0; x <= x1; x++)
+				for (int y = y0; y <= y1; y++)
 				{
 					if (!Predicates.InBounds(x, y)) continue;
 					var t = Main.tile[x, y];

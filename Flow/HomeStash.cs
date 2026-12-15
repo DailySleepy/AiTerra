@@ -137,30 +137,69 @@ namespace AiTerra
 
 		// 家:① 录过的兴趣点「家」/home(/poi 录);② 有家的城镇 NPC 最密的那一片(取离那一片中心最近的那间房);③ 世界出生点。
 		// 重生点(床)不算:它正是要判断"是不是在家"的那个东西
+		// 【12-07 #2:/home_stash 把家认成 (6119,1677),鱼往那边跑 4000 格】日志 1207_203807:家 (6119,1677)(城镇 NPC 最多的一片(3 个 NPC 的家))。
+		// 联机客户端只知道一部分 NPC 的家(homeTileX/homeless 要等服务器发 NPC 住房包才有),真正的家 (3224,431) 那 15 个 NPC 的家没同步到,
+		// 远处丛林里 3 个 NPC 的家就成了"最多的一片";鱼的床 (3232,416) 明明在家却不算。现在按这个顺序:
+		//   ① 兴趣点「家」(/home_stash {"home":[x,y],"remember":true} 或 /poi 录的,显式设置的家);
+		//   ② 重生点的床:床还在(看不到那一格时不判),而且床附近有 ≥2 个城镇 NPC 或 ≥3 个箱子(海边/场地边临时放的床不算);
+		//   ③ 城镇 NPC 最多的一片:有家的按家、家没同步到的按 NPC 现在站的地方,至少 3 个;
+		//   ④ 箱子最多的一片(客户端知道位置的箱子,至少 4 个);
+		//   ⑤ 世界出生点
 		public static (int x, int y) HomeTile(Player p, out string src)
 		{
 			foreach (string n in new[] { "家", "home", "老家", "基地" })
-				if (Poi.Find(n) is { } pt) { src = $"兴趣点「{pt.Name}」"; return (pt.X, pt.Y); }
-			var homes = new List<(int x, int y)>();
+				if (Poi.Find(n) is { } pt) { src = $"兴趣点「{pt.Name}」(显式设置的家)"; return (pt.X, pt.Y); }
+			// 城镇 NPC:有家的按家,没家/家没同步的按站的地方
+			var town = new List<(int x, int y)>();
 			for (int i = 0; i < Main.maxNPCs; i++)
 			{
 				var n = Main.npc[i];
-				if (n != null && n.active && n.townNPC && !n.homeless && n.homeTileX > 0 && n.homeTileY > 0) homes.Add((n.homeTileX, n.homeTileY));
+				if (n == null || !n.active || !n.townNPC) continue;
+				if (!n.homeless && n.homeTileX > 0 && n.homeTileY > 0) town.Add((n.homeTileX, n.homeTileY));
+				else town.Add(((int)(n.Center.X / 16f), (int)(n.Bottom.Y / 16f)));
 			}
-			if (homes.Count > 0)
+			var chests = new List<(int x, int y)>();
+			for (int c = 0; c < Main.maxChests; c++)
+				if (Main.chest[c] is { } ch && ch.x > 0 && ch.y > 0) chests.Add((ch.x, ch.y));
+			int CountNear(List<(int x, int y)> pts, int x, int y) => pts.Count(o => System.Math.Abs(o.x - x) <= TownCols && System.Math.Abs(o.y - y) <= TownRows);
+			// ② 床
+			if (p != null && p.SpawnX >= 0 && p.SpawnY >= 0)
 			{
-				List<(int x, int y)> Near((int x, int y) h) => homes.Where(o => System.Math.Abs(o.x - h.x) <= TownCols && System.Math.Abs(o.y - h.y) <= TownRows).ToList();
-				var best = homes.OrderByDescending(h => Near(h).Count).First();
+				int bx = p.SpawnX, by = p.SpawnY;
+				bool known = Predicates.InBounds(bx, by - 1) && (Main.netMode != Terraria.ID.NetmodeID.MultiplayerClient
+					|| Main.sectionManager.SectionLoaded(Netplay.GetSectionX(bx), Netplay.GetSectionY(by - 1)));
+				bool stands = !known || Main.tile[bx, by - 1].HasTile && Terraria.ID.TileID.Sets.IsValidSpawnPoint[Main.tile[bx, by - 1].TileType];
+				int npcs = CountNear(town, bx, by), nch = CountNear(chests, bx, by);
+				// 地牢里的床(12-07 克的重生点被改到地牢 (1009,1429))旁边全是地牢箱子,不能只看箱子数:床在地牢墙上时只认城镇 NPC
+				bool dungeon = known && Main.tile[bx, by - 1].WallType < Main.wallDungeon.Length && Main.wallDungeon[Main.tile[bx, by - 1].WallType];
+				if (stands && (npcs >= 2 || nch >= 3 && !dungeon))
+				{
+					src = $"重生点的床({npcs} 个城镇 NPC、{nch} 个箱子在附近{(known ? "" : ";床那一格没同步到,没验床还在不在")})";
+					return (bx, by - 1);
+				}
+			}
+			// ③ 城镇 NPC 最多的一片
+			if (town.Count > 0)
+			{
+				List<(int x, int y)> Near((int x, int y) h) => town.Where(o => System.Math.Abs(o.x - h.x) <= TownCols && System.Math.Abs(o.y - h.y) <= TownRows).ToList();
+				var best = town.OrderByDescending(h => Near(h).Count).ThenByDescending(h => CountNear(chests, h.x, h.y)).First();
 				var members = Near(best);
-				if (members.Count >= 2 || homes.Count == 1)
+				if (members.Count >= 3 || town.Count == members.Count && members.Count >= 1 && CountNear(chests, best.x, best.y) >= 3)
 				{
 					double mx = members.Average(m => m.x), my = members.Average(m => m.y);
 					var c = members.OrderBy(m => (m.x - mx) * (m.x - mx) + (m.y - my) * (m.y - my)).First();
-					src = $"城镇 NPC 最多的一片({members.Count} 个 NPC 的家)";
+					src = $"城镇 NPC 最多的一片({members.Count} 个 NPC,家没同步到的按站的地方;附近 {CountNear(chests, c.x, c.y)} 个箱子)";
 					return (c.x, c.y - 1);
 				}
 			}
-			src = "世界出生点";
+			// ④ 箱子最多的一片
+			if (chests.Count >= 4)
+			{
+				var best = chests.OrderByDescending(h => CountNear(chests, h.x, h.y)).First();
+				int cnt = CountNear(chests, best.x, best.y);
+				if (cnt >= 4) { src = $"箱子最多的一片({cnt} 个箱子)"; return best; }
+			}
+			src = "世界出生点(没有床/城镇 NPC/箱子聚集可认)";
 			return (Main.spawnTileX, Main.spawnTileY - 1);
 		}
 

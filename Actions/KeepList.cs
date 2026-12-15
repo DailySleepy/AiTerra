@@ -149,6 +149,8 @@ namespace AiTerra
 		public static bool IsBossSummon(Item it)
 		{
 			if (it == null || it.IsAir) return false;
+			// 12-08:排序表里混着魔镜/手机/海螺/生命水晶这类,不是召唤物(同 SleepRate.NotSummon,12-06 克 K10)
+			if (SleepRate.NotSummon.Contains(it.type)) return false;
 			if (it.type < ItemID.Sets.SortingPriorityBossSpawns.Length && ItemID.Sets.SortingPriorityBossSpawns[it.type] >= 0) return true;
 			return SummonExtra.Contains(it.type);
 		}

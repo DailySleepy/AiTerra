@@ -218,6 +218,41 @@ namespace AiTerra
 			return hb;
 		}
 
+		// ── 【磁球当场地技能】(12-07 直播 bug 汇总 #8:主播把磁球排第一,输出很低,几次让换;主播:"磁球应该跟云雨法杖一样的") ──
+		// 原版(tML 1.4.4.9 / 1.4.5.8 一样,Item 1266、Projectile 254 AI_047_MagnetSphere):一发 20 帧、14 魔力,放出一个 1.2px/帧慢飘的球,
+		// 活 900 帧(15 秒),每 9 帧朝它 300px(横+竖)内、看得见的一只怪放一道电(255,伤害=武器伤害)。
+		// 关键:新放的球每帧把同一个人旧的球 timeLeft 改成 30,timeLeft<30 的球不再放电 —— 当主武器每 20 帧按一下,
+		// 场上永远只有刚放出来(离人 24px 以内)的那个在打,而且只打人身边 18 格内的;boss 在 30~50 格外就一下都打不到。
+		// 现在按场地技能放:自己还活着的球够得着目标(300px 内、看得见)就不放;够不着、或者没有了,目标在 MagnetCastPx 内、
+		// 中间不挡才放一个(瞄着目标,球朝它飘)。不进主武器轮换(Reserved),其余时间用主武器
+		public static bool IsMagnet(Item it) => it != null && !it.IsAir && it.type == ItemID.MagnetSphere;
+		const float MagnetZapPx = 300f;      // 原版放电范围(横+竖)
+		const float MagnetCastPx = 300f + 1.2f * 120f;   // 放出去 2 秒内飘得进放电范围(球 1.2px/帧)
+		const int MagnetLiveTicks = 30;      // 原版 timeLeft<30 不放电
+
+		static float Manhattan(Vector2 a, Vector2 b) => System.Math.Abs(a.X - b.X) + System.Math.Abs(a.Y - b.Y);
+
+		internal static int TryMagnet(Player p, NPC target, int type, out string why)
+		{
+			int slot = Find(p, type);
+			if (slot < 0) { why = "身上没有(或没蓝)"; return -1; }
+			int proj = p.inventory[slot].shoot > 0 ? p.inventory[slot].shoot : ProjectileID.MagnetSphereBall;
+			for (int i = 0; i < Main.maxProjectiles; i++)
+			{
+				var pr = Main.projectile[i];
+				if (pr == null || !pr.active || pr.owner != p.whoAmI || pr.type != proj || pr.timeLeft <= MagnetLiveTicks) continue;
+				if (Manhattan(pr.Center, target.Center) < MagnetZapPx - 16f && Collision.CanHit(pr.Center, 1, 1, target.Center, 1, 1))
+				{ why = $"磁球还够得着它(还剩{pr.timeLeft / 60}秒)"; return -1; }
+			}
+			float gap = Manhattan(p.Center, target.Center);
+			if (gap > MagnetCastPx) { why = $"太远(横+竖 {(int)(gap / 16f)} 格,球飘不过去)"; return -1; }
+			if (!Collision.CanHitLine(p.Center, 1, 1, target.Center, 1, 1)) { why = "被挡"; return -1; }
+			why = $"放磁球 横+竖 {(int)(gap / 16f)} 格";
+			int hb = FieldHome(slot, ref why);
+			if (hb >= 0) FieldAim = target.Center;
+			return hb;
+		}
+
 		// ── 【彩虹枪当场地技能】(11-27 主播:"彩虹枪做成像雨云法杖那样的场地技能") ──
 		// 原版(1.4.5.8 反编译 Item 1260 / Projectile 250、251 aiStyle 46 / Player.ItemCheck_Shoot):彩虹枪 40 帧一发、20 魔力,
 		// 射出 RainbowFront(250,不伤怪、撞方块就没,速度每帧归一到 15.95×1.25≈19.9px)。它每帧 ai0 += 1(往上飞时再加 -vy/3),

@@ -261,15 +261,20 @@ namespace AiTerra
 				if (Main.GameUpdateCount - _dropLogAt > 300) { _dropLogAt = Main.GameUpdateCount; DiagLog.Write($"[loot] 不捡 {item.Name}x{item.stack}:{why}"); }
 				return true;
 			}
-			// 捡东西这一趟要捡的(没点名 = 怪物掉的;点名 = 那几种):/loot 的 only/skip/留格规则对它放行(以前整个放行,路上路过的杂物也一起吸)
-			if (LootSweep.Targets(item)) return false;
-			if (Only == null && Skip == null && ReserveSlots <= 0) return false;
+			// 捡东西这一趟要捡的(没点名 = 怪物掉的;点名 = 那几种):留格规则对它放行(以前整个放行,路上路过的杂物也一起吸)。
+			// 【12-07 #3b:设了 /loot skip 的凝胶、雪块还是进包】克日志 1207_203811:808657 skip 里已有凝胶,815988/821109 打完怪的捡东西(没点名)
+			// 照样"去捡 凝胶",随后又得 /drop 凝胶x30。原因是这里对"这一趟要捡的"整个放行,没点名的一趟 = 所有怪物掉的,skip/only 全被绕过;
+			// 原版路过吸东西(CanPickup)也走这里,捡东西那一趟在跑时同样被放行。现在只有明确点名的(上面 NamesExplicitly 已放行)才不看 skip/only,
+			// 没点名的怪物掉落照样受 skip/only 管,只放开留格规则
+			bool sweepWants = LootSweep.Targets(item);
+			if (Only == null && Skip == null && (ReserveSlots <= 0 || sweepWants)) return false;
 			if (AlwaysWanted(item)) return false;
 			if (HarvestWants(item.type)) return false;
 			// 合成腾格子时自己扔出去、等着捡回来的(ThrowItems)
 			foreach (var m in ThrowItems.Thrown) if (m.Who == item.whoAmI && m.Type == item.type) return false;
 			if (Skip != null && Skip.Contains(item.type)) { why = "在 /loot skip 里,不捡"; return true; }
 			if (Only != null && !Only.Contains(item.type)) { why = "不在 /loot only 里,不捡"; return true; }
+			if (sweepWants) return false;
 			if (ReserveSlots > 0 && JunkBlock(item) && !StacksIn(p, item) && ThrowItems.FreeSlots() <= ReserveSlots)
 			{ why = $"背包只剩 {ReserveSlots} 格以内,普通方块不占新格(留给宝藏袋/生命果)"; return true; }
 			return false;

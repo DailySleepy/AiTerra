@@ -1743,8 +1743,42 @@ namespace AiTerra
 			if (NearLava(c.x, c.y)) s += LavaPenalty;
 			if (_badCells.Count > 0 && NearBad(c)) s += BadNearPenalty;
 			// 危险群系往后排(11-23 大师档第一天:最近的矿在地下沙漠,一头扎进去死了 7 次;默认要排除的在 MineTable 那边已经去掉了)
-			if (_danger != null) s += _danger.Penalty(c.x, c.y);
+			if (_danger != null) s += DangerPenalty(p, c, dx + System.Math.Abs(dy));
 			return s;
+		}
+
+		// 【近处的矿别因为群系加分让给远处的】(12-06 克 K6"旁边有叶绿不挖,直接拉绳走"。克 1206 日志 464521→465071:
+		// 54 格外那片叶绿在"丛林、腐化"(地下邪恶 +100 分 = 154),152 格外那片只是丛林(152 分),人就丢下近的拉绳去远的)。
+		// 群系分是"别专门跑进那片去"的意思:人已经站在同一类危险群系里、或者矿就在身边(NearBiomeCells 格内按距离打折),
+		// 再加满分只会让人离开身边去跑远路(路上更危险)。挨着岩浆/机关的分(Hazard)是那条矿自己的,照加
+		const int NearBiomeCells = 40;
+		static int DangerPenalty(Player p, (int x, int y) c, int dist)
+		{
+			var j = _danger.Judge(c.x, c.y);
+			int biome = j.penalty;
+			if (biome > 0 && j.rule != null)
+			{
+				if (_danger.Judge(Col(p), FeetRow(p)).rule == j.rule) biome = 0;
+				else if (dist < NearBiomeCells) biome = biome * dist / NearBiomeCells;
+			}
+			return biome + _danger.Hazard(c.x, c.y).penalty;
+		}
+
+		// 【两个 AI 别抢同一处】(12-07 #9:克和鱼一起挖生命果,两人同时往同一颗跑)。在挖(doing 里有 harvest)的队友离这一处比我近
+		// (一样近按玩家编号小的先),而且就在 MateNearCells 格内:这处让给他,往后排 MateYieldPenalty 分(不排除:他走了/挖不了还会轮到我)
+		const int MateNearCells = 60, MateYieldPenalty = 300;
+		static List<(int who, int x, int y)> _mates;
+		static int MateYield(Player p, (int x, int y) c, int myDist, out string who)
+		{
+			who = null;
+			if (_mates == null || _mates.Count == 0) return 0;
+			foreach (var (w, mx, my) in _mates)
+			{
+				int md = System.Math.Abs(c.x - mx) + System.Math.Abs(c.y - my);
+				if (md > MateNearCells) continue;
+				if (md < myDist || md == myDist && w < p.whoAmI) { who = Main.player[w].name; return MateYieldPenalty; }
+			}
+			return 0;
 		}
 
 		static (int x, int y)? BestSeed(Player p)
@@ -1752,6 +1786,11 @@ namespace AiTerra
 			bool waterOk = WaterOk(p);
 			(int x, int y)? best = null;
 			int bestS = int.MaxValue;
+			// 最近的那处(不管分):挑的比它远 30 格以上时记一笔为什么(K6 以后好查)
+			(int x, int y)? nearest = null;
+			int nearD = int.MaxValue, nearS = 0, bestD = 0;
+			string yieldWho = null; int yielded = 0;
+			try { _mates = Main.netMode == Terraria.ID.NetmodeID.MultiplayerClient ? TeamStatus.MatesDoingAt("harvest") : null; } catch { _mates = null; }
 			foreach (var c in _pool)
 			{
 				if (_skipped.Contains(c) || !Present(c)) continue;
@@ -1766,8 +1805,16 @@ namespace AiTerra
 				// 11-24 克文第 1 条:没有岩浆免疫时,挖开会放进岩浆、或者站位挨着岩浆的格不挖
 				if (LavaBail.Exposed(p, c.x, c.y)) { _skipped.Add(c); _lavaSkipped++; continue; }
 				int s = SeedScore(p, c, waterOk);
-				if (s < bestS) { bestS = s; best = c; }
+				int d = System.Math.Abs(c.x - Col(p)) + System.Math.Abs(c.y - FeetRow(p));
+				int my = MateYield(p, c, d, out string mw);
+				if (my > 0) { s += my; yielded++; yieldWho ??= mw; }
+				if (d < nearD) { nearD = d; nearest = c; nearS = s; }
+				if (s < bestS) { bestS = s; best = c; bestD = d; }
 			}
+			if (yielded > 0) DiagLog.Write($"[harvest] {_label}:{yielded} 处让给离得更近、也在挖的队友 {yieldWho}(往后排 {MateYieldPenalty} 分)");
+			if (best is { } b && nearest is { } n && bestD - nearD >= 30)
+				DiagLog.Write($"[harvest] {_label}:没挑最近的 ({n.x},{n.y}) {nearD} 格(分 {nearS}{(_danger != null ? $",群系 {_danger.Where(n.x, n.y)} 群系分 {_danger.Judge(n.x, n.y).penalty} 机关/岩浆分 {_danger.Hazard(n.x, n.y).penalty}" : "")}"
+					+ $"{(InWater(n.x, n.y) ? ",挨着水" : "")}{(NearLava(n.x, n.y) ? ",挨着岩浆" : "")}{(_badCells.Count > 0 && NearBad(n) ? ",挨着走不过去的格" : "")}),挑了 ({b.x},{b.y}) {bestD} 格(分 {bestS})");
 			return best;
 		}
 

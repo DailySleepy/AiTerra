@@ -175,6 +175,8 @@ namespace AiTerra
 			"died", "respawned", "teammate_died", "player_chat",
 			// 11-24:床边重生点失效(SpawnWatch)
 			"spawn_invalid",
+			// 12-07:重生点变了(接口改的、床坏了游戏清的、自动右键碰到床被改回的,见 SpawnWatch.WatchChange)
+			"spawn_changed",
 			// 11-24:手上没活连续 20 秒(之后一直闲着每 30 秒一次),叫醒去自己找事做(Infra/IdleWatcher.cs)。忙的时候不会发
 			"idle",
 			// 11-24:/idle {"wake_at":...} 到点叫醒

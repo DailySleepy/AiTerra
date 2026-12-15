@@ -12,9 +12,18 @@ namespace AiTerra
 		public static bool Sellable(Player p, Item it) =>
 			it != null && !it.IsAir && it.value > 0 && it.ModItem?.Mod?.Name != "AiTerra" && Why(p, it) != null;
 
-		public static string Why(Player p, Item it)
+		// 【12-07 修 12-06 克 K1:出售策略默认不卖护甲和武器】克把叶绿套给了主播,背包里备用的神圣三件在存箱途中被当"淘汰的护甲"卖给了油漆工
+		// (身上穿着防御更高的,神圣那套稀有度比身上低,FullNewSet 不保)。现在:
+		//   · 武器(有伤害、不是镐斧锤钓竿的)出售策略一律不卖,要卖得 /sell {"items":[...]} 点名;
+		//   · 护甲默认不卖。ArmorAuto(/sell {"armor_auto":true} 打开,不存盘)或这一单 /sell {"policy":true,"armor":true} 才按 ObsoleteArmor 的严格规则卖
+		public static bool ArmorAuto = false;
+
+		// armor:这一单卖不卖淘汰护甲(null = 跟 ArmorAuto)
+		public static string Why(Player p, Item it, bool? armor = null)
 		{
 			if (it == null || it.IsAir || it.favorited) return null;
+			// 武器不卖(12-07 K1):镐斧锤钓竿走下面的"淘汰的工具";弹药、消耗品另算(策略本来也不卖)
+			if (it.damage > 0 && it.pick <= 0 && it.axe <= 0 && it.hammer <= 0 && it.fishingPole <= 0 && it.ammo <= 0 && !it.consumable) return null;
 			// 回城物品(魔镜一类)、魂/钥匙/boss 召唤物(11-19,见 IsTravel、KeepList.Category)策略一律不卖
 			if (IsTravel(it) || KeepList.Category(it) != null) return null;
 			// 11-30 传奇档第 22 条:鲸尾结(钓鱼饵,不消耗)不卖
@@ -47,7 +56,7 @@ namespace AiTerra
 				if (inner.EndsWith("Trophy") || (it.Name ?? "").Contains("纪念章")) return "纪念章";
 			}
 			if (Obsolete(p, it) is { } tool) return tool;
-			if (ObsoleteArmor(p, it)) return "淘汰的护甲";
+			if ((armor ?? ArmorAuto) && ObsoleteArmor(p, it)) return "淘汰的护甲";
 			return null;
 		}
 
@@ -110,7 +119,54 @@ namespace AiTerra
 			if (RecentlyUnequipped(it.type)) return false;
 			if (it.rare > worn.rare) return false;
 			if (FullNewSet(p, it)) return false;
+			// 12-07 K1:身上(背包+穿着)凑得齐整套的,不管稀有度都当备用套装留着(以前要这套稀有度不低于穿着的,神圣套就被卖了)
+			if (FullSet(p, it)) return false;
+			// 12-07 K1:同部位得有比它好的备用(背包 0~57 别的格、附近已知箱子里的)才卖,而且它要比所有备用都差 —— 最好的那件备用永远留着
+			if (!WorseThanAllSpares(p, it, part)) return false;
 			return true;
+		}
+
+		// 同部位的备用(不算它自己、不算穿着的、不算时装):至少有一件,而且每件防御都比它高
+		static bool WorseThanAllSpares(Player p, Item it, int part)
+		{
+			int spares = 0;
+			bool worse = true;
+			void Look(Item x)
+			{
+				if (x == null || x.IsAir || ReferenceEquals(x, it) || x.vanity) return;
+				int xp = x.headSlot >= 0 ? 0 : x.bodySlot >= 0 ? 1 : x.legSlot >= 0 ? 2 : -1;
+				if (xp != part) return;
+				spares++;
+				if (x.defense <= it.defense) worse = false;
+			}
+			for (int i = 0; i < 58 && i < p.inventory.Length; i++) Look(p.inventory[i]);
+			// 附近(150 格内)客户端已知内容的箱子:联机没打开过的箱子里是空的,看不到就当没有(只会更保守)
+			int px = (int)(p.Center.X / 16f), py = (int)(p.Center.Y / 16f);
+			for (int c = 0; c < Main.maxChests; c++)
+			{
+				var ch = Main.chest[c];
+				if (ch == null || ch.item == null || System.Math.Abs(ch.x - px) > 150 || System.Math.Abs(ch.y - py) > 150) continue;
+				foreach (var x in ch.item) Look(x);
+			}
+			return spares > 0 && worse;
+		}
+
+		// 背包 + 穿着的凑得齐 it 那一套(头身腿),不看稀有度
+		static bool FullSet(Player p, Item it)
+		{
+			string key = SetKey(it);
+			if (key.Length == 0) return false;
+			bool head = false, body = false, legs = false;
+			void Look(Item x)
+			{
+				if (x == null || x.IsAir || x.vanity || SetKey(x) != key) return;
+				if (x.headSlot >= 0) head = true;
+				if (x.bodySlot >= 0) body = true;
+				if (x.legSlot >= 0) legs = true;
+			}
+			for (int i = 0; i < 58 && i < p.inventory.Length; i++) Look(p.inventory[i]);
+			for (int i = 0; i < 3; i++) Look(p.armor[i]);
+			return head && body && legs;
 		}
 
 		// ───── 刚拿到的护甲 ─────

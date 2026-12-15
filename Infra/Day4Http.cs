@@ -51,11 +51,25 @@ namespace AiTerra
             // 装了「更好的体验」实测会放宽(露天平台上的床、床头堵了石块都算合法)。复活时游戏按同一个函数再查一遍,不过就回世界出生点
             if (!Player.CheckSpawn(sx, sy))
                 return Day2Http.Fail("bed_not_valid", 409, $"床({sx},{sy})原版不认:{SpawnWatch.Why(sx, sy)}");
+            int ox = p.SpawnX, oy = p.SpawnY;
+            SpawnWatch.Allow("/set_spawn");   // 12-07:点名改的,SpawnWatch 不当成误改拦回去
             p.ChangeSpawn(sx, sy);
             Chatter.Say($"[AiTerra] 重生点设在床边({sx},{sy})", 120, 255, 120);
             DiagLog.Write($"[spawn] 重生点 ({sx},{sy}) 床格({bx},{by})");
-            return Day2Http.Ok(new { ok = true, spawn_x = sx, spawn_y = sy, bed = new[] { bx, by },
-                note = "复活时游戏会再查一遍这张床(床还在、床头没被挡、房间);之后床被拆/被挡住会发 spawn_invalid 事件,/spawn_status 随时查" });
+            // 12-06 克 K11:离最近的护士超过 NurseRetreat.NurseFarCells 格,打 boss 残血时护士撤退会 skipped,设的时候就说
+            bool near = NurseRetreat.SpawnNearNurse(p, out int nd, out string nt);
+            return Day2Http.Ok(new { ok = true, spawn_x = sx, spawn_y = sy, bed = new[] { bx, by }, was = new[] { ox, oy },
+                nurse_ok = near, nurse_dist = nd, nurse = nt,
+                warning = near ? null : $"这张床离护士太远({nt}):打 boss 时护士撤退会失效(残血回城够不着护士,只能原地喝药)。要护士撤退就把重生点设在护士 {NurseRetreat.NurseFarCells} 格内的床",
+                note = "复活时游戏会再查一遍这张床(床还在、床头没被挡、房间);之后床被拆/被挡住会发 spawn_invalid 事件,重生点有任何变化发 spawn_changed,/spawn_status 随时查" });
+        }
+
+        // /spawn_status、/clear_spawn 回包里的护士那几项
+        static object NurseInfo(Player p)
+        {
+            bool near = NurseRetreat.SpawnNearNurse(p, out int nd, out string nt);
+            return new { ok = near, dist = nd, text = nt, threshold = NurseRetreat.NurseFarCells,
+                warning = near ? null : "打 boss 时护士撤退会失效(回城落在重生点,够不着护士)" };
         }
 
         public static (int Status, string Body) Dispatch(string path, string payload)
@@ -129,8 +143,11 @@ namespace AiTerra
                     if (Main.gameMenu || p == null || !p.active) return Day2Http.Fail("no_player", 409);
                     bool bedSet = p.SpawnX >= 0 && p.SpawnY >= 0;
                     string why = bedSet ? SpawnWatch.Why(p.SpawnX, p.SpawnY) : "";
+                    // 12-06 K11/12-07 #7:回出生点有没有效、离护士多远、最近一次是谁改的
                     return Day2Http.Ok(new { ok = true, bed_spawn = bedSet, spawn = bedSet ? new[] { p.SpawnX, p.SpawnY } : null, valid = bedSet && why.Length == 0,
-                        problem = why, world_spawn = new[] { Main.spawnTileX, Main.spawnTileY } });
+                        problem = why, world_spawn = new[] { Main.spawnTileX, Main.spawnTileY },
+                        respawn_at = bedSet && why.Length == 0 ? new[] { p.SpawnX, p.SpawnY } : new[] { Main.spawnTileX, Main.spawnTileY },
+                        nurse = NurseInfo(p), last_change = SpawnWatch.LastChange });
                 });
 
                 // 取消重生点,回到世界出生点(主播 11-10:"床有取消复活点的功能吗")。等于原版在自己那张床上再右键一次。
@@ -140,10 +157,11 @@ namespace AiTerra
                     var p = Main.LocalPlayer;
                     if (Main.gameMenu || p == null || !p.active) return Day2Http.Fail("no_player", 409);
                     int ox = p.SpawnX, oy = p.SpawnY;
+                    SpawnWatch.Allow("/clear_spawn");
                     p.RemoveSpawn();
                     Chatter.Say("[AiTerra] 重生点已取消,回到世界出生点", 120, 255, 120);
                     DiagLog.Write($"[spawn] 取消重生点(原来 ({ox},{oy})),回到世界出生点 ({Main.spawnTileX},{Main.spawnTileY})");
-                    return Day2Http.Ok(new { ok = true, was = new[] { ox, oy }, world_spawn = new[] { Main.spawnTileX, Main.spawnTileY } });
+                    return Day2Http.Ok(new { ok = true, was = new[] { ox, oy }, world_spawn = new[] { Main.spawnTileX, Main.spawnTileY }, nurse = NurseInfo(p) });
                 });
 
                 return Day2Http.Fail("not_found", 404);

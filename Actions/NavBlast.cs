@@ -1,3 +1,4 @@
+using System.Linq;
 using System.Collections.Generic;
 using Microsoft.Xna.Framework;
 using Terraria;
@@ -216,7 +217,7 @@ namespace AiTerra
 			_retreatNear = retreat == null;
 			_retreat = retreat ?? OrbBomb.FallbackRetreat(p, _throw, _crumbs, safe);
 			if (_retreatNear) DiagLog.Write($"[navblast] #{_jobId} 没找到离落点 {safe} 格以上的稳妥退路,照扔,跑去 ({_retreat.X},{_retreat.Y})");
-			_frames = _heldFrames = _heldTotal = _waitHp = 0;
+			_frames = _heldFrames = _heldTotal = _waitHp = _mateWait = 0;
 			_before = p.CountItem(OrbBomb.Bombs[_bombIdx].item);
 			_hardBefore = OrbBomb.HardAround(p, _wall, OrbBomb.Bombs[_bombIdx].radius + 1);
 			_projBefore = OrbBomb.OwnBombs();
@@ -251,6 +252,9 @@ namespace AiTerra
 			return null;
 		}
 
+		const int MateExtra = 4, MateWaitTicks = 20 * 60;
+		static int _mateWait;
+
 		static void Throw(Player p)
 		{
 			// 退路不稳妥又残血(大师新档 100 血,自己的炸弹炸一下几十血):先站着回点血,最多 20 秒
@@ -259,6 +263,20 @@ namespace AiTerra
 				if (_waitHp++ == 0) DiagLog.Write($"[navblast] #{_jobId} 跑不开、血只有 {p.statLife}/{p.statLifeMax2},等回点血再扔");
 				return;
 			}
+			// 【落点附近有别的玩家就不扔】(12-06 克 K16:施工清地形把站在场地里的主播炸死)。落点 爆炸半径+MateExtra 格内有人:
+			// 不扔,在游戏聊天里叫他站开;等 MateWaitTicks 还不走就认输(按原来的镐力不够报失败,原因写清楚),绝不在人旁边炸
+			var near = BlastSafety.OthersNear(new Vector2(_throw.HitX * 16f + 8f, _throw.HitY * 16f + 8f), OrbBomb.Bombs[_bombIdx].radius + MateExtra);
+			if (near.Count > 0)
+			{
+				if (_mateWait++ == 0)
+				{
+					DiagLog.Write($"[navblast] #{_jobId} 落点 ({_throw.HitX},{_throw.HitY}) {OrbBomb.Bombs[_bombIdx].radius + MateExtra} 格内有 {BlastSafety.Names(near)},先不扔");
+					BlastSafety.Warn("navblast", $"{string.Join("、", near.Select(o => o.name))},我要在 ({_throw.HitX},{_throw.HitY}) 用炸弹开路,你在爆炸范围里,请先离开 {OrbBomb.Bombs[_bombIdx].radius + MateExtra} 格以外", 20000);
+				}
+				if (_mateWait > MateWaitTicks) { _mateWait = 0; GiveUp($"有人站在爆炸范围里({BlastSafety.Names(near)}),等了 {MateWaitTicks / 60} 秒没走开,不炸"); }
+				return;
+			}
+			_mateWait = 0;
 			if (Combat.HoldsHand || !AxisLock.Take(Owner, Ax.Use, () => _ph == Ph.Throw))
 			{
 				if (++_heldTotal > 3600) { GiveUp("被怪缠住:战斗占着手累计 60 秒,一直扔不出炸弹"); return; }

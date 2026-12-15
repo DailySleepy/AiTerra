@@ -491,7 +491,8 @@ namespace AiTerra
 			}
 
 			if (req.UseItem) Player.controlUseItem = true;
-			if (req.UseTile) Player.controlUseTile = true;
+			// 12-07:agent 自己点名 /control 右键,碰到床改重生点算它点名改的(SpawnWatch 不拦回去)
+			if (req.UseTile) { Player.controlUseTile = true; SpawnWatch.Allow("/control 右键"); }
 			if (req.SmartCursor >= 0) Main.SmartCursorWanted_Mouse = req.SmartCursor == 1;
 			if (req.SelectedSlot is >= 0 and <= 9) Player.selectedItem = req.SelectedSlot;
 			if (!float.IsNaN(req.Mx) && !float.IsNaN(req.My)) Cursor.AimOffset(Player, req.Mx, req.My);

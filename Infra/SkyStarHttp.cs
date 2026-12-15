@@ -9,7 +9,7 @@ namespace AiTerra
 	//   /sky_islands                         全图空岛:左右边、顶/底、箱子、没开过几个(按离人横距)
 	//   /sky_side {}                         挑有没开过箱子的岛里最省的一边上去开箱;"x","y" 指定岛(给岛附近任意一格);"any":true 不看箱子
 	//             "side":"left|right"        只从这一边;"plan":true 只算不走;"keep_chest":true 开完不挖箱子
-	//             "down":"recall|rope|none"  开完怎么下来(默认有魔镜/回忆药水就回城,没有就留在岛上)
+	//             "down":"none|recall|rope"  开完怎么下来(默认 none 留在岛上,12-06 克 K9;要回城显式给 recall)
 	//   /sky_side_status                     阶段、计划、开箱结果、统计(各段用时、绳、出钩、钩跑、挨打/摔伤)
 	//   /sky_side_stop                       停
 	//   /stars {}                            状态+统计;"on":true|false 开关夜里自动捡;"radius":N;"go":true 现在去捡范围里的落星;"reset":true 清统计

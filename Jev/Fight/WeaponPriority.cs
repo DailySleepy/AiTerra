@@ -186,9 +186,18 @@ namespace AiTerra
 		}
 
 		// 【拿到一件东西】WeaponPriorityItem 的 OnPickup/OnCreated 调。只有本职业表里的武器才记一笔
-		public static void Gained(Item it, Player p)
+		// fresh:自己做的/买的(OnCreated 的配方、购买)—— 12-07 修 12-06 克 K3:魔法竖琴做出来在表里排第 86,不在前 hotbar_keep 名,
+		// 一直躺在背包 27 格;吹叶机(第 9)开袋就自动进了快捷栏,看着不一致,主播提醒才手动挪。现在自己做/买的武器另记一笔(_fresh),
+		// 下一次换快捷栏时:快捷栏有空格就放进去;没空格就顶掉快捷栏里排得比它靠后的本职业武器(前 N 名和专门用途的不动);都不行就记一句原因
+		public static void Gained(Item it, Player p, bool fresh = false)
 		{
 			Ready();
+			if (fresh && Enabled && p != null && p.whoAmI == Main.myPlayer && it != null && !it.IsAir && IsCatalogWeaponOrTool(it) && _my != null)
+			{
+				_fresh.Add(it.type);
+				_pending = true;
+				_pendingCombatOnly = false;
+			}
 			var my = _my;
 			if (my == null || !Enabled || it == null || it.IsAir || it.damage <= 0 || p == null || p.whoAmI != Main.myPlayer || !MyRank(it.type, out _)) return;
 			_pending = true;
@@ -228,6 +237,13 @@ namespace AiTerra
 			Ready();
 			if (!Active(p)) return false;
 			if (!_pending || (_pendingCombatOnly && !combat) || Main.GameUpdateCount < _nextSwap) return _ownsRanked;
+			// 12-07 K3:自己刚做/刚买的武器先放快捷栏(见 Gained 的 fresh)
+			if (_fresh.Count > 0)
+			{
+				int moved = PlaceFresh(p);
+				if (moved == 1) { _nextSwap = Main.GameUpdateCount + 30; _pending = true; return true; }
+				if (moved == 2) { _pending = true; return _ownsRanked; }   // 挥到一半,过会儿再来
+			}
 			var rank = _my;
 			var owned = new List<(int slot, int type, int r)>();
 			for (int i = 0; i < 50; i++)
@@ -270,6 +286,93 @@ namespace AiTerra
 				return true;
 			}
 			return true;
+		}
+
+		// ───── 12-07 K3:自己做/买的武器放快捷栏 ─────
+		static readonly HashSet<int> _fresh = new();
+
+		// 快捷栏里这一格能不能给别的武器让位:专门用途(召唤杖/哨兵杖/黄金雨/雨云/地狱烙印)、锁定的那把不让
+		static bool Special(Item it) =>
+			SummonUse.IsSummonTool(it) || DebuffWeapon.Applies(it) || ShieldParry.IsShieldItem(it.type)
+			|| WeaponRotation.OnlyItem > 0 && it.type == WeaponRotation.OnlyItem;
+
+		// 放一件 fresh 武器。返回 1 换了一把、2 挥到一半等会儿、0 这次没换(都处理完或放不下,放不下记原因)
+		static int PlaceFresh(Player p)
+		{
+			foreach (int t in _fresh.ToList())
+			{
+				bool inBar = false;
+				for (int i = 0; i < 10; i++) if (p.inventory[i]?.type == t) { inBar = true; break; }
+				int src = -1;
+				for (int i = 10; i < 50 && src < 0; i++) if (p.inventory[i] is { IsAir: false } x && x.type == t) src = i;
+				if (inBar || src < 0) { _fresh.Remove(t); continue; }
+				int myR = RankOr(t);
+				int dst = -1;
+				for (int i = 0; i < 10 && dst < 0; i++) if (p.inventory[i] == null || p.inventory[i].IsAir) dst = i;
+				if (dst < 0 && myR != int.MaxValue)
+				{
+					// 顶掉快捷栏里排得比它靠后、又不在身上前 hotbar_keep 名里的本职业武器(排得最后的那把)
+					int worstR = myR;
+					for (int i = 0; i < 10; i++)
+					{
+						var it = p.inventory[i];
+						if (it == null || it.IsAir || Special(it) || !MyRank(it.type, out int r) || TopOwned(p, it)) continue;
+						if (r > worstR) { worstR = r; dst = i; }
+					}
+				}
+				_fresh.Remove(t);
+				if (dst < 0)
+				{
+					Note($"新做/买的 {Lang.GetItemNameValue(t)}(本职业表{(myR == int.MaxValue ? "里没有" : $"第{myR + 1}")})没放进快捷栏:快捷栏没空格,也没有排得比它靠后的本职业武器可顶;"
+						+ "要用就 /weapon_priority {\"move\":\"名字\",\"to\":1,\"apply\":true} 或 /weapon_only 锁它(锁的会自动挪进快捷栏)");
+					continue;
+				}
+				if (dst == p.selectedItem && (p.itemAnimation > 0 || p.channel)) { _fresh.Add(t); return 2; }
+				var old = p.inventory[dst];
+				string oldName = old == null || old.IsAir ? "空格" : old.Name;
+				InventorySwap.SwapSlots(src, dst);
+				Note($"新做/买的 {Lang.GetItemNameValue(t)} 从背包 {src} 放进快捷栏 {dst}(换下 {oldName})");
+				return 1;
+			}
+			return 0;
+		}
+
+		// 【锁定的武器挪进快捷栏】(12-07 K3:克 /weapon_only 锁了魔法竖琴,可它在背包 27 格,自动战斗只用快捷栏,锁了等于没用)。
+		// 已经在快捷栏 / 身上没有:不动。挪的格子:空格 → 本职业排得最后的普通武器 → 别的普通武器(不动专门用途的、工具);都没有返回 -1
+		public static int ForceToHotbar(Player p, int type, out string note)
+		{
+			note = "";
+			if (p == null || type <= 0) return -1;
+			for (int i = 0; i < 10; i++) if (p.inventory[i]?.type == type) { note = $"已经在快捷栏 {i}"; return i; }
+			int src = -1;
+			for (int i = 10; i < 50 && src < 0; i++) if (p.inventory[i] is { IsAir: false } x && x.type == type) src = i;
+			if (src < 0) { note = "背包里没有这件(锁了也用不上;在箱子/宠物里先取出来)"; return -1; }
+			int dst = -1;
+			for (int i = 0; i < 10 && dst < 0; i++) if (p.inventory[i] == null || p.inventory[i].IsAir) dst = i;
+			if (dst < 0)
+			{
+				int worstR = -1;
+				for (int i = 0; i < 10; i++)
+				{
+					var it = p.inventory[i];
+					if (it == null || it.IsAir || it.type == type || Special(it) || !MyRank(it.type, out int r)) continue;
+					if (r > worstR) { worstR = r; dst = i; }
+				}
+			}
+			if (dst < 0)
+				for (int i = 9; i >= 0 && dst < 0; i--)
+				{
+					var it = p.inventory[i];
+					if (it != null && !it.IsAir && it.type != type && it.damage > 0 && !it.consumable && it.pick <= 0 && it.axe <= 0 && it.hammer <= 0 && it.fishingPole <= 0 && !Special(it)) dst = i;
+				}
+			if (dst < 0) { note = "快捷栏没空格,也没有能换下去的普通武器(只剩工具/专门用途的);手动腾一格再锁"; return -1; }
+			if (dst == p.selectedItem && (p.itemAnimation > 0 || p.channel)) p.itemAnimation = 0;
+			var old = p.inventory[dst];
+			string oldName = old == null || old.IsAir ? "空格" : old.Name;
+			InventorySwap.SwapSlots(src, dst);
+			note = $"从背包 {src} 挪进快捷栏 {dst}(换下 {oldName})";
+			Note($"锁定的 {Lang.GetItemNameValue(type)} " + note);
+			return dst;
 		}
 
 		static void Note(string s)
@@ -612,6 +715,7 @@ namespace AiTerra
 	public class WeaponPriorityItem : GlobalItem
 	{
 		public override bool OnPickup(Item item, Player player) { WeaponPriority.Gained(item, player); return true; }
-		public override void OnCreated(Item item, ItemCreationContext context) { if (!Main.dedServ) WeaponPriority.Gained(item, Main.LocalPlayer); }
+		// 12-07 K3:配方合成、购买算"自己做/买的",见 Gained 的 fresh
+		public override void OnCreated(Item item, ItemCreationContext context) { if (!Main.dedServ) WeaponPriority.Gained(item, Main.LocalPlayer, context is RecipeItemCreationContext or BuyItemCreationContext); }
 	}
 }

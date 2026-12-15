@@ -42,7 +42,8 @@
 | `-AiCount 1` | 只开 1 个 AI（最多 4 个） |
 | `-AiNames "小红","小蓝"` | AI 角色名 |
 | `-World 名字`、`-WorldSize 1/2/3`、`-Difficulty 0/1/2/3`、`-Seed 种子` | 世界名；新建时的大小（小/中/大）、难度（经典/专家/大师/旅行）、种子 |
-| `-ServerPort`、`-HttpBase`、`-BotBase` | 端口被占时换一组 |
+| `-ServerPort`、`-HttpBase` | 端口被占时换一组 |
+| `-BotBase 7781` | 另外开旧的 TCP 桥（7781、7782…），默认不开 |
 | `-SourceDir` | 从哪个 tModLoader 存档目录复制模组和设置（默认 `<文档>\My Games\Terraria\tModLoader`） |
 | `-Root` | 联机存档放哪（默认 `<文档>\My Games\Terraria\AiTerra-MP`） |
 | `-KeepSound` | AI 窗口不静音 |
@@ -63,12 +64,12 @@
 TML="<tModLoader 安装目录>"; MP="$HOME/AiTerra-MP"
 # 1. 服务器（第一次没有世界时，加 -config 指向一个写了 world=…、autocreate=2、worldname=… 的文本文件来新建）
 "$TML/dotnet/dotnet" "$TML/tModLoader.dll" -server -tmlsavedirectory "$MP/Server" -world "$MP/Server/Worlds/AiTerraWorld.wld" -port 7777 -players 8 -noupnp
-# 2. 每个 AI 客户端：单独的存档目录、HTTP 端口、桥端口；没有角色文件时 AITERRA_NEW_PLAYER 会让模组自动建一个
-AITERRA_HTTP_PORT=17878 AITERRA_BOT_PORT=7781 AITERRA_NEW_PLAYER="AI-1" \
+# 2. 每个 AI 客户端：单独的存档目录和 HTTP 端口；没有角色文件时 AITERRA_NEW_PLAYER 会让模组自动建一个
+AITERRA_HTTP_PORT=17878 AITERRA_NEW_PLAYER="AI-1" \
   "$TML/dotnet/dotnet" "$TML/tModLoader.dll" -tmlsavedirectory "$MP/AI1" -join 127.0.0.1 -port 7777 -player "$MP/AI1/Players/ai1.plr"
 ```
 
-每个存档目录里要有：`Mods/enabled.json`（含 `"AiTerra"`），不是从创意工坊装的话还要 `Mods/AiTerra.tmod`；AI 客户端的 `ModConfigs/AiTerra_Config.json` 写 `{"AiClient": true}`。第二个 AI 换成 AI2、17879、7782。
+每个存档目录里要有：`Mods/enabled.json`（含 `"AiTerra"`），不是从创意工坊装的话还要 `Mods/AiTerra.tmod`；AI 客户端的 `ModConfigs/AiTerra_Config.json` 写 `{"AiClient": true}`。第二个 AI 换成 AI2、17879。
 
 ## 设置
 
@@ -82,7 +83,7 @@ AITERRA_HTTP_PORT=17878 AITERRA_BOT_PORT=7781 AITERRA_NEW_PLAYER="AI-1" \
 
 - 每个游戏进程用不同的 `-tmlsavedirectory <目录>`，不然配置和角色会互相覆盖。
 - 环境变量 `AITERRA_HTTP_PORT`：给每个 AI 客户端分一个 HTTP 端口，AI 分别连自己那个。接口和单人一样。
-- 环境变量 `AITERRA_BOT_PORT`：模组底层的桥默认也用 7777，和服务器端口撞，同机开多个客户端时每个都要换一个。
+- 环境变量 `AITERRA_BOT_PORT`：模组底层还有一个旧的 TCP 桥（原 TerrariaBotMod 的 Python 接口），默认不开，只有设了这个变量才在那个端口开；用 HTTP 接口就不用管它。
 - 客户端用 `-join <IP> -port 7777 -player <角色文件路径>` 自动进服；`-player` 最好写完整路径。
 - 窗口不在前台也照常跑（模组配置里的后台运行）。
 

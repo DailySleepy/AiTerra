@@ -172,7 +172,13 @@ namespace AiTerra
 				foreach (var q in wantItems)
 				{
 					string s = (q ?? "").Trim();
-					if (s.Length > 0 && !int.TryParse(s, out _) && HttpServerSystem.ResolveItemNamePublic(s) <= 0) return "unknown_item(" + s + ")";
+					if (s.Length > 0 && !int.TryParse(s, out _) && HttpServerSystem.ResolveItemNamePublic(s) <= 0)
+					{
+						// 12-06 克 K14:认不出时把像的几个列出来,agent 照着改
+						string like = "";
+						try { ItemFuzzy.Resolve(s, out var cands); if (cands.Count > 0) like = ";像的:" + string.Join("、", cands.Select(c => $"{c.name}({c.id})")); } catch { }
+						return "unknown_item(" + s + ")" + like;
+					}
 				}
 			return null;
 		}

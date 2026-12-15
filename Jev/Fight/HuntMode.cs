@@ -147,13 +147,68 @@ namespace AiTerra
 
 		public static void SetOn(bool on)
 		{
+			// 12-06 鱼 #7 / 克 K7:关掉时狩猎发起的寻路/坐晶塔/回城一步都不许再走。已经关着也要查一遍(_ourNav 被氧气保护等清掉了、那趟寻路还在跑的情况)
+			if (!on) StopAllHuntNav(On ? "狩猎关了" : "狩猎已关,清掉残留的狩猎寻路");
 			if (On == on) return;
 			On = on;
 			var lp = Main.LocalPlayer;
 			DiagLog.Write($"[hunt] {(on ? "开" : "关")} 范围 {(lp != null && lp.active ? RangeLabel(lp) : $"半径 {RadiusCells} 格")}{(Dig ? $" 地下狩猎(人在地下就挖,每只最多 {DigCapCells} 格)" : " 不挖")}");
 			RetreatReset();
 			if (on) { ResetStats(); ClearReset(); _idleSince = 0; _relocVisited.Clear(); _relocStreak = 0; _relocKills0 = 0; _leash = 0; _anchorNav = false; _noNewTargets = false; }
-			if (!on) { StopOurNav("关了"); _target = -1; Last = "off"; _leash = 0; _anchorNav = false; }
+			if (!on) { StopOurNav("关了"); _target = -1; Last = "off"; _leash = 0; _anchorNav = false; _respawnHold = false; _patrolling = false; _relocating = false; _bossPausedFor = null; }
+		}
+
+		// 【关狩猎:停干净】狩猎自己发的寻路不一定还记在 _ourNav 上(氧气保护接管时清了标记、回中心那趟被 PylonRoute 接成坐晶塔/回城/传队友),
+		// 以前 StopOurNav 只在 _ourNav 时停、只停"目标正好是 _goal"的那趟。这里按狩猎用过的所有目标(追怪/回中心/撤退/巡逻换点)都对一遍,
+		// RecedingNav 在去其中任何一个就停(RecedingNav.Stop 连 PylonRoute 一起停);骑扫帚那趟也停
+		static void StopAllHuntNav(string why)
+		{
+			if (_ourNav) StopOurNav(why);
+			if (_ourFly) { _ourFly = false; BroomRide.StopFly(why); }
+			bool Hit(Point g) => g != Point.Zero && RecedingNav.RequestedWx == g.X && RecedingNav.RequestedWy == g.Y;
+			if (RecedingNav.Active && (Hit(_goal) || Hit(_anchorGoal) || Hit(_retreatGoal) || Hit(_patrolGoal)))
+			{
+				DiagLog.Write($"[hunt] {why}:停掉狩猎发的那趟寻路(去 ({RecedingNav.RequestedWx},{RecedingNav.RequestedWy}){(PylonRoute.IsRunning ? ",坐晶塔/回城路上" : "")})");
+				RecedingNav.Stop();
+			}
+			_ourNav = false; _anchorNav = false; _retreatNav = false; _patrolling = false; _relocating = false;
+		}
+
+		// 12-07 #1:全图有没有活着的 boss(事件 boss 归狩猎打、地牢守卫不算);有就返回本体
+		static string _bossPausedFor;
+		static NPC BossAliveAnywhere(Player p)
+		{
+			for (int i = 0; i < Main.maxNPCs; i++)
+			{
+				var n = Main.npc[i];
+				if (n == null || !n.active || n.life <= 0 || n.friendly || n.townNPC) continue;
+				var b = n.realLife >= 0 && n.realLife < Main.maxNPCs && Main.npc[n.realLife].active ? Main.npc[n.realLife] : n;
+				if (!b.boss || b.type == Terraria.ID.NPCID.DungeonGuardian || EventBoss(b)) continue;
+				// 四柱(月亮事件的塔)不算:柱子活着时狩猎正是去打柱子旁的怪
+				if (b.type is Terraria.ID.NPCID.LunarTowerVortex or Terraria.ID.NPCID.LunarTowerStardust or Terraria.ID.NPCID.LunarTowerNebula or Terraria.ID.NPCID.LunarTowerSolar) continue;
+				return b;
+			}
+			return null;
+		}
+
+		static void BossPause(Player p, NPC boss, bool near)
+		{
+			if (_bossPausedFor != null || EventBoss(boss)) return;
+			_bossPausedFor = boss.TypeName;
+			int d = (int)(Vector2.Distance(p.Center, boss.Center) / 16f);
+			DiagLog.Write($"[hunt] {boss.TypeName} 活着(离人 {d} 格{(near ? ",在场" : "")}):狩猎暂停,不追怪、不脱战、不回中心;boss 没了自动接着");
+			EventBus.Emit("hunt_paused", "{\"why\":\"boss_alive\",\"boss\":\"" + HttpServerSystem.JsonEscPublic(boss.TypeName) + "\",\"dist\":" + d
+				+ ",\"hint\":\"" + HttpServerSystem.JsonEscPublic($"{boss.TypeName} 还活着,狩猎自动暂停(不追怪/不脱战/不回中心);boss 死了或跑了自动接着,推 hunt_resumed。不想等就 /hunt {{\"on\":false}}") + "\"}");
+		}
+
+		static void BossResume(Player p)
+		{
+			if (_bossPausedFor == null) return;
+			DiagLog.Write($"[hunt] {_bossPausedFor} 没了,狩猎接着");
+			EventBus.Emit("hunt_resumed", "{\"why\":\"boss_gone\",\"boss\":\"" + HttpServerSystem.JsonEscPublic(_bossPausedFor) + "\"}");
+			_bossPausedFor = null;
+			_lastCheck = 0;
+			IdleReset(p);
 		}
 
 		public static void SetDig(bool dig)
@@ -319,9 +374,23 @@ namespace AiTerra
 			{
 				if (_ourNav) StopOurNav($"{boss.TypeName} 在场,交给走位");
 				_target = -1;
+				BossPause(p, boss, true);
 				Last = $"boss {boss.TypeName} in play, hunt paused (dodge handles)";
 				return;
 			}
+			// 【boss 活着整个狩猎暂停】(12-07 #1:打石巨人时护士撤退把克拉回家,boss 离人 150 格以外 BossInPlay 不算在场,
+			// 狩猎的脱战在家门口接着"血只剩 39%"往外撤、定点狩猎还要回中心)。全图有 boss(不算事件 boss、地牢守卫)活着:
+			// 不追怪、不脱战、不回中心,只等;boss 死了/跑了自动接着,推 hunt_paused / hunt_resumed
+			if (BossAliveAnywhere(p) is NPC farBoss)
+			{
+				if (_ourNav) StopOurNav($"{farBoss.TypeName} 还活着,狩猎暂停");
+				if (_retreating) EndRetreat(p, $"{farBoss.TypeName} 还活着,狩猎暂停(脱战也停)");
+				_target = -1; _leash = 0; _anchorNav = false;
+				BossPause(p, farBoss, false);
+				Last = $"paused: boss {farBoss.TypeName} alive ({(int)(Vector2.Distance(p.Center, farBoss.Center) / 16f)} cells away), hunt waits (no chase / retreat / return to center) until it dies or leaves";
+				return;
+			}
+			BossResume(p);
 			// 【脱战】(12-01 清单 2):血低于 retreat_hp 或视野里怪 ≥ retreat_crowd 就往来路撤、不找新怪,回血再接着(见 HuntRetreat.cs)
 			if (RetreatTick(p)) return;
 			// 【定点狩猎】每帧看离中心多远:回程中就到这里(不为弹幕停、不找新怪),见 HuntAnchor.cs
@@ -1170,6 +1239,7 @@ namespace AiTerra
 				+ $",\"event_first\":{(EventFirst ? "true" : "false")},\"target\":\"{esc(_target >= 0 && Main.npc[_target].active ? Main.npc[_target].TypeName : "")}\""
 				+ $",\"dig\":{(Dig ? "true" : "false")},\"digging_now\":{(digNow ? "true" : "false")},\"dig_cap\":{DigCapCells},\"target_dug\":{_targetDug}"
 				+ $",\"no_dig_why\":\"{esc(noDigWhy)}\",\"event_surface\":{(EventSurfaceOnly ? "true" : "false")},\"event_hold\":\"{esc(evNow)}\",\"respawn_hold\":{(_respawnHold ? "true" : "false")},\"last_death\":\"{esc(_lastDeath)}\""
+				+ $",\"paused_for_boss\":\"{esc(On ? _bossPausedFor : "")}\""
 				+ ",\"retreat\":" + RetreatJson()
 				+ $",\"no_dig_radius\":{{\"home\":{Nav.Game.DigGuard.HomeRadius},\"home_core\":{Nav.Game.DigGuard.HomeCoreRadius},\"home_free_below\":{Nav.Game.DigGuard.HomeFreeBelow},\"npc_home\":{Nav.Game.DigGuard.NpcHomeRadius},\"pylon\":{Nav.Game.DigGuard.PylonRadius},\"shimmer\":{Nav.Game.DigGuard.ShimmerRadius},\"blueprint_margin\":{Nav.Game.DigGuard.BlueprintMargin},\"shaft_margin\":{Nav.Game.DigGuard.ShaftMargin}}}"
 				// 够不着、拉黑中的怪(11-19 二·补5 A):哪只、在哪、为什么、还拉黑几秒

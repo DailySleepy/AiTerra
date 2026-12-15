@@ -237,7 +237,8 @@ namespace AiTerra
 				result.Add(same);
 			}
 			var cur = global::AiTerra.Arena.Current;
-			if (cur != null && global::AiTerra.Arena.IsRunning && !result.Any(b => ReferenceEquals(b, cur))) result.Add(cur);
+			// 暂停着(插队,12-06 鱼 #5)的那座也留着,接着建时还用同一个对象
+			if (cur != null && (global::AiTerra.Arena.IsRunning || global::AiTerra.Arena.IsSuspended) && !result.Any(b => ReferenceEquals(b, cur))) result.Add(cur);
 			_all = result;
 		}
 	}

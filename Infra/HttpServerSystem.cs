@@ -309,6 +309,16 @@ namespace AiTerra
 				try { ctx = listener.GetContext(); }
 				catch { return; }
 
+				// 来源不对(别的网站的网页、DNS rebinding)的一律 403,不派发也不升级 WebSocket。见 HttpSecurity.cs
+				string denied;
+				try { denied = HttpSecurity.Check(ctx.Request, out _); }
+				catch { denied = "bad_request"; }
+				if (denied != null)
+				{
+					HttpSecurity.Reject(ctx, denied);
+					continue;
+				}
+
 				string route = ctx.Request.Url.AbsolutePath;
 				if (route == "/ws" && ctx.Request.IsWebSocketRequest)
 					// 长连接,一直占到对方断开,单独一条线程
@@ -377,10 +387,15 @@ namespace AiTerra
 		private void Handle(HttpListenerContext ctx)
 		{
 			var res = ctx.Response;
-			// 浏览器查看器来自别的回环源;预检请求只答头,不派发
-			res.Headers["Access-Control-Allow-Origin"] = "*";
-			res.Headers["Access-Control-Allow-Methods"] = "GET, POST, OPTIONS";
-			res.Headers["Access-Control-Allow-Headers"] = "Content-Type";
+			// 浏览器查看器来自别的回环源:只回显认可的源(AcceptLoop 已经拒掉了别的),不再是 *;预检请求只答头,不派发
+			HttpSecurity.Check(ctx.Request, out string allowOrigin);
+			if (allowOrigin != null)
+			{
+				res.Headers["Access-Control-Allow-Origin"] = allowOrigin;
+				res.Headers["Vary"] = "Origin";
+				res.Headers["Access-Control-Allow-Methods"] = "GET, POST, OPTIONS";
+				res.Headers["Access-Control-Allow-Headers"] = "Content-Type";
+			}
 			if (ctx.Request.HttpMethod == "OPTIONS")
 			{
 				res.StatusCode = 204;
@@ -499,6 +514,8 @@ namespace AiTerra
 			IdleWatcher.NoteRequest(path);   // agent 亲自发请求也算"忙"
 			// 存/取箱在跑时挡掉导航类请求(Actions/StashGuard.cs)
 			if (StashGuard.Check(path, payload) is { } refused) return refused;
+			// 建场地在跑时回家存箱/寻路这类短任务插队:先暂停施工再执行(Infra/ArenaYield.cs,12-06 鱼 #5)
+			if (ArenaYield.Wrap(path, payload, query) is { } yielded) return yielded;
 			foreach (var fwd in DispatchForwards)
 				if (fwd.Owns(path)) return fwd.Run(path, payload, query);
 			foreach (var segment in RouteTable)

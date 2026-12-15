@@ -27,6 +27,48 @@ namespace AiTerra
 			return t.Count > 0 ? string.Join(",", t) : null;
 		}
 
+		// 【agent 的长任务不能两个一起驱动寻路】(12-07 #4:挖生命果 harvest 和重铸 reforge 同时跑,harvest 往丛林拉、reforge 往哥布林拉,
+		// 人被拖着来回跑;重铸 Walk 段只等"别人的寻路停了"就发自己的,两边轮流顶掉对方)。
+		// 规矩:后发起的长任务赢 —— 开工前把表里别的(在跑的)先停掉,回包写 preempted 说停了谁。表里是会自己走远路的 agent 任务,
+		// 同一组的(挖矿/开箱/砸珠子都是 harvest 那一套)不算互相顶
+		static readonly (string name, System.Func<bool> busy, System.Action<string> stop)[] LongNav =
+		{
+			("harvest", () => Harvest.IsRunning || MineMulti.Active || OrbBomb.IsRunning, why => { MineMulti.Stop(why); OrbBomb.Stop(why); Harvest.Stop(why); }),
+			("reforge", () => ReforgeJob.IsRunning, why => ReforgeJob.Stop(why)),
+			("shimmer_reroll", () => ShimmerReroll.IsRunning, why => ShimmerReroll.Stop(why)),
+			("sell", () => SellJob.IsRunning, why => SellJob.Stop(why)),
+			("home_stash", () => HomeStash.IsRunning, why => HomeStash.Stop(why)),
+			("stash", () => Stash.IsRunning && !HomeStash.IsRunning, why => Stash.Stop(why)),
+			("loot_go", () => LootSweep.IsRunning, why => LootSweep.Stop(why)),
+			("cactus", () => CactusJob.IsRunning, why => CactusJob.Stop(why)),
+			("pumpkin", () => PumpkinFarm.IsRunning, why => PumpkinFarm.Stop(why)),
+		};
+
+		// me 要开工:把别的长任务停掉,返回停了谁(逗号分开);没有返回 null。主线程调
+		public static string Preempt(string me)
+		{
+			List<string> stopped = null;
+			foreach (var (name, busy, stop) in LongNav)
+			{
+				if (name == me) continue;
+				bool running;
+				try { running = busy(); } catch { running = false; }
+				if (!running) continue;
+				try { stop($"被 {me} 顶掉(agent 新发的长任务,后发的优先)"); } catch (System.Exception e) { DiagLog.Write($"[navyield] 停 {name} 出错:{e.Message}"); }
+				(stopped ??= new List<string>()).Add(name);
+			}
+			if (stopped == null) return null;
+			// 有的 Stop 只收工不停寻路(Harvest 的 Finish),它发的那趟还会接着走:一起停(新任务还没发自己的寻路,调用方保证)
+			if (RecedingNav.Active) RecedingNav.Stop();
+			string list = string.Join(",", stopped);
+			DiagLog.Write($"[navyield] {me} 开工:先停掉 {list}(两个长任务不能同时驱动寻路)");
+			return list;
+		}
+
+		// 回包尾巴:,"preempted":"harvest","preempted_note":"..."
+		public static string PreemptJson(string stopped, string me) => string.IsNullOrEmpty(stopped) ? ""
+			: ",\"preempted\":\"" + HttpServerSystem.JsonEscPublic(stopped) + "\",\"preempted_note\":\"" + HttpServerSystem.JsonEscPublic($"{me} 开工前停掉了 {stopped}(两个长任务会抢寻路,后发的优先);要接着做先等 {me} 完") + "\"";
+
 		// 现在导航是谁在用(给被顶掉的任务写进结果)。exclude = 自己的任务名(列表里别把自己算进去)
 		public static string NavOwner(string exclude = null)
 		{

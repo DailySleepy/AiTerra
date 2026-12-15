@@ -303,7 +303,14 @@ namespace AiTerra
 			string text;
 			try
 			{
-				if (!string.IsNullOrEmpty(spec) && (spec.Contains('/') || spec.Contains('\\')) && System.IO.File.Exists(spec)) text = System.IO.File.ReadAllText(spec);
+				if (!string.IsNullOrEmpty(spec) && (spec.Contains('/') || spec.Contains('\\') || System.IO.Path.IsPathRooted(spec)))
+				{
+					// 带路径的模板只认 <存档目录>/AiTerra/templates/ 下面(或 AITERRA_FILE_ROOTS);以前给什么路径读什么(12-16 安全修复)
+					string full = HttpSecurity.ResolveFile("templates", spec, out string pathErr);
+					if (full == null) { why = pathErr; return null; }
+					if (!System.IO.File.Exists(full)) { why = $"没有模板 {full}"; return null; }
+					text = System.IO.File.ReadAllText(full);
+				}
 				else
 				{
 					string file = $"Build/Templates/{(string.IsNullOrEmpty(spec) ? DefaultTemplate : spec)}.json";

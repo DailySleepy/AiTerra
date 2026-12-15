@@ -36,8 +36,57 @@ namespace AiTerra
 		const int NurseTimeoutTicks = 45 * 60, RegenTimeoutTicks = 150 * 60, CooldownTicks = 10 * 60;
 		// 【护士离重生点太远就不回城】(12-02 K3:重生点设在左地牢的床,护士在家,建场地时残血 → 魔镜回了地牢的床,再寻路追 2480 格外的护士)。
 		// 回城落在重生点;重生点离最近的护士超过这么多格,回城也够不着她:不回城,原地喝药扛。追护士时她离人超过这么多格也不追,原地等血
-		const int NurseFarCells = 150;
+		// 12-06 克 K11:/set_spawn、/spawn_status、召 boss 前的检查(TileUse)都用这一个阈值,别各写各的
+		public const int NurseFarCells = 150;
 		static uint _lastSkipLog, _lastFarLog;
+
+		// 【护士上次在哪】(12-06 鱼 #3:护士在家却报"没有护士(死了或没住进来)")。当时刚来日食,家里 NPC 的家从 14 个掉到 9 个,
+		// 本机 Main.npc 里那一刻没有活着的护士(多半被日食的怪打死了、还没重生,也可能是联机那一刻没同步到)。
+		// 以前一次没找到就当"没有护士"不回城;现在记下最近一次看到的护士的家(homeTileX/Y,联机同步)和位置,
+		// NurseMemoryTicks 内没看到也按她的家算"重生点离护士多远",回城后在家再找(到家 NurseSyncWaitTicks 内找不到先等同步)
+		static Point _nurseLast = new(-1, -1);
+		static uint _nurseSeenAt;
+		const uint NurseMemoryTicks = 60 * 60 * 20;
+		const int NurseSyncWaitTicks = 120;
+
+		static void NoteNurse(NPC n)
+		{
+			_nurseSeenAt = Main.GameUpdateCount;
+			_nurseLast = n.homeTileX > 0 && n.homeTileY > 0 && !n.homeless ? new Point(n.homeTileX, n.homeTileY) : (n.Center / 16f).ToPoint();
+		}
+
+		// 离 at(格坐标)最近的护士:pos = 她现在的位置,或者(这一刻本机看不到时)上次看到的她的家;
+		// src = "" 现在看得到,否则说明是记下的位置。没有 = false
+		public static bool NurseNearest(Vector2 at, out int dist, out Point pos, out string src)
+		{
+			int best = NpcScan.Nearest(IsNurse, n => Vector2.Distance(n.Center / 16f, at), out float bd);
+			if (best >= 0)
+			{
+				NoteNurse(Main.npc[best]);
+				pos = (Main.npc[best].Center / 16f).ToPoint(); dist = (int)bd; src = "";
+				return true;
+			}
+			pos = _nurseLast; dist = -1; src = "";
+			if (_nurseLast.X < 0 || _nurseSeenAt == 0 || Main.GameUpdateCount - _nurseSeenAt > NurseMemoryTicks) return false;
+			dist = (int)Vector2.Distance(_nurseLast.ToVector2(), at);
+			src = $"这一刻本机没看到护士(可能刚被打死在等重生,或联机没同步到),按 {(Main.GameUpdateCount - _nurseSeenAt) / 60} 秒前看到的她的家算";
+			return true;
+		}
+
+		// 重生点(回城落点)离护士近不近:ok = NurseFarCells 格内。text 给回包/事件用
+		public static bool SpawnNearNurse(Player p, out int dist, out string text)
+		{
+			var sp = SpawnTile(p);
+			string spWhat = p.SpawnX >= 0 ? $"重生点(床)({sp.X},{sp.Y})" : $"重生点(世界出生点)({sp.X},{sp.Y})";
+			if (!NurseNearest(sp.ToVector2(), out dist, out var np, out string src))
+			{
+				text = $"没有护士(死了或没住进来,最近 {NurseMemoryTicks / 3600} 分钟也没看到过),回城到{spWhat}也治不了";
+				return false;
+			}
+			text = $"{spWhat}离最近的护士 ({np.X},{np.Y}) {dist} 格" + (src.Length > 0 ? $"({src})" : "");
+			if (dist > NurseFarCells) { text += $",超过 {NurseFarCells} 格,回城也够不着"; return false; }
+			return true;
+		}
 
 		enum Ph { Idle, Recall, Nurse, Regen, Done }
 		static Ph _ph = Ph.Idle;
@@ -94,19 +143,33 @@ namespace AiTerra
 		}
 
 		// 能替我扛 boss 的队友:活着、同队、离 boss MateCells 格内、自己不在回城
-		static Player MateHolding(Player p, NPC boss)
+		// 【12-07 #1:boss 战里三个人都回了家,场上没人,boss 脱战】以前只要找到一个"看起来在场"的队友就回:
+		// 两个 AI 同时残血时互相把对方当"在场",半秒一次的"在干什么"包还没到就一起回了城;真人主播倒了/也走了也照样回。现在:
+		//   ① 同一时间最多一个 AI 回城:有 AI 队友正在"回城找护士"(TeamStatus),我不回;
+		//   ② 同时残血错开:另一个 AI 队友也在场、血也低于 HpPct、编号比我小 → 它先回,我留下扛(两边看到的血一样,结论一致);
+		//   ③ 我回了以后场上还得有人:活着、离 boss MateCells 格内、不在回城的队友至少一个,没有 = 我是场上最后一个,不回。
+		// why = 不回的原因(给日志/事件)
+		static Player MateHolding(Player p, NPC boss, out string why)
 		{
-			if (Main.netMode != NetmodeID.MultiplayerClient) return null;
+			why = "";
+			if (Main.netMode != NetmodeID.MultiplayerClient) { why = "单人没有队友扛"; return null; }
+			Player holder = null, first = null;
 			foreach (var m in Main.player)
 			{
-				if (m == null || !m.active || m.dead || m.whoAmI == p.whoAmI) continue;
+				if (m == null || !m.active || m.whoAmI == p.whoAmI) continue;
 				if (p.team != 0 && m.team != p.team) continue;
+				if (!m.dead && TeamStatus.MateDoing(m.whoAmI).Contains("回城找护士")) { why = $"{m.name} 正在回城找护士(同一时间只回一个)"; return null; }
+				if (m.dead) continue;
 				if (boss != null && (Math.Abs(m.Center.X - boss.Center.X) > MateCells * 16f || Math.Abs(m.Center.Y - boss.Center.Y) > MateCells * 16f)) continue;
-				if (TeamStatus.MateDoing(m.whoAmI).Contains("回城找护士")) continue;
-				return m;
+				bool low = m.statLife < m.statLifeMax2 * HpPct / 100f;
+				if (low && TeamStatus.IsAi(m.whoAmI) && m.whoAmI < p.whoAmI) first ??= m;
+				else holder ??= m;
 			}
-			return null;
+			if (first != null) { why = $"{first.name} 也残血({first.statLife}/{first.statLifeMax2}),它先回城,我错开留在场上"; return null; }
+			if (holder == null) why = $"场上(boss {MateCells} 格内)没有别的活着、不在回城的队友,我是最后一个,回城 boss 会脱战";
+			return holder;
 		}
+		static Player MateHolding(Player p, NPC boss) => MateHolding(p, boss, out _);
 
 		static Player AnyMate(Player p)
 		{
@@ -136,6 +199,7 @@ namespace AiTerra
 		{
 			var p = Main.LocalPlayer;
 			if (Main.dedServ || p == null || !p.active) return;
+			if (Main.GameUpdateCount % 300 == 0) FindNurse(p);   // 12-06 鱼 #3:平时也记着护士在哪
 			if (Active && p.dead) { Finish("死了"); return; }
 			// 12-02 K3:关了开关还在 phase:regen「在家等血回到 75%」,要 /nurse_retreat_stop 才停。自动开的一轮跟着开关走;手动 go 的不管开关
 			// 12-05:boss 默认开的那一轮(_boss)看 BossAuto;boss 死了/跑了 Back 里自己收尾,这里不因为"boss 没了"提前停
@@ -168,12 +232,15 @@ namespace AiTerra
 				if (Main.GameUpdateCount - _lastFarLog > 1800) { _lastFarLog = Main.GameUpdateCount; Log($"血 {p.statLife}/{p.statLifeMax2}:{far},不回城,原地喝药扛"); Emit("skipped", far); }
 				return;
 			}
-			if (boss2 != null && MateHolding(p, boss2) == null)
+			if (boss2 != null && MateHolding(p, boss2, out string stay) == null)
 			{
+				// 12-07 #1:不回城就喝药扛(boss 战里的走位/拉开距离由战斗那边管)
+				if (p.potionDelay == 0 && p.statLife < p.statLifeMax2) PotionLog.By("残血但不回城(" + stay + ")", () => p.QuickHeal());
 				if (Main.GameUpdateCount - _lastNoMate > 600)
 				{
 					_lastNoMate = Main.GameUpdateCount;
-					Log($"血 {p.statLife}/{p.statLifeMax2} 但{(Main.netMode == NetmodeID.MultiplayerClient ? "队友不在场(死了/离 boss 太远/也在回城)" : "单人没有队友扛")},{boss2.FullName} 还在 → 留在场上喝药扛");
+					Log($"血 {p.statLife}/{p.statLifeMax2} 但{stay},{boss2.FullName} 还在 → 留在场上喝药扛");
+					Emit("stay", stay);
 				}
 				return;
 			}
@@ -187,19 +254,8 @@ namespace AiTerra
 		static Point SpawnTile(Player p) => p.SpawnX >= 0 && p.SpawnY >= 0 ? new Point(p.SpawnX, p.SpawnY) : new Point(Main.spawnTileX, Main.spawnTileY);
 
 		// 回城后够不够得着护士:重生点离最近的护士 NurseFarCells 格内 → true;否则 false,why 说清楚
-		static bool NurseFromSpawn(Player p, out string why)
-		{
-			var sp = SpawnTile(p);
-			Vector2 home = sp.ToVector2();
-			// 量的是格距(像素 /16 以后的直线距离)
-			int best = NpcScan.Nearest(IsNurse, n => Vector2.Distance(n.Center / 16f, home), out float bd);
-			string spWhat = p.SpawnX >= 0 ? $"重生点(床)({sp.X},{sp.Y})" : $"重生点(世界出生点)({sp.X},{sp.Y})";
-			if (best < 0) { why = $"没有护士(死了或没住进来),回城到{spWhat}也治不了"; return false; }
-			var nc = Main.npc[best].Center / 16f;
-			why = $"{spWhat}离最近的护士 ({(int)nc.X},{(int)nc.Y}) {(int)bd} 格";
-			if (bd > NurseFarCells) { why += $",超过 {NurseFarCells} 格,回城也够不着"; return false; }
-			return true;
-		}
+		// 量的是格距(像素 /16 以后的直线距离);12-06 鱼 #3:这一刻看不到护士时按上次看到的她的家算(见 NurseNearest)
+		static bool NurseFromSpawn(Player p, out string why) => SpawnNearNurse(p, out _, out why);
 
 		static bool NearNurse(Player p)
 		{
@@ -240,13 +296,20 @@ namespace AiTerra
 		static bool IsNurse(NPC n) => n.type == NPCID.Nurse;
 
 		// 离人最近的护士在 Main.npc 里的下标;没有 = -1
-		static int FindNurse(Player p) => NpcScan.Nearest(IsNurse, n => Vector2.DistanceSquared(n.Center, p.Center), out _);
+		static int FindNurse(Player p)
+		{
+			int w = NpcScan.Nearest(IsNurse, n => Vector2.DistanceSquared(n.Center, p.Center), out _);
+			if (w >= 0) NoteNurse(Main.npc[w]);
+			return w;
+		}
 
 		static void TickNurse(Player p)
 		{
 			if (p.statLife >= p.statLifeMax2) { StopNav(); Back(p, "血已经满了"); return; }
 			int w = FindNurse(p);
-			if (w < 0) { StopNav(); Log("护士不在(死了或没住进来),在家等血回到 " + ReturnPct + "%"); Emit("regen", "no_nurse"); Enter(Ph.Regen); return; }
+			// 12-06 鱼 #3:刚回城那一下本机可能还没收到家里 NPC 的同步,等 NurseSyncWaitTicks 再下结论
+			if (w < 0 && InPhase < NurseSyncWaitTicks) return;
+			if (w < 0) { StopNav(); Log($"到家 {NurseSyncWaitTicks / 60} 秒还是看不到护士(死了或没住进来{(_nurseLast.X >= 0 ? $",上次看到她的家在 ({_nurseLast.X},{_nurseLast.Y})" : "")}),在家等血回到 " + ReturnPct + "%"); Emit("regen", "no_nurse"); Enter(Ph.Regen); return; }
 			var nurse = Main.npc[w];
 			_nurseWho = w;
 			// 12-02 K3:护士离人太远(白天走远了、重生点不在家)不追,原地等血
@@ -339,6 +402,9 @@ namespace AiTerra
 			return "{\"ok\":true,\"on\":" + (Enabled ? "true" : "false") + ",\"boss_auto\":" + (BossAuto ? "true" : "false") + ",\"hp_pct\":" + HpPct + ",\"return_pct\":" + ReturnPct
 				+ ",\"running\":" + (Active ? "true" : "false") + ",\"phase\":\"" + _ph.ToString().ToLowerInvariant() + "\",\"boss\":\"" + HttpServerSystem.JsonEscPublic(_bossName)
 				+ "\",\"chases\":" + _chases + ",\"hold_regroup\":" + (HoldRegroup(p) ? "true" : "false")
+				// 12-06 K11:回城够不够得着护士(重生点离护士 NurseFarCells 格内才回城)
+				+ (p != null && p.active ? ",\"spawn_near_nurse\":" + (SpawnNearNurse(p, out int snd, out string snt) ? "true" : "false") + ",\"spawn_nurse_dist\":" + snd
+					+ ",\"spawn_nurse\":\"" + HttpServerSystem.JsonEscPublic(snt) + "\"" : "")
 				+ ",\"last\":\"" + HttpServerSystem.JsonEscPublic(Last) + "\"}";
 		}
 

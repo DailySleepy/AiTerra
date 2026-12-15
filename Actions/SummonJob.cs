@@ -47,6 +47,8 @@ namespace AiTerra
 		// itemType:物品 id。调用方按名字查好再给
 		// 召夜间 boss 时离天亮偏短的提醒(见 Flow/NightBoss.cs),写进状态回包
 		public static string Warn = "";
+		// 12-06 克 K12:召之前的检查(重生点离护士、召唤点亮度、队友在不在),见 Flow/BossPrecheck.cs
+		public static System.Collections.Generic.List<string> Precheck = new();
 
 		// here:不看地方就地召(SummonSite 只记一句提醒);walk:false = 地方不对直接拒,不自动走过去
 		public static bool Start(int itemType, int tries, out string why, bool allowDay = false, bool force = false, bool here = false, bool walk = true)
@@ -96,6 +98,9 @@ namespace AiTerra
 				if (dest == null) { why = $"{site.Code}:{site.Detail};没地方可去:{pickWhy}。真要就地召加 \"here\":true"; DiagLog.Write($"[summon] 不召:{why}"); return false; }
 			}
 			if (IsRunning) Finish("stopped", "换了一个召唤");
+			// 12-06 克 K12:召之前看一眼重生点离护士、召唤点亮不亮、队友在不在,只警告不拦(状态的 precheck;走过去的话到了再查一次)
+			Precheck = BossPrecheck.Check(p, (int)(p.Center.X / 16f), (int)(p.Center.Y / 16f));
+			if (Precheck.Count > 0) DiagLog.Write($"[summon] 召之前的提醒:{string.Join(" | ", Precheck)}");
 			_site = site; _dest = dest;
 			_allowDay = allowDay; _force = force;
 			_type = itemType;
@@ -261,6 +266,9 @@ namespace AiTerra
 			NightBoss.Check(_type, _force, out string nw, out string nr);
 			if (nr != null) { refuse = nr; return false; }
 			if (nw.Length > 0) Warn = nw;
+			// 12-06 K12:人到了召唤点、按之前再查一次
+			var pp = Main.LocalPlayer;
+			if (pp != null && pp.active) Precheck = BossPrecheck.Check(pp, (int)(pp.Center.X / 16f), (int)(pp.Center.Y / 16f));
 			if (TargetUp(_type) is { Length: > 0 } up) { refuse = $"already_active:{up} 走路的时候已经出来了(可能是队友召的),没用 {_name}"; return false; }
 			if (_type == ItemID.CelestialSigil && SigilBlock(out bool soon) is { Length: > 0 } sb) { refuse = (soon ? "already_active:" : "sigil_blocked:") + sb; return false; }
 			return true;
@@ -680,6 +688,7 @@ namespace AiTerra
 			  .Append(",\"waiting_on\":\"").Append(HttpServerSystem.JsonEscPublic(_why)).Append('"')
 			  .Append(",\"boss\":\"").Append(HttpServerSystem.JsonEscPublic(BossNow())).Append('"')
 			  .Append(",\"warn\":\"").Append(HttpServerSystem.JsonEscPublic(Warn)).Append('"')
+			  .Append(",\"precheck\":").Append(BossPrecheck.Json(Precheck))
 			  .Append(",\"night\":").Append(NightBoss.StatusJson())
 			  .Append(",\"phase\":\"").Append(_ph.ToString().ToLowerInvariant()).Append('"')
 			  .Append(",\"site\":").Append(_site.Json())

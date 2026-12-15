@@ -14,11 +14,76 @@ namespace AiTerra
 		static bool _warned;
 		public static string Last = "";
 
-		public override void OnEnterWorld() { _warned = false; Last = ""; }
+		public override void OnEnterWorld() { _warned = false; Last = ""; _prevX = int.MinValue; LastChange = ""; }
+
+		// ───── 【重生点只许自己点名改】(12-06 鱼 #2 / 克 K11 / 12-07 #7) ─────
+		// 12-06:鱼 23:13 /set_spawn 设回家里的床 (3232,416),石巨人打着打着变成了神庙门口克放的床 (5684,1447),日志里没有任何 [spawn] 记录;
+		// 当时鱼正传到克身边 (5692,1445)、贴着那张床举盾格挡石巨人之拳。12-07 克的重生点也悄悄变成了地牢里的床 (1009,1429),
+		// 克刚从那张床上走过、在地牢里举盾挡圣骑士锤。原版右键(controlUseTile)时光标落在够得着的床上,TileInteractionsUse 就会
+		// ChangeSpawn(再点自己那张就 RemoveSpawn);举盾/格挡就是按住右键、光标瞄着怪 —— 怪正好在床上方,重生点就被改了。
+		// (推测:没有逐帧日志能确认是哪一下;能确认的是改的时候没走任何设重生点的接口)
+		// 现在每帧比一次 SpawnX/Y:
+		//   · 接口(/set_spawn、/clear_spawn、/tile_use 点床、盖出生点房子)改的:先 Allow,照常记一笔、发 spawn_changed
+		//   · 床坏了/被挡,游戏自己清成 -1 的:记一笔、发 spawn_changed(死了回世界出生点)
+		//   · 别的(AI 窗口里自动按右键碰到了床):改回原来的,发 spawn_changed(reverted=true)说清楚;真人窗口不改回,只记+发事件
+		// 每个玩家只改自己的(Player.SpawnX/Y 本来就是各存各的,这里只看 Main.myPlayer)
+		static int _prevX = int.MinValue, _prevY;
+		static uint _allowUntil;
+		static string _allowWho = "";
+		public static string LastChange = "";
+
+		// 接下来 frames 帧内的重生点变化是 who 点名改的,不拦
+		public static void Allow(string who, int frames = 30)
+		{
+			_allowUntil = Main.GameUpdateCount + (uint)frames;
+			_allowWho = who;
+		}
+
+		static string Pt(int x, int y) => x >= 0 && y >= 0 ? $"床 ({x},{y})" : $"没设床(世界出生点 ({Main.spawnTileX},{Main.spawnTileY}))";
+
+		static void WatchChange(Player p)
+		{
+			if (_prevX == int.MinValue) { _prevX = p.SpawnX; _prevY = p.SpawnY; return; }
+			if (p.SpawnX == _prevX && p.SpawnY == _prevY) return;
+			int ox = _prevX, oy = _prevY, nx = p.SpawnX, ny = p.SpawnY;
+			string by, detail;
+			bool reverted = false;
+			if (Main.GameUpdateCount <= _allowUntil)
+			{
+				by = _allowWho;
+				detail = $"重生点 {Pt(ox, oy)} → {Pt(nx, ny)}({by})";
+			}
+			else if (nx < 0 && ox >= 0 && Why(ox, oy).Length > 0)
+			{
+				by = "game";
+				detail = $"原来的床 ({ox},{oy}) 失效了({Why(ox, oy)}),游戏把重生点清掉了,死了回世界出生点 ({Main.spawnTileX},{Main.spawnTileY})";
+			}
+			else if (AgentNetwork.CanAutomate)
+			{
+				by = "auto_right_click";
+				reverted = true;
+				if (ox >= 0) p.ChangeSpawn(ox, oy); else p.RemoveSpawn();
+				detail = $"重生点被没点名的操作改成了 {Pt(nx, ny)}(多半是举盾/格挡/右键时光标落在了那张床上,原版右键床就会设重生点),已改回 {Pt(p.SpawnX, p.SpawnY)}。要换床用 /set_spawn";
+			}
+			else
+			{
+				by = "manual";
+				detail = $"重生点 {Pt(ox, oy)} → {Pt(nx, ny)}(真人窗口自己改的,不拦)";
+			}
+			_prevX = p.SpawnX; _prevY = p.SpawnY;
+			bool near = NurseRetreat.SpawnNearNurse(p, out int nd, out string nt);
+			LastChange = detail;
+			DiagLog.Write($"[spawn] {detail};{nt}");
+			EventBus.Emit("spawn_changed", "{\"from\":[" + ox + "," + oy + "],\"to\":[" + p.SpawnX + "," + p.SpawnY + "],\"by\":\"" + by + "\",\"reverted\":" + (reverted ? "true" : "false")
+				+ ",\"nurse_ok\":" + (near ? "true" : "false") + ",\"nurse_dist\":" + nd
+				+ ",\"detail\":\"" + HttpServerSystem.JsonEscPublic(detail + ";" + nt + (near ? "" : $"。打 boss 时护士撤退会失效(重生点要在护士 {NurseRetreat.NurseFarCells} 格内)")) + "\"}");
+		}
 
 		public override void PostUpdate()
 		{
-			if (Player.whoAmI != Main.myPlayer || Main.netMode == NetmodeID.Server || Main.GameUpdateCount % 300 != 0) return;
+			if (Player.whoAmI != Main.myPlayer || Main.netMode == NetmodeID.Server) return;
+			if (!Main.gameMenu && Player.active) WatchChange(Player);
+			if (Main.GameUpdateCount % 300 != 0) return;
 			var p = Player;
 			if (p.SpawnX < 0 || p.SpawnY < 0) { _warned = false; return; }
 			string why = Why(p.SpawnX, p.SpawnY);

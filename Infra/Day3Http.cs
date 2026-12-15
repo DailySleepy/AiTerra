@@ -698,7 +698,7 @@ namespace AiTerra
                                 : wv.ValueKind == JsonValueKind.String ? wv.GetString() : wv.GetRawText());
                     if (item.Length == 0 && slot < 0) return Day2Http.Fail("bad_params", 400, "要 item(名字或 id)或 slot;例:{\"item\":\"永夜刃\",\"want\":[\"神话\",\"传奇\"],\"max\":50}");
                     return Game(() => ShimmerReroll.Start(item, slot, want, max, mode, per, rgo, out string why, out string json)
-                        ? (200, "{\"ok\":true,\"accepted\":true,\"note\":\"看 /shimmer_reroll_status 或等 shimmer_reroll_done 事件\"," + json + "}")
+                        ? (200, "{\"ok\":true,\"accepted\":true,\"note\":\"看 /shimmer_reroll_status 或等 shimmer_reroll_done 事件\"," + json + NavYield.PreemptJson(NavYield.Preempt("shimmer_reroll"), "shimmer_reroll") + "}")
                         : (200, "{\"ok\":false,\"error\":\"" + HttpServerSystem.JsonEscPublic(why) + "\"" + (json.Length > 0 ? "," + json : "") + "}"));
                 }
                 if (path == "/shimmer_reroll_status") return (200, ShimmerReroll.StatusJson());
@@ -886,6 +886,9 @@ namespace AiTerra
                     // 11-28:{"sell":false} 存箱前不先卖(以前 /home_stash 不认这个参数,一律先卖)
                     bool hsSell = !(obj.TryGetProperty("sell", out var hsSellV) && hsSellV.ValueKind == JsonValueKind.False);
                     bool hsForce = obj.TryGetProperty("force", out var hsForceV) && hsForceV.ValueKind == JsonValueKind.True;   // 12-05:boss 在场也要存
+                    // 12-07 #2:{"home":[x,y],"remember":true} 把这个家记成兴趣点「家」,以后不传 home 也认它(HomeTile 第一条)
+                    bool hsRemember = obj.TryGetProperty("remember", out var hsRemV) && hsRemV.ValueKind == JsonValueKind.True;
+                    if (hsRemember && hsX >= 0 && hsY >= 0) MainThread.Queue(() => { Poi.Add("家", "home", hsX, hsY, "/home_stash remember"); DiagLog.Write($"[homestash] 记下家 ({hsX},{hsY}) 为兴趣点「家」"); });
                     return Game(() => HomeStash.Start(keep, radius, out string why, all, only, hsMirror, hsX, hsY, hsSell, hsForce)
                         ? (200, "{\"ok\":true,\"accepted\":true,\"note\":\"poll /home_stash_status\",\"status\":" + HomeStash.StatusJson() + "}")
                         : Day2Http.Fail(why, 409));
@@ -908,8 +911,12 @@ namespace AiTerra
                     string accept = obj.TryGetProperty("accept", out var accv) && accv.ValueKind == JsonValueKind.Array
                         ? string.Join("|", accv.EnumerateArray().Select(e => e.ValueKind == JsonValueKind.String ? e.GetString() : e.GetRawText()))
                         : Text(obj, "accept");
-                    return Game(() => ReforgeJob.Start(item, slot, target, budget, maxTries, quote, out string why, out string json, accept)
-                        ? (200, "{\"ok\":true," + (quote ? "\"quote\":true," : "\"accepted\":true,\"note\":\"poll /reforge_status\",") + json + "}")
+                    // 12-07 #5:能在微光免费刷的默认不开工(回 use_shimmer_reroll),force:true 照样花钱重铸
+                    bool rfForce = obj.TryGetProperty("force", out var rfv) && rfv.ValueKind == JsonValueKind.True;
+                    // 12-07 #4:开工成功(重铸还没发寻路)后把别的长任务(挖矿 harvest、卖东西……)停掉,回包 preempted 写停了谁
+                    return Game(() => ReforgeJob.Start(item, slot, target, budget, maxTries, quote, out string why, out string json, accept, rfForce)
+                        ? (200, "{\"ok\":true," + (quote ? "\"quote\":true," : "\"accepted\":true,\"note\":\"poll /reforge_status\",") + json
+                            + (quote ? "" : NavYield.PreemptJson(NavYield.Preempt("reforge"), "reforge")) + "}")
                         : (200, "{\"ok\":false,\"error\":\"" + HttpServerSystem.JsonEscPublic(why) + "\"" + (json.Length > 0 ? "," + json : "") + "}"));
                 }
                 // 晶塔:列出全部(能不能用、为什么) / 坐过去 / 放一座 / 哪些 NPC 心情够好会卖晶塔。见 Actions/Pylons.cs
@@ -1025,12 +1032,22 @@ namespace AiTerra
                     bool preview = obj.TryGetProperty("preview", out var pv) && pv.ValueKind == JsonValueKind.True;
                     // policy:true 按出售策略卖(更好的体验魔杖/宠物/矿车/不能飞的坐骑/时装/淘汰工具护甲,11-15)
                     bool policy = obj.TryGetProperty("policy", out var pol) && pol.ValueKind == JsonValueKind.True;
+                    // 12-07 K1:出售策略默认不卖护甲/武器。armor:true 这一单按严格规则卖淘汰护甲(比穿着的和所有备用都差、同部位有更好的备用、凑不齐整套);
+                    // armor_auto:true/false 设以后存箱前先卖/清仓要不要卖淘汰护甲(不存盘,默认 false)。只给 armor_auto 不给别的就只改开关
+                    bool? sellArmor = obj.TryGetProperty("armor", out var sav) && sav.ValueKind is JsonValueKind.True or JsonValueKind.False ? sav.ValueKind == JsonValueKind.True : null;
+                    bool? armorAuto = obj.TryGetProperty("armor_auto", out var aav) && aav.ValueKind is JsonValueKind.True or JsonValueKind.False ? aav.ValueKind == JsonValueKind.True : null;
+                    if (armorAuto.HasValue)
+                    {
+                        SellPolicy.ArmorAuto = armorAuto.Value;
+                        if ((wants == null || wants.Count == 0) && minPrice < 0 && !policy)
+                            return (200, "{\"ok\":true,\"armor_auto\":" + (SellPolicy.ArmorAuto ? "true" : "false") + ",\"note\":\"存箱前先卖/清仓" + (SellPolicy.ArmorAuto ? "会按严格规则卖淘汰护甲" : "不卖护甲") + "\"}");
+                    }
                     return Game(() =>
                     {
                         var keep = SellJob.KeepTypes(keepNames);
-                        if (preview) return (200, SellJob.PreviewJson(wants, minPrice, keep, npc, policy));
-                        return SellJob.Start(wants, minPrice, keep, npc, out string why, policy)
-                            ? (200, "{\"ok\":true,\"accepted\":true,\"note\":\"poll /sell_status\",\"status\":" + SellJob.StatusJson() + "}")
+                        if (preview) return (200, SellJob.PreviewJson(wants, minPrice, keep, npc, policy, sellArmor));
+                        return SellJob.Start(wants, minPrice, keep, npc, out string why, policy, sellArmor)
+                            ? (200, "{\"ok\":true,\"accepted\":true,\"note\":\"poll /sell_status\"" + NavYield.PreemptJson(NavYield.Preempt("sell"), "sell") + ",\"status\":" + SellJob.StatusJson() + "}")
                             : (200, "{\"ok\":false,\"error\":\"" + HttpServerSystem.JsonEscPublic(why) + "\"}");
                     });
                 }
@@ -1220,6 +1237,7 @@ namespace AiTerra
                         var p = Main.LocalPlayer;
                         if (Main.gameMenu || p == null || !p.active || p.dead) return Day2Http.Fail("no_player", 409);
                         p.statLife = Math.Clamp((int)(Number(obj, "hp") ?? 1), 1, p.statLifeMax2);
+                        DamageMeter.ResetFrameLife(p);   // 12-08 奶量按改后的血算缺口
                         if (Main.netMode == Terraria.ID.NetmodeID.MultiplayerClient) NetMessage.SendData(Terraria.ID.MessageID.PlayerLifeMana, -1, -1, null, p.whoAmI);
                         return Day2Http.Ok(new { ok = true, hp = p.statLife });
                     });

@@ -211,12 +211,22 @@ namespace AiTerra
 		delegate bool HarvestStarter(out string why);
 
 		// 主线程上调一个"开工"函数,统一回包。timeoutMs:放宽半径要扫上百万格的给长一点
+		// 这个 HTTP 线程上一次 HarvestStart 停掉别的长任务的回包尾巴(没停是空串),自己拼回包的调用方(/mine_item)用
+		[System.ThreadStatic] static string PreemptedTail;
+
 		static (int Status, string Body) HarvestStart(HarvestStarter start, int timeoutMs = 3000)
 		{
-			string why = "";
-			if (!OnMain(() => start(out why), out bool started, timeoutMs))
+			PreemptedTail = "";
+			string why = "", preempted = null;
+			// 12-07 #4:重铸/卖东西/存箱这类别的长任务在跑,先停掉再开工(两个一起驱动寻路会把人拖来拖去),回包写停了谁。
+			// 要在开工前停:它们的 Stop 会停掉正在跑的寻路,开工后再停就把挖矿刚发的寻路也停了
+			if (!OnMain(() => { preempted = NavYield.Preempt("harvest"); return start(out why); }, out bool started, timeoutMs))
 				return (503, "{\"ok\":false,\"error\":\"game_busy\",\"detail\":\"主线程没响应,游戏可能暂停了\"}");
-			return (200, started ? "{\"ok\":true}" : "{\"ok\":false,\"error\":" + QuoteEsc(why) + "}");
+			string tail = NavYield.PreemptJson(preempted, "harvest");
+			// 没停任何东西时回包和以前一字不差(调用方有拿 body == Ok 判开工的)
+			if (tail.Length == 0) return (200, started ? "{\"ok\":true}" : "{\"ok\":false,\"error\":" + QuoteEsc(why) + "}");
+			PreemptedTail = tail;
+			return (200, started ? "{\"ok\":true" + tail + "}" : "{\"ok\":false,\"error\":" + QuoteEsc(why) + tail + "}");
 		}
 
 		// /cactus、/chop {"cactus":N}:目标是身上一共攒到多少个

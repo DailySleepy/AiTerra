@@ -85,6 +85,7 @@ namespace AiTerra
 		public static void OnDeath(Player p, Terraria.DataStructures.PlayerDeathReason src)
 		{
 			if (!On || !AnchorOn || p == null) return;
+			_farOk = false;   // 死了:复活点离中心超过 FarCells 就不自动赶回去(FarStop)
 			uint now = Main.GameUpdateCount;
 			var me = p.Center / 16f;
 			float d = Vector2.Distance(me, AnchorTile);
@@ -178,6 +179,7 @@ namespace AiTerra
 			CenterPrev = AnchorOn ? _anchor : null;
 			_anchor = x.HasValue && y.HasValue ? new Point(x.Value, y.Value) : new Point((int)(p.Center.X / 16f), (int)(p.Center.Y / 16f));
 			CenterFrom = x.HasValue && y.HasValue ? "given" : "here";
+			_farOk = CenterFrom == "given";   // 明确给了中心:离得再远也走过去(到了软边界里清掉)
 			// 【换中心:旧的回中心寻路/追怪一起停】(12-01 直播鱼 1:发 {"center":"here"} 后人还往 3123 格外的旧中心走,
 			// 被一路拽回海边;回包也还是旧的 "anchor hard return to (6044,1670)")。以前只改了 _anchor,
 			// 正在跑的那趟寻路(目标是旧中心/旧中心附近的怪)照走,Last 也要等下一帧才变
@@ -294,6 +296,40 @@ namespace AiTerra
 			}
 		}
 
+		// 【离中心太远不自动赶回去】(12-06 鱼 #7 / 克 K7:在地牢定点狩猎死了一次,复活在家,5 秒后"硬回程"2500 格,
+		// 被 PylonRoute 接成坐晶塔/传队友/回城一路拉回地牢,又死一次;鱼 agent 自己 /recall 回家后也马上被拉回去。12-07 克 {"on":true}
+		// 没给中心,旧中心还挂着,又坐晶塔拉回 2421 格外的旧中心)。
+		// 规矩:人离中心超过 FarCells(硬边界的两倍,默认 400 格)就不自动回 —— 狩猎停掉、推 hunt_done(why=far_from_center),
+		// 要回去由 agent 重发 center。例外:这次请求明确给了 center、人还没到过那片(_farOk,到了软边界里就清掉;死了也清掉);
+		// /hunt {"far_return":true} 恢复以前的"多远都自动回"
+		public static bool FarReturn = false;
+		static bool _farOk;
+		public static int FarCells => 2 * System.Math.Max(HardX, HardY);
+		static bool FarStop(Player p, float dCells)
+		{
+			if (_farOk && !PlayerOutsideSoft(p)) _farOk = false;
+			if (FarReturn || _farOk || dCells <= FarCells) return false;
+			string how = _lastDeath.Length > 0 && _anchorDeaths.Count > 0 ? "刚在这片死过、复活在别处" : "人被回城/传送/别的任务带走了";
+			AnchorDone = $"far_from_center: 人离定点狩猎中心 ({_anchor.X},{_anchor.Y}) {dCells:0} 格(超过 {FarCells} 格,{how}),不自动赶回去(会坐晶塔/回城一路拉过去),狩猎停了。"
+				+ $"要回那里接着打发 /hunt {{\"mode\":\"anchor\",\"center\":[{_anchor.X},{_anchor.Y}]}};多远都自动回发 {{\"far_return\":true}}";
+			DiagLog.Write($"[hunt] 定点狩猎:{AnchorDone}");
+			EventBus.Emit("hunt_done", "{\"why\":\"far_from_center\",\"dist\":" + (int)dCells + ",\"center\":[" + _anchor.X + "," + _anchor.Y + "],\"hint\":\"" + HttpServerSystem.JsonEscPublic(AnchorDone) + "\"}");
+			SetOn(false);
+			Last = "stopped: " + AnchorDone;
+			return true;
+		}
+
+		// 不是定点请求、旧中心还开着、人离它超过 FarCells:作废旧中心(12-07 克 {"on":true,"dig":false} 被拉回 2421 格外的旧中心)。返回说明或 null
+		public static string DropStaleAnchor(Player p)
+		{
+			if (!AnchorOn || FarReturn || p == null || !p.active) return null;
+			float d = Vector2.Distance(p.Center / 16f, AnchorTile);
+			if (d <= FarCells) return null;
+			string note = $"旧的定点狩猎中心 ({_anchor.X},{_anchor.Y}) 离人 {d:0} 格(超过 {FarCells} 格),这次没给 center,作废,就在人附近狩猎;要回那里发 /hunt {{\"mode\":\"anchor\",\"center\":[{_anchor.X},{_anchor.Y}]}}";
+			ClearAnchor("旧中心太远");
+			return note;
+		}
+
 		// 返回 true = 这一帧定点狩猎接管了(回程中),Tick 后面不再找怪
 		static bool AnchorTick(Player p)
 		{
@@ -302,6 +338,7 @@ namespace AiTerra
 			uint now = Main.GameUpdateCount;
 			var me = p.Center / 16f;
 			float dCells = Vector2.Distance(me, AnchorTile);
+			if (FarStop(p, dCells)) return true;
 			Sample(p, me, dCells);
 
 			// 回中心那趟结束了
@@ -478,7 +515,7 @@ namespace AiTerra
 		{
 			var p = Main.LocalPlayer;
 			string esc(string s) => HttpServerSystem.JsonEscPublic(s ?? "");
-			string head = $"{{\"on\":{(AnchorOn ? "true" : "false")},\"center\":[{_anchor.X},{_anchor.Y}],\"soft\":[{SoftX},{SoftY}],\"chase\":[{ChaseX},{ChaseY}],\"hard\":[{HardX},{HardY}],\"back\":[{BackX},{BackY}]"
+			string head = $"{{\"on\":{(AnchorOn ? "true" : "false")},\"center\":[{_anchor.X},{_anchor.Y}],\"soft\":[{SoftX},{SoftY}],\"chase\":[{ChaseX},{ChaseY}],\"hard\":[{HardX},{HardY}],\"back\":[{BackX},{BackY}],\"far_cells\":{FarCells},\"far_return\":{(FarReturn ? "true" : "false")}"
 				+ $",\"metric\":\"{(AnchorBoxMetric ? "box" : "euclid")}\",\"only\":\"{esc(_onlyLabel)}\",\"until\":" + (_untilItem > 0 ? $"{{\"item\":{_untilItem},\"name\":\"{esc(_untilLabel)}\",\"count\":{_untilCount},\"have\":{(p != null && p.active ? CountHave(p, _untilItem) : 0)},\"have_at_start\":{_untilHave0}}}" : "null")
 				+ $",\"done\":\"{esc(AnchorDone)}\",\"recent_deaths\":{_anchorDeaths.Count},\"respawn_hold\":{(_respawnHold ? "true" : "false")},\"last_death\":\"{esc(_lastDeath)}\",\"wall\":" + WallJson(p);
 			if (!AnchorOn) return head + "}";

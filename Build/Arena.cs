@@ -245,7 +245,7 @@ namespace AiTerra
 
 		// ── 选址 / 开工 ──
 
-		enum Ph { Idle, Ground, Approach, Column, Layers, Dead, Done }
+		enum Ph { Idle, Ground, Approach, Column, Layers, Dead, Done, Suspended }
 		enum Sub { None, Nav, Settle, Use, Pour, PourWait, Rope, Climb, Grab, StepOff, Chest, HopPlace }
 		// 从远处走过来(复活、重开游戏)可能要一两分钟,所以寻路那一段不算
 		const int NoProgressFrames = 60 * 60;
@@ -278,7 +278,10 @@ namespace AiTerra
 		static readonly List<string> _skipLog = new();
 		static readonly List<string> _log = new();
 
-		public static bool IsRunning => _ph != Ph.Idle && _ph != Ph.Done;
+		// 暂停(Suspended,12-06 鱼 #5)不算在跑:Halt、别的任务、队友状态都当它没在建(Halt.All 里的 Arena.Stop 也停不掉它);
+		// 蓝图、计数、跳过表都留着,Resume 从"去中线底部"接着来(和死了复活一样)
+		public static bool IsRunning => _ph != Ph.Idle && _ph != Ph.Done && _ph != Ph.Suspended;
+		public static bool IsSuspended => _ph == Ph.Suspended;
 
 		// 【两个人分着建同一座】(11-12 主播:联机两个 AI 建同一个战斗平台)。0 = 整座;-1 = 只做每层中线左边;+1 = 只做右边。
 		// 建造器本来就不记进度、每步看地图,两边各做各的半边互不重复;中线的绳只归左半(-1)和整座(0)放,右半等绳好了再上层。
@@ -483,8 +486,23 @@ namespace AiTerra
 			_arm = System.Math.Min(need, System.Math.Clamp(armCap >= 0 ? armCap : MaxArm, 0, MaxArm));
 			Note($"施工手长 +{_arm} 格(不起站脚排要 +{need}{(armCap >= 0 ? ",上限 " + armCap : "")}),只在建场地时生效");
 			Outcome = "running"; Reason = "";
+			SuspendFor = ""; _autoResume = false; SuspendArmed = false;   // 暂停着的那座被这次开工顶替(12-06 鱼 #5)
 			// 12-01 鱼 bug 2:场地里要留的床/箱子/家具先数一遍,写进日志和回包 warn
 			_keptNote = KeptSummary(_b).note;
+			// 12-06 克 K16:开工时真人站在场地里就提醒站出去;FTW 世界没带小动物友谊指南的提醒一句(挥镐会打死爆炸兔)
+			_bunnyHold = 0; _bunnyEvent = false; _safetyNote = "";
+			var humansIn = BlastSafety.OthersInRect(_b.Left, _b.Top, _b.Right, _b.Bottom, 2).Where(BlastSafety.IsHuman).ToList();
+			if (humansIn.Count > 0)
+			{
+				BlastSafety.Warn("arena-inside", $"{string.Join("、", humansIn.Select(o => o.name))},我要开工建{Name(_b)}(x {_b.Left}~{_b.Right}, y {_b.Top}~{_b.Bottom}),你站在施工范围里,清地形会挖方块、FTW 爆炸兔被打死会炸到人,先站到场地外面吧", HumanWarnMs);
+				string hw = $"{BlastSafety.Names(humansIn)} 站在场地范围里,已在游戏聊天里提醒站出去(清地形挥镐打死爆炸兔会炸到人)";
+				warn = warn.Length > 0 ? warn + ";" + hw : hw;
+			}
+			if (Main.getGoodWorld && !p.dontHurtCritters)
+			{
+				string bw = "FTW 世界:挥镐会打死爆炸兔(炸所有人,400 血上下),施工时旁边 7 格有爆炸兔会停手等它走开;背包里放「小动物友谊指南」(动物学家卖)就打不到小动物";
+				warn = warn.Length > 0 ? warn + ";" + bw : bw;
+			}
 			if (_keptNote.Length > 0) { Note(_keptNote); warn = warn.Length > 0 ? warn + ";" + _keptNote : _keptNote; }
 			_toolWarn = toolWarn; _toolDigTotal = toolDigTotal;
 			if (_toolWarn.Length > 0) Note(_toolWarn);
@@ -1098,11 +1116,88 @@ namespace AiTerra
 			Finish("stopped", why);
 		}
 
+		// ── 【暂停 / 接着建】(12-06 鱼 #5:补平台、建大平台期间发 /home_stash、/nav,回家存箱要先 Halt,把整座施工停成
+		// stopped(外部叫停);施工没停时 /nav 又被下一步施工的寻路顶掉。背包满了也没法回城清)──
+		// Suspend:停下手上这一步(寻路/挥镐/放绳),进 Suspended;不算在跑,Tick 不动人,Halt.All 也停不掉它(Stop 只停在跑的)。
+		// 蓝图、计数、跳过表都留着。Resume:回"去中线底部"(走过去清地形没清完就回清地形),和死了复活后一样按地图接着做。
+		// forWhat = 谁插的队(home_stash / stash / nav… / 空 = 手动 /arena_build_pause);autoResume = 那件短任务做成了自己接着建
+		public static string SuspendFor = "";
+		static bool _autoResume;
+		static Ph _suspendedPh = Ph.Approach;
+		static uint _suspendTick;
+		// HTTP 那边确认插队的请求被接受了才开始看"短任务做完没"(插队的请求被拒时 ArenaYield 会马上 Resume)
+		public static volatile bool SuspendArmed;
+
+		public static bool Suspend(string forWhat, bool autoResume, out string note)
+		{
+			note = "";
+			if (!IsRunning) { note = IsSuspended ? "本来就暂停着" : "没在建"; return false; }
+			_suspendedPh = _ph == Ph.Ground && !_groundDone ? Ph.Ground : Ph.Approach;
+			StopSub();
+			_paused = false; _pauseRun = 0;
+			_ph = Ph.Suspended;
+			SuspendFor = forWhat ?? ""; _autoResume = autoResume; SuspendArmed = false;
+			_suspendTick = Main.GameUpdateCount;
+			string name = _b != null ? Name(_b) : "场地";
+			note = SuspendFor.Length > 0
+				? $"{name} 施工先暂停,让 {SuspendFor} 插队(蓝图和进度都留着);" + (autoResume ? $"{SuspendFor} 做成了自动接着建,没做成就一直暂停着," : "插队的事做完不会自己接着建,")
+					+ "要接着建发 /arena_build {\"resume\":true},不建了发 /arena_build_stop"
+				: $"{name} 施工暂停(蓝图和进度都留着);接着建发 /arena_build {{\"resume\":true}},不建了发 /arena_build_stop";
+			Outcome = "paused"; Reason = note;
+			Note("暂停:" + note);
+			return true;
+		}
+
+		public static bool Resume(string why, out string note)
+		{
+			note = "";
+			if (!IsSuspended) { note = IsRunning ? "already_running:本来就在建" : "not_paused:没有暂停着的施工;要建新的/接着建老的发 /arena_build(给 x、y 落在老场地上就是补那座)"; return false; }
+			if (_b == null || !Blueprints.All.Contains(_b)) { StopAll("暂停的那座蓝图没了"); note = "not_paused:暂停的那座蓝图没了(被删了?),要建发 /arena_build"; return false; }
+			var p = Main.LocalPlayer;
+			if (p == null || !p.active || p.dead) { note = "no_player:人不在/死着,复活后再 resume"; return false; }
+			SuspendFor = ""; _autoResume = false; SuspendArmed = false;
+			// 暂停期间的死、跑远都不算施工的账:死亡计数重新对,看门狗从零数
+			_deathMark = -1; _idle = 0; _lastDone = -1; _paused = false; _pauseRun = 0; _backStep = 0; _airWait = 0;
+			Outcome = "running"; Reason = "";
+			Go(_suspendedPh);
+			note = $"接着建 {Name(_b)}({why}),从「{PhName()}」开始,按地图做剩下的";
+			Note(note);
+			return true;
+		}
+
+		// /arena_build_stop:暂停着的也停(Stop 只停在跑的)
+		public static void StopAll(string why = "外部叫停")
+		{
+			if (IsSuspended) { SuspendFor = ""; _autoResume = false; SuspendArmed = false; Finish("stopped", why); return; }
+			Stop(why);
+		}
+
+		// 暂停时每帧看一眼:插队的短任务做完了没;做成了自动接着建,没做成就留在暂停里、原因写清楚
+		static void SuspendedTick()
+		{
+			if (!_autoResume || !SuspendArmed) return;
+			if (Main.GameUpdateCount - _suspendTick < 10) return;
+			bool running; string oc, rs;
+			if (SuspendFor == "home_stash") { running = HomeStash.IsRunning; oc = HomeStash.Outcome; rs = HomeStash.Reason; }
+			else if (SuspendFor is "stash" or "stash_take") { running = Stash.IsRunning; oc = Stash.Outcome; rs = Stash.Reason; }
+			else { _autoResume = false; return; }
+			if (running) return;
+			_autoResume = false;
+			var p = Main.LocalPlayer;
+			if (oc == "done" && p != null && p.active && !p.dead)
+			{
+				Resume($"{SuspendFor} 做完了,自动", out _);
+				return;
+			}
+			Reason = $"{SuspendFor} 没做成({oc}{(string.IsNullOrEmpty(rs) ? "" : ":" + rs)}),施工还暂停着;接着建发 /arena_build {{\"resume\":true}},不建了发 /arena_build_stop";
+			Note(Reason);
+		}
+
 		// 只忘掉蓝图(兴趣点跟着没了),不拆东西
 		public static bool Forget(Blueprint b)
 		{
 			if (b == null) return false;
-			if (ReferenceEquals(b, _b)) Stop("蓝图删了");
+			if (ReferenceEquals(b, _b)) StopAll("蓝图删了");
 			Blueprints.Remove(b);
 			return true;
 		}
@@ -1113,6 +1208,7 @@ namespace AiTerra
 		// 编排为主;爬绳、抓绳这两步自己按上下键(没有现成的"爬到第几行"原语)
 		public static void Tick()
 		{
+			if (IsSuspended) { SuspendedTick(); return; }
 			if (!IsRunning) return;
 			var p = Main.LocalPlayer;
 			if (p == null || !p.active) { StopSub(); Finish("failed", "no_player"); return; }
@@ -1199,6 +1295,8 @@ namespace AiTerra
 				return;
 			}
 
+			// 12-06 克 K16:旁边有爆炸兔先停手;真人站在场地里提醒站出去(见下面 SafetyHold、Infra/BlastSafety.cs)
+			if (SafetyHold(p)) return;
 			PassTick(p);
 			if (SubBusy(p)) return;
 
@@ -1209,6 +1307,59 @@ namespace AiTerra
 				case Ph.Column: Column(p); break;
 				case Ph.Layers: LayersStep(p); break;
 			}
+		}
+
+		// ── 【别把人炸死】(12-06 克 K16:建大战斗平台2 时主播 Nek 站在场地里 (3149,454) 被炸死,之后又死两次)──
+		// 查 Nek 窗口日志是「弹幕爆炸兔」835 伤害:FTW 的爆炸兔(NPC 614)被打死就爆炸,FTW 下炸所有玩家。建场地本身不放炸药,
+		// 是挥镐清地形(鱼没带小动物友谊指南)顺手打死了旁边的爆炸兔。现在:
+		//   · 离我 BunnySwingCells 格内有爆炸兔(身上有小动物友谊指南就打不到小动物,不算):停手等它走开(寻路/爬绳/放绳那几步不停,
+		//     停了会掉下去),不算看门狗;它旁边 BunnyBlastCells 格内有别的玩家就在游戏聊天里叫人走开;停了 30 秒推一条 arena_blocked;
+		//   · 真人(没报过 TeamStatus 的,主播窗口)站在场地范围里:每 90 秒在游戏聊天里提醒一次站出去,推 blast_safety 事件
+		const float BunnySwingCells = 7f, BunnyBlastCells = 10f;
+		const int BunnyEventFrames = 30 * 60, HumanWarnMs = 90000;
+		static int _bunnyHold;
+		static bool _bunnyEvent;
+		static string _safetyNote = "";
+
+		static bool SafetyHold(Player p)
+		{
+			if (_b != null && Main.GameUpdateCount % 60 == 0)
+			{
+				var inside = BlastSafety.OthersInRect(_b.Left, _b.Top, _b.Right, _b.Bottom, 2).Where(BlastSafety.IsHuman).ToList();
+				if (inside.Count > 0 && BlastSafety.Warn("arena-inside", $"{string.Join("、", inside.Select(o => o.name))},你站在{Name(_b)}的施工范围里(x {_b.Left}~{_b.Right}, y {_b.Top}~{_b.Bottom}),我在清地形挖方块,FTW 的爆炸兔被打死会炸到人,先站到场地外面吧", HumanWarnMs))
+					Note($"真人 {BlastSafety.Names(inside)} 站在场地范围里,游戏聊天里提醒了站出去");
+			}
+			var bunny = BlastSafety.ExplosiveBunnyNear(p, BunnySwingCells);
+			if (bunny == null)
+			{
+				if (_bunnyHold > 0) Note($"爆炸兔走开了(停手 {_bunnyHold / 60} 秒),接着干");
+				_bunnyHold = 0; _bunnyEvent = false; _safetyNote = "";
+				return false;
+			}
+			// 寻路/爬绳/放绳那几步不停(停了会掉下去),但边走边顺手挖(PassTick)不做:SubBusy 照常跑,这一帧跳过顺手挥
+			if (_sub is Sub.Nav or Sub.Climb or Sub.Rope or Sub.Grab or Sub.StepOff)
+			{
+				if (!_passOn) { SubBusy(p); return true; }
+				return false;
+			}
+			int bx = (int)(bunny.Center.X / 16f), by = (int)(bunny.Center.Y / 16f);
+			var near = BlastSafety.OthersNear(bunny.Center, BunnyBlastCells);
+			if (_bunnyHold++ == 0)
+			{
+				StopSub();
+				_safetyNote = $"爆炸兔在 ({bx},{by}),离我 {(int)(Microsoft.Xna.Framework.Vector2.Distance(bunny.Center, p.Center) / 16f)} 格:挥镐会打死它,炸到"
+					+ (near.Count > 0 ? BlastSafety.Names(near) + "和" : "") + "我自己;停手等它走开(背包里放「小动物友谊指南」就打不到小动物,动物学家卖)";
+				Note(_safetyNote);
+			}
+			if (near.Count > 0)
+				BlastSafety.Warn("arena-bunny", $"{string.Join("、", near.Select(o => o.name))},你旁边 ({bx},{by}) 有爆炸兔,我在建场地挥镐可能打死它炸到你,请离它 {(int)BunnyBlastCells} 格以上", 30000);
+			if (_bunnyHold > BunnyEventFrames && !_bunnyEvent)
+			{
+				_bunnyEvent = true;
+				EventBus.Emit("arena_blocked", "{\"why\":\"explosive_bunny\",\"at\":[" + bx + "," + by + "],\"text\":\"" + Esc($"建场地停手 {BunnyEventFrames / 60} 秒了:{_safetyNote}。可以用远程武器在 {(int)BunnyBlastCells} 格外把它打掉,或者买小动物友谊指南") + "\"}");
+			}
+			_idle = 0;
+			return true;
 		}
 
 		// 正在跑的下级动作:没完返回 true;完了在这里收结果
@@ -3948,7 +4099,8 @@ namespace AiTerra
 
 		static string PhName() => _ph switch
 		{
-			Ph.Ground => "走过去清地形", Ph.Approach => "去中线底部", Ph.Column => "放中线的绳", Ph.Layers => $"做行{_k}", Ph.Dead => "等复活", Ph.Done => "完成", _ => "空闲",
+			Ph.Ground => "走过去清地形", Ph.Approach => "去中线底部", Ph.Column => "放中线的绳", Ph.Layers => $"做行{_k}", Ph.Dead => "等复活", Ph.Done => "完成",
+			Ph.Suspended => SuspendFor.Length > 0 ? $"暂停中(让 {SuspendFor} 插队)" : "暂停中", _ => "空闲",
 		};
 
 		// 每层:平台行一共多少格、铺好多少;头顶要清的还剩多少
@@ -4053,6 +4205,9 @@ namespace AiTerra
 			  .Append(",\"phase_cn\":\"").Append(PhName()).Append('"')
 			  .Append(",\"sub\":\"").Append(_sub.ToString().ToLowerInvariant()).Append('"')
 			  .Append(",\"paused\":").Append(_paused ? "true" : "false")
+			  // 12-06 鱼 #5:施工暂停着(插队/手动),谁插的队、做完自不自动接着建
+			  .Append(",\"suspended\":").Append(IsSuspended ? "true" : "false").Append(",\"suspended_for\":\"").Append(Esc(SuspendFor)).Append("\",\"auto_resume\":").Append(IsSuspended && _autoResume ? "true" : "false")
+			  .Append(",\"safety_hold\":\"").Append(Esc(_bunnyHold > 0 ? _safetyNote : "")).Append('"')   // 12-06 克 K16:为爆炸兔停手中
 			  .Append(",\"level_row\":").Append(_k)
 			  .Append(",\"cell\":[").Append(_cur.x).Append(',').Append(_cur.y).Append(']')
 			  .Append(",\"placed\":").Append(_placed).Append(",\"torches\":").Append(_torches).Append(",\"dug\":").Append(_dug).Append(",\"chopped\":").Append(_chopped)

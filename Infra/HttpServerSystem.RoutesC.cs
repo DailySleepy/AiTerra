@@ -219,7 +219,7 @@ namespace AiTerra
 			// ice 冰面刹车 12-01;slope_pull/hookdig_adapt/hookdig_spread/jump_hook 11-23;hookdig_jitter 测试用故意挂偏;
 			// sprint_near/sprint_finish 近距离不钩跑/收尾距离 11-22;speedlog 逐帧速度曲线;bee 骑蜂 11-16;pillion 羽翼史莱姆 11-18;
 			// broom 扫帚模式总开关 11-20;splice 走廊分段衔接 11-16;underground 地下格倍率 11-16;bomb 炸弹开路 11-22;
-			// sand_swap 挖格前换掉头顶的沙 11-24;carry 带速起跳 11-23;dump 每次规划存现场(重启恢复关)
+			// sand_swap 挖格前换掉头顶的沙 11-24;web_cut 被蛛网粘住就砍 12-07;stall_restart 原地打转 20 秒停了重发 12-07;carry 带速起跳 11-23;dump 每次规划存现场(重启恢复关)
 			internal static string NavCaps(string payload)
 			{
 				string nc = SegKit.SquashSafe(payload);
@@ -281,6 +281,8 @@ namespace AiTerra
 					NvRun.UndergroundFactor = Math.Clamp(factor, 1f, 5f);
 				T("bomb", v => NavBlast.Enabled = v);
 				T("sand_swap", v => NvRun.SandSwapEnabled = v);
+				T("web_cut", v => NvRun.WebCutEnabled = v);   // 12-07 #12 走着被蛛网粘住就用镐砍
+				T("stall_restart", v => NvRun.StallRestartEnabled = v);   // 12-07 K8 原地打转看门狗
 				T("carry", v => NvLabel.CarryJumps = v);
 				T("dump", v => NvPlan.DumpAll = v, trueFirst: true);
 
@@ -305,6 +307,8 @@ namespace AiTerra
 				fields.Add(SegKit.Num("sprint_finish", NvFlight.FinishNearTiles));
 				fields.Add(SegKit.Raw("underground", NvRun.UndergroundFactor.ToString("0.##", CultureInfo.InvariantCulture)));
 				fields.Add(SegKit.Bool("bomb", NavBlast.Enabled));
+				fields.Add(SegKit.Bool("web_cut", NvRun.WebCutEnabled));
+				fields.Add(SegKit.Bool("stall_restart", NvRun.StallRestartEnabled));
 				fields.Add(SegKit.Bool("dump", NvPlan.DumpAll));
 				return "{" + string.Join(",", fields) + caps + "}";
 			}
@@ -418,6 +422,18 @@ namespace AiTerra
 			internal static string Hunt(string payload)
 			{
 				string hb = SegKit.SquashSafe(payload);
+				// 12-06 克 K4:脱战参数的对象写法 "retreat":{"on":true,"retreat_hp":0.75}(以前只认 "retreat":true 平铺,
+				// 对象里的 "on":true 还被当成开狩猎)。展开成平铺的键:on→retreat,hp/resume/crowd/seconds/crowd_hp 补 retreat_ 前缀
+				var rObj = Rx.Match(hb, "\"retreat\":\\s*\\{([^{}]*)\\}");
+				if (rObj.Success)
+				{
+					string inner = rObj.Groups[1].Value.Replace("\"on\":", "\"retreat\":").Replace("\"enabled\":", "\"retreat\":")
+						.Replace("\"hp\":", "\"retreat_hp\":").Replace("\"resume\":", "\"resume_hp\":").Replace("\"crowd\":", "\"retreat_crowd\":")
+						.Replace("\"seconds\":", "\"retreat_seconds\":").Replace("\"crowd_hp\":", "\"retreat_crowd_hp\":");
+					// 对象里只写了参数没写 on:当成开脱战(写参数就是要用)
+					if (!inner.Contains("\"retreat\":")) inner = "\"retreat\":true" + (inner.Trim().Length > 0 ? "," + inner : "");
+					hb = hb.Remove(rObj.Index, rObj.Length).Insert(rObj.Index, inner);
+				}
 				bool Has(string lit) => hb.Contains(lit);
 				int? HInt(string key) => SegKit.GrabInt(hb, "\"" + key + "\":(\\d+)");
 				float? HFrac(string key)
@@ -442,8 +458,12 @@ namespace AiTerra
 				bool IsWallWord(string w) => w.Trim().ToLowerInvariant() is "" or "auto" or "off" or "none";
 				void StandWall() { if (HuntMode.SetStandWall(q.StandWall) is string e) err = e; }
 
+				string notes = "";
 				string Apply()
 				{
+					// 12-06 鱼 #7:{"on":false} 最先生效、不管别的参数认不认得出(以前名字认不出整条不生效,关也关不掉);
+					// SetOn(false) 停掉狩猎发起的所有寻路/坐晶塔/回城
+					if (Has("\"on\":false")) HuntMode.SetOn(false);
 					err ??= HuntMode.ValidateNames(q.Npcs, q.Prio, q.Want);
 					if (err == null && q.StandWall != null && !IsWallWord(q.StandWall) && !Farm.ParseWalls(q.StandWall.Trim(), out _, out _))
 						err = "unknown_wall(" + q.StandWall + ")";
@@ -468,6 +488,9 @@ namespace AiTerra
 					if (q.UntilOff) HuntMode.SetUntil(me, 0, 1);
 					else if (untilItem > 0) HuntMode.SetUntil(me, untilItem, q.UntilCount);
 					if (anchorOff && !anchorMode) HuntMode.ClearAnchor("请求关掉");
+					SegKit.Toggle(hb, "far_return", v => HuntMode.FarReturn = v);
+					// 12-07 克:{"on":true} 没给中心、旧中心还挂着且离人很远 → 作废旧中心,不坐晶塔拉回去
+					if (!anchored && Has("\"on\":true") && HuntMode.DropStaleAnchor(me) is string stale) notes += (notes.Length > 0 ? ";" : "") + stale;
 					if (anchored && err == null && me != null && me.active)
 					{
 						HuntMode.SetAnchor(me, q.Cx, q.Cy);
@@ -493,7 +516,9 @@ namespace AiTerra
 					if (HFrac("resume_hp") is float rsh) HuntMode.ResumeHp = rsh;
 					Clamped("retreat_crowd", 0, 100, v => HuntMode.RetreatCrowd = v);
 					Clamped("retreat_seconds", 0, 170, v => HuntMode.RetreatSeconds = v);
+					if (HFrac("retreat_crowd_hp") is float rch) HuntMode.RetreatCrowdHp = rch;
 					SegKit.Toggle(hb, "retreat", v => HuntMode.RetreatOn = v);
+					if (Has("\"retreat") || Has("\"resume_hp\"")) { if (HuntMode.RetreatRecheck() is string rn) notes += (notes.Length > 0 ? ";" : "") + rn; }
 					SegKit.Toggle(hb, "clear", v => HuntMode.ClearOn = v);
 					Clamped("clear_cap1", 10, 400, v => HuntMode.ClearCap1 = v);
 					Clamped("clear_cap2", 10, 600, v => HuntMode.ClearCap2 = v);
@@ -520,13 +545,13 @@ namespace AiTerra
 				OnMain(Apply, out _);
 				return err != null
 					? "{\"ok\":false,\"error\":\"" + JsonEscPublic(err) + "\",\"hunt\":" + status + "}"
-					: "{\"ok\":true" + centerJson + ",\"hunt\":" + status + "}";
+					: "{\"ok\":true" + centerJson + (notes.Length > 0 ? ",\"note\":\"" + JsonEscPublic(notes) + "\"" : "") + ",\"hunt\":" + status + "}";
 			}
 
 			// 战斗对照开关(默认都开,重启恢复)。{} 只看,另回各武器实测每下伤害(shot_per_use)。
 			// 11-07 走位:rush 快怪提前接管、topspeed 追人用最近最快速度、rangedgate 远程更强时不贴怪;11-17 buildshare 建场地时轮流用手;
 			// 11-18 lowhp/hittable/reach_plan/reach_rule;11-20 fishron_zone;11-28 G4 boss_lock(_all)/cultist_pull;
-			// 12-01 boss_adds/scythe_wall/auto_site/box_zone/pit_return;11-27 rainbow_field(场地技能表里彩虹枪那项,主线程改);
+			// 12-01 boss_adds/scythe_wall/auto_site/box_zone/pit_return;12-07 golem_head;11-27 rainbow_field(场地技能表里彩虹枪那项,主线程改);
 			// 11-22 dmg_aware;11-23 hook_model old|nav、mana_v2/mana_sick_ticks、macro/macro_w、tactic off|shadow|on、fight_zone/mana_potion;
 			// 11-22 whip_swap 0/1/2、skull_main;11-26 engage/guided(_release/_trace);11-30 grenade/grenade_keep;
 			// tail_ticks 接续检查帧数(0 = 默认 30);11-12 白天女皇对照 emp_*、lance_far;12-01 eye_model/king_model/legend_margin + LegendTune。
@@ -551,6 +576,7 @@ namespace AiTerra
 				T("boss_lock_all", v => Combat.BossLockAll = v);
 				T("cultist_pull", v => CultistPull.Enabled = v);
 				T("boss_adds", v => Combat.BossAddsFirst = v);
+				T("golem_head", v => Combat.GolemHeadFirst = v);   // 12-07 石巨人第一阶段先打头
 				T("scythe_wall", v => Combat.ScytheThroughWall = v);
 				T("auto_site", v => Dodge.AutoSite = v);
 				T("box_zone", v => DPlan.BoxZone = v);
@@ -614,7 +640,7 @@ namespace AiTerra
 					B("rangedgate", Combat.RangedGate), B("buildshare", Combat.BuildShareOn), B("lowhp", Combat.LowHpFirst), B("hittable", Combat.HittableFirst),
 					B("reach_plan", Dodge.ReachPlanOn), SegKit.Raw("reach_rule", Inv(Dodge.ReachRuleWeight)), SegKit.Raw("reach_w", Inv(DPlan.WReach)),
 					B("yieldratio", Arena.YieldRatioOn), B("boss_lock", Combat.BossLockOn), B("boss_lock_all", Combat.BossLockAll), B("cultist_pull", CultistPull.Enabled),
-					B("boss_adds", Combat.BossAddsFirst), B("scythe_wall", Combat.ScytheThroughWall), B("auto_site", Dodge.AutoSite),
+					B("boss_adds", Combat.BossAddsFirst), B("golem_head", Combat.GolemHeadFirst), B("scythe_wall", Combat.ScytheThroughWall), B("auto_site", Dodge.AutoSite),
 					B("dmg_aware", DPlan.DamageAware),
 					B("proj", Dodge.ProjectileTakeover), B("wide", Dodge.WideClearance), SegKit.Num("tail_ticks", DPlan.TailTicksOverride),
 					B("emp_sun", Dodge.EmpSunOn), B("emp_lance", Dodge.EmpLanceOn), B("emp_bolt", Dodge.EmpBoltOn), B("emp_spot", Dodge.EmpLanceSpotOn),

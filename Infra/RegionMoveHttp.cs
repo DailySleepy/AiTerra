@@ -35,12 +35,8 @@ namespace AiTerra
 		static string S(JsonElement obj, string key, string def) =>
 			obj.TryGetProperty(key, out var v) ? HttpParams.AsText(v) ?? def : def;
 
-		static string Dir() => Path.Combine(Main.SavePath, "AiTerra", "region");
-		static string FilePath(string name)
-		{
-			if (Path.IsPathRooted(name)) return name;
-			return Path.Combine(Dir(), name);
-		}
+		// 只认 <存档目录>/AiTerra/ 下面(或 AITERRA_FILE_ROOTS)的文件;以前绝对路径直接用,能改写游戏外的文件(12-16 观众报告)
+		static string FilePath(string name, out string error) => HttpSecurity.ResolveFile("region", name, out error);
 
 		public static (int Status, string Body) Dispatch(string path, string payload)
 		{
@@ -97,7 +93,8 @@ namespace AiTerra
 		{
 			int x0 = Int(p, "x0") ?? -1, y0 = Int(p, "y0") ?? -1, x1 = Int(p, "x1") ?? -1, y1 = Int(p, "y1") ?? -1;
 			if (x0 < 1 || y0 < 1 || x1 >= Main.maxTilesX - 1 || y1 >= Main.maxTilesY - 1 || x1 < x0 || y1 < y0) return Fail("bad_rect: 要 x0,y0,x1,y1");
-			string file = FilePath(S(p, "file", "region.tbr"));
+			string file = FilePath(S(p, "file", "region.tbr"), out string pathErr);
+			if (file == null) return Fail(pathErr);
 			int w = x1 - x0 + 1, h = y1 - y0 + 1;
 
 			var ms = new MemoryStream(w * h * CellBytes);
@@ -254,7 +251,9 @@ namespace AiTerra
 		// ---------- 粘贴 ----------
 		static (int, string) Paste(JsonElement p)
 		{
-			var r = Load(FilePath(S(p, "file", "region.tbr")), out string err);
+			string file = FilePath(S(p, "file", "region.tbr"), out string pathErr);
+			if (file == null) return Fail(pathErr);
+			var r = Load(file, out string err);
 			if (r == null) return Fail(err);
 			Offset(p, r, out int dx, out int dy);
 			int x0 = r.X0 + dx, y0 = r.Y0 + dy, x1 = x0 + r.W - 1, y1 = y0 + r.H - 1;
@@ -416,7 +415,9 @@ namespace AiTerra
 		// ---------- 核对 ----------
 		static (int, string) Check(JsonElement p)
 		{
-			var r = Load(FilePath(S(p, "file", "region.tbr")), out string err);
+			string file = FilePath(S(p, "file", "region.tbr"), out string pathErr);
+			if (file == null) return Fail(pathErr);
+			var r = Load(file, out string err);
 			if (r == null) return Fail(err);
 			Offset(p, r, out int dx, out int dy);
 			int x0 = r.X0 + dx, y0 = r.Y0 + dy, x1 = x0 + r.W - 1, y1 = y0 + r.H - 1;

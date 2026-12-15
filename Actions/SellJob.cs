@@ -223,7 +223,8 @@ namespace AiTerra
 			return set;
 		}
 
-		static List<Line> Plan(Player p, List<Want> wants, long minPrice, HashSet<int> keepTypes, double adj, List<(string, string)> skipped, bool policy = false)
+		// armor:出售策略这一单卖不卖淘汰护甲(null = 跟 SellPolicy.ArmorAuto,默认不卖;12-07 K1)
+		static List<Line> Plan(Player p, List<Want> wants, long minPrice, HashSet<int> keepTypes, double adj, List<(string, string)> skipped, bool policy = false, bool? armor = null)
 		{
 			var lines = new List<Line>();
 			var taken = new HashSet<int>();   // 已经排上的格
@@ -273,7 +274,7 @@ namespace AiTerra
 				{
 					var it = p.inventory[i];
 					if (it == null || it.IsAir || taken.Contains(i) || keepTypes.Contains(it.type) || i == p.selectedItem) continue;
-					string reason = SellPolicy.Why(p, it);
+					string reason = SellPolicy.Why(p, it, armor);
 					if (reason == null) continue;
 					string no = Hard(p, i, it, adj);
 					if (no != null) { skipped.Add((it.Name, reason + ",但" + no)); continue; }
@@ -320,7 +321,7 @@ namespace AiTerra
 		}
 
 		// preview:只算不走
-		public static string PreviewJson(List<Want> wants, long minPrice, HashSet<int> keep, string npc, bool policy = false)
+		public static string PreviewJson(List<Want> wants, long minPrice, HashSet<int> keep, string npc, bool policy = false, bool? armor = null)
 		{
 			var p = Main.LocalPlayer;
 			if (p == null || !p.active) return "{\"ok\":false,\"error\":\"no_player\"}";
@@ -328,7 +329,7 @@ namespace AiTerra
 			var n = PickNpc(p, npc, out string why);
 			if (n == null) return "{\"ok\":false,\"error\":\"" + J(why) + "\"}";
 			var skipped = new List<(string, string)>();
-			var lines = Plan(p, wants, minPrice, keep, Adj(p, n), skipped, policy);
+			var lines = Plan(p, wants, minPrice, keep, Adj(p, n), skipped, policy, armor);
 			// 价格是估计:原版 NPC 心情里"喜不喜欢这个环境"按【人站的地方】算,走到他身边开店时会重算。
 			// 11-08 实测在 66 格外估系数 1.5,到身边按 1.28 卖,多卖 17%
 			var sb = new StringBuilder("{\"ok\":true,\"preview\":true,\"estimate\":true,\"note\":\"价格按人现在站的地方估,走到 NPC 身边开店时原版按那里重算,实际以卖出为准\",\"npc\":").Append(NpcJson(p, n)).Append(',');
@@ -348,7 +349,7 @@ namespace AiTerra
 			return sb.ToString();
 		}
 
-		public static bool Start(List<Want> wants, long minPrice, HashSet<int> keep, string npc, out string why, bool policy = false)
+		public static bool Start(List<Want> wants, long minPrice, HashSet<int> keep, string npc, out string why, bool policy = false, bool? armor = null)
 		{
 			why = "";
 			var p = Main.LocalPlayer;
@@ -360,7 +361,7 @@ namespace AiTerra
 			_skipped.Clear();
 			_sold.Clear();
 			_price = Adj(p, n);
-			_lines = Plan(p, wants, minPrice, keep, _price, _skipped, policy);
+			_lines = Plan(p, wants, minPrice, keep, _price, _skipped, policy, armor);
 			if (_lines.Count == 0)
 			{
 				why = "没有要卖的:" + (_skipped.Count == 0 ? "单价都不够" : string.Join(";", _skipped.Take(8).Select(s => $"{s.name} {s.why}")));
@@ -372,7 +373,7 @@ namespace AiTerra
 			Outcome = "running";
 			Reason = "";
 			_ph = Ph.Walk;
-			DiagLog.Write($"[sell] 去 {n.GivenOrTypeName}({Job(n)} 价格系数 {_price:0.00})那里卖 {_lines.Count} 格,估计 {Shop.Coins(_lines.Sum(l => l.Unit * l.Count))}");
+			DiagLog.Write($"[sell] 去 {n.GivenOrTypeName}({Job(n)} 价格系数 {_price:0.00})那里卖 {_lines.Count} 格,估计 {Shop.Coins(_lines.Sum(l => l.Unit * l.Count))}:{PlanText}");
 			return true;
 		}
 
@@ -413,8 +414,14 @@ namespace AiTerra
 			_ph = Ph.Done;
 			Outcome = outcome;
 			Reason = reason;
-			DiagLog.Write($"[sell] 结束 {outcome} {reason} 卖了 {_sold.Count} 格 得 {Shop.Coins(_gained)}");
+			DiagLog.Write($"[sell] 结束 {outcome} {reason} 卖了 {_sold.Count} 格 得 {Shop.Coins(_gained)}:{SoldText}");
+			// 12-07 K1:卖了什么推一条事件(存箱前先卖、清仓这些顺带卖的,代理也能看到),回包 /sell_status 的 sold 照旧
+			if (_sold.Count > 0)
+				EventBus.Emit("sold", "{\"items\":\"" + J(SoldText) + "\",\"gained\":" + _gained + ",\"gained_text\":\"" + J(Shop.Coins(_gained)) + "\",\"outcome\":\"" + J(outcome) + "\"}");
 		}
+
+		// 这一单排上要卖的(开卖前报):"名字(理由)x数量"
+		public static string PlanText => string.Join("、", _lines.Select(l => l.Count > 1 ? $"{l.Name}x{l.Count}" : l.Name));
 
 		public static void Tick()
 		{

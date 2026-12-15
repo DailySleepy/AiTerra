@@ -104,6 +104,7 @@ namespace AiTerra
 
             _saves = 0;
             _closest = int.MaxValue;
+            if (!_restarting) _stallRestarts = 0;
             // 人正在上浮换气,这时开工两边抢身体:记下目标,换完气走这个
             if (_paused || OxygenRescue.Active) PauseWith(goalWx, goalWy, mode, rangeBoost);
             else Dispatch(goalWx, goalWy, mode, rangeBoost);
@@ -128,6 +129,27 @@ namespace AiTerra
             Nav.Game.NavRunner.MarkTravel(id);
             Nav.Game.NavRunner.Go(id, goal, mode == Mode.Near, boost, _wet, noDig: _noBuild, noMine: _noMine, surface: mode == Mode.Surface,
                 corridor: _corridor, noPlace: _noPlace, guard: _guard, digCap: _digCap);
+        }
+
+        // 原地打转重发(12-07 K8):nav2 看门狗(NavRunner.StallWatch)报"走了 20 秒没靠近目标"时调。
+        // 照主播手动停了再发一遍:重新比坐塔/回城/传队友,不划算就从脚下重算整条路(nav2 会接着拉黑这附近失败过的边)。
+        // 调用方等的是整趟,中间不推 nav_done。一个请求最多重发 MaxStallRestarts 次,再转返回 false,由 nav2 报 failed/stalled
+        public const int MaxStallRestarts = 2;
+        static int _stallRestarts;
+        static bool _restarting;
+        // 坐塔那几段(走去塔、举镜子)和氧气保护挂起时不归这里重发
+        public static bool CanRestart(int job) => job != 0 && job == _job && !_paused && !PylonRoute.IsRunning;
+        public static bool RestartStalled(string why)
+        {
+            if (_stallRestarts >= MaxStallRestarts) return false;
+            int n = ++_stallRestarts;
+            DiagLog.Write($"[nav] 原地打转,停了重发 {n}/{MaxStallRestarts}(重新比坐塔/传队友、从脚下重算):{why}");
+            _job = 0; _running = false;
+            Nav.Game.NavRunner.Cancel();
+            _restarting = true;
+            try { Start(_askX, _askY, _mode, _boost, _keepAfterRescue, _wet, _noMine, _noBuild, _corridor, _noPlace, _guard, _digCap); }
+            finally { _restarting = false; }
+            return true;
         }
 
         // nav2 把目标落到了具体哪一格

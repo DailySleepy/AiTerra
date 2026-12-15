@@ -121,9 +121,13 @@ namespace AiTerra
 				// 唯一、原名至少 3 个字、只差一两个字才用;两个字的原名(「星座」「凤凰」)或差太多只给候选
 				int lim = qa ? 4 : 2;
 				if (g.Count == 1 && (qa || q.Length >= 3) && loose.Where(h => h.e.Name == g[0].Name).Min(h => h.diff) <= lim) return Pick(g, cands, raw, "包含");
+				if (Skipped(pool, q, qa) is { Count: 1 } sk1) return Pick(sk1, cands, raw, "漏字");
 				Fill(cands, g);
 				return -1;
 			}
+
+			// 2.5 漏了一两个字(12-06 克 K14:「圣骑士盾」→ 圣骑士护盾;编辑距离那步离「圣骑士锤」也只差 1 个字,两个候选就不认了)
+			if (Skipped(pool, q, qa) is { Count: 1 } sk) return Pick(sk, cands, raw, "漏字");
 
 			// 3. 编辑距离
 			var near = new List<(Entry e, int d)>();
@@ -158,6 +162,23 @@ namespace AiTerra
 			}
 			Fill(cands, Groups(scored.OrderByDescending(h => h.s).ThenBy(h => h.e.Name.Length).Select(h => h.e)));
 			return -1;
+		}
+
+		// 中文原名 ≥3 字、按顺序都在某个物品名里(物品名多 1~2 个字、头一个字一样):「圣骑士盾」⊂「圣骑士护盾」。去重后返回
+		static List<Entry> Skipped(List<Entry> pool, string q, bool qa)
+		{
+			if (qa || q.Length < 3) return null;
+			var hits = new List<Entry>();
+			foreach (var e in pool)
+			{
+				string c = e.Core;
+				int extra = c.Length - q.Length;
+				if (extra < 1 || extra > 2 || c[0] != q[0]) continue;
+				int i = 0;
+				foreach (char ch in c) if (i < q.Length && ch == q[i]) i++;
+				if (i == q.Length) hits.Add(e);
+			}
+			return Groups(hits);
 		}
 
 		static int Pick(List<Entry> g, List<(int id, string name)> cands, string raw, string how)

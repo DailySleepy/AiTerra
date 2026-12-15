@@ -18,7 +18,8 @@ namespace AiTerra
 {
 	// 【给 agent 的草稿纸:设计稿预览】(11-26 主播选的第三步。有了眼睛 /render 和颜料盒 /palette,还差一张不花材料的草稿纸:
 	// 把一栋房子的设计写成文本,摆到高空的临时画布上拍一张,看了改、改了再看,定稿之后才去真盖)
-	//   POST /design_preview {"file":"D:/x/hut.json"}      设计稿放文件里(改稿只改文件,不用每次把全文发一遍;相对路径相对 <存档目录>/AiTerra/design/)
+	//   POST /design_preview {"file":"hut.json"}          设计稿放文件里(改稿只改文件,不用每次把全文发一遍;相对路径相对 <存档目录>/AiTerra/design/;
+	//                                                      只认 <存档目录>/AiTerra/ 下面的,别的目录要设环境变量 AITERRA_FILE_ROOTS)
 	//   POST /design_preview {"design":{...}}              或者直接带在请求里
 	//   POST /design_preview {"file":…,"x":3300}           【实地预览】给了 x(y 不给就落在地面上)就摆在世界里那个位置拍:看得到和周围的地形、
 	//                                                      旁边的房子搭不搭;拍完原样放回,世界不留东西。回 site.top_left(真盖时带上)和 site.clear(要清几格)
@@ -580,7 +581,9 @@ namespace AiTerra
 			string file = S(p, "file", "").Trim();
 			if (file != "")
 			{
-				string full = Path.IsPathRooted(file) ? file : Path.Combine(DesignDir(), file);
+				// 只认 <存档目录>/AiTerra/ 下面(或 AITERRA_FILE_ROOTS)的文件(12-16 观众报告:以前绝对路径直接读)
+				string full = HttpSecurity.ResolveFile("design", file, out string pathErr);
+				if (full == null) return Fail(pathErr);
 				if (!File.Exists(full)) return Fail($"no_file: 找不到 {full}");
 				try { d = JsonDocument.Parse(File.ReadAllText(full)).RootElement; }
 				catch (JsonException e) { return Fail($"bad_json: {full} 不是合法的 JSON:{e.Message}"); }

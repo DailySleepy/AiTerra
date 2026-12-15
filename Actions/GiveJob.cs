@@ -52,7 +52,7 @@ public class GiveJob : ModSystem
 	static bool _humanMate, _tpTried, _tpOk;
 	static int _reqFrame = -1;
 
-	enum Ph { Idle, Find, Dig, Walk, WaitMate, Throw, Confirm, Drop, WaitRoom }
+	enum Ph { Idle, Find, Dig, Walk, WaitMate, Throw, Confirm, Drop, WaitRoom, Recover }
 	static Ph _ph = Ph.Idle;
 	static int _mate = -1, _type, _count, _given, _frames, _phFrames, _navFrame, _id, _nextId = 1;
 	static int _col = -1, _row = -1, _mateCol = -1;   // _col 给的一方站的列,_mateCol 收的一方站的列(空腔两端,离谁近谁站哪头)
@@ -562,6 +562,9 @@ public class GiveJob : ModSystem
 		// 11-28:开始时记下自己和队友身上各有几个(收藏的也算),失败时核对(见 Finish)
 		_startAll = Have(Main.LocalPlayer, type, true);
 		_mateStart = Have(Main.player[mate], type, true);
+		// 12-06 鱼 #1:扔出去以后的跟踪清零;记下每个人身上有几个(东西不见了好查谁捡走了)
+		_closeRun = 0; _afterThrow = _startAll; _throwX = _throwY = -1; _recoverAt = 0; _recoverWhy = ""; _preGround.Clear();
+		SnapOthers();
 		Outcome = "running"; Reason = "";
 		PauseBroom();
 		// 12-02 bug 4:对方背包放不下就先不约交易,等它腾格子
@@ -569,7 +572,7 @@ public class GiveJob : ModSystem
 		DiagLog.Write($"[trade] 给 {Main.player[mate].name} {_itemName} x{_count}(身上有 {have}{(_fav ? ",收藏的也给" : "")})");
 	}
 
-	static void Go(Ph ph) { _ph = ph; _phFrames = 0; _navFrame = -RenavFrames; _navTries = 0; }
+	static void Go(Ph ph) { _ph = ph; _phFrames = 0; _navFrame = -RenavFrames; _navTries = 0; _closeRun = 0; }
 
 	// ───────── 对方背包放不下:先等它腾格子(12-02 bug 4) ─────────
 	// 12-02 直播:克给鱼东西,鱼回"busy: 背包满了",东西就扔在脚边,被别人的自动拾取捡走或落点不对弄丢,来回三四次才接上;给主播(真人)也是直接扔脚边。
@@ -700,9 +703,17 @@ public class GiveJob : ModSystem
 
 	static void GiverTick(Player p)
 	{
+		// 12-06 鱼 #1:没交到、正在把东西捡回来(自己的时限,不看队友在不在、不撞总时限)
+		if (_ph == Ph.Recover) { if (p.dead) Finish("failed", $"捡回没交到的 {_itemName} 时自己死了;" + LostText(_recoverWhy, MateGain()), noCountCheck: true); else RecoverTick(p); return; }
 		var m = _mate >= 0 ? Main.player[_mate] : null;
-		if (m == null || !m.active) { Finish("failed", "队友不在了"); return; }
-		if (p.dead) { Finish("failed", "自己死了"); return; }
+		if (m == null || !m.active) { if (_given > 0) BeginRecover("队友不在了"); else Finish("failed", "队友不在了"); return; }
+		if (p.dead)
+		{
+			int dgx = -1, dgy = -1;
+			int dn = _given > 0 ? GroundOurs(out dgx, out dgy) : 0;
+			Finish("failed", "自己死了" + (dn > 0 ? $";扔出去的 {_itemName} 还有 {dn} 个在地上 ({dgx},{dgy}),复活后 /loot_go 点名去捡" : ""));
+			return;
+		}
 		// 11-28:跟着扔(Drop)和扔完等回话(Confirm)有自己的时限,总时限不卡它们(以前跟真人最多 180 秒 = 总时限,扔完在 Confirm 撞上总超时报失败,
 		// 东西其实已经扔过去了);再兜一个 2 倍总时限
 		++_frames;
@@ -830,6 +841,12 @@ public class GiveJob : ModSystem
 					else { Finish("failed", $"{BusyText},跟了 {chase / 60} 秒没跟到它身边(离 {dist} 格{(see ? "" : ",看不见它")})"); return; }
 				}
 				if (m.dead) return;
+				// 【12-06 鱼 #1:暗影之魂 x7 两头都没了】鱼传送到克身边(克的同步位置)后第 2 帧就扔了,克正在狩猎里飞着赶路,
+				// 实际在 79 格外;东西从克"头顶"那一行生成、往下掉了几十格,克那边看那一处 5 格内没东西就回 gone,鱼自己的拾取又按"刚给出去的"
+				// 30 秒不捡,东西就留在地上没人管。现在:贴近以后要连着 DropSteadyFrames 帧都贴着(传送后等它的位置包更新、确认真跟上了)
+				// 才扔;它在空中(飞/跳)再多等一会儿等它落地,等满 DropAirWaitFrames 还在空中也扔(扔在它身子中间,一生成就在它的吸取范围里)
+				if (close) _closeRun++; else _closeRun = 0;
+				if (close && (_closeRun < DropSteadyFrames || m.velocity.Y != 0f && _closeRun < DropAirWaitFrames)) return;
 				if (!close)
 				{
 					int tx = Col(m) + (Col(p) <= Col(m) ? -2 : 2), ty = Feet(m);
@@ -940,6 +957,12 @@ public class GiveJob : ModSystem
 			}
 
 			case Ph.Confirm:
+				// 12-06 鱼 #1:收货以对方背包(联机同步过来的)为准,不只等它回话、不只看地上那一格
+				if (!_mateState.StartsWith("got") && _phFrames % 15 == 0 && MateGain() >= _given)
+				{
+					Finish("done", $"{(_dropped ? "扔在它身边" : $"在 ({_col},{_row})")} 给了 {m.name} {_itemName} x{_given},它背包多了 {MateGain()} 个(按联机同步过来的它的背包算)", noCountCheck: true);
+					return;
+				}
 				if (_dropped)
 				{
 					if (_humanMate && !_mateState.StartsWith("got") && _phFrames > 60 * 3)
@@ -952,15 +975,25 @@ public class GiveJob : ModSystem
 					if (_mateState.StartsWith("notpicked:gone"))
 					{
 						string tail = _mateState.Length > "notpicked:gone".Length ? _mateState.Substring("notpicked:gone".Length).Trim(':', ' ') : "";
-						Finish("failed", $"{_itemName} x{_given} 扔在 {m.name} 脚边 ({_dropX},{_dropY}),但它没收到:{(tail.Length > 0 ? tail : "那一处看不到了,它背包也没多")}。可能被别人捡走了,或者我看到的它的位置是旧的、扔错了地方", noCountCheck: true);
+						// 12-06 鱼 #1:不再 failed 了事(东西两头都没了),先核实、地上还在就捡回来
+						BeginRecover(tail.Length > 0 ? tail : "它说那一处看不到了,它背包也没多");
 						return;
 					}
 					if (_mateState.StartsWith("notpicked") || _phFrames > ConfirmFrames + 60 * 5)
-						Finish("done", $"{m.name} 在忙({_busyWhy}),{_itemName} x{_given} 扔在它脚边 ({_dropX},{_dropY}) 附近,{(_mateState.StartsWith("notpicked") ? "它那边说还在地上没进包" : "没等到它回话")};已给它发 trade_dropped 事件,让它 /loot_go 指定拾取");
+					{
+						string why = _mateState.StartsWith("notpicked") ? "它那边说 10 秒还在地上没进包" : "没等到它回话";
+						// AI 队友没捡:东西捡回来(它在忙/走远了,放地上没人管);真人照旧留在它脚边
+						if (TeamStatus.IsAi(_mate)) BeginRecover(why);
+						else Finish("done", $"{m.name} 在忙({_busyWhy}),{_itemName} x{_given} 扔在它脚边 ({_dropX},{_dropY}) 附近,{why};已给它发 trade_dropped 事件,让它 /loot_go 指定拾取");
+					}
 					return;
 				}
 				if (_mateState.StartsWith("got")) { Finish("done", $"在 ({_col},{_row}) 给了 {m.name} {_itemName} x{_given},它那边背包多了 {_mateGot} 个"); return; }
-				if (_phFrames > ConfirmFrames) Finish("done", $"在 ({_col},{_row}) 扔给 {m.name} {_itemName} x{_given},10 秒内它没回话(可能是真人玩家),东西在它脚前");
+				if (_phFrames > ConfirmFrames)
+				{
+					if (TeamStatus.IsAi(_mate)) BeginRecover("10 秒内它没回话、背包也没多");
+					else Finish("done", $"在 ({_col},{_row}) 扔给 {m.name} {_itemName} x{_given},10 秒内它没回话(可能是真人玩家),东西在它脚前");
+				}
 				return;
 		}
 	}
@@ -985,7 +1018,11 @@ public class GiveJob : ModSystem
 	{
 		int dir = m.Center.X >= p.Center.X ? 1 : -1;
 		p.ChangeDir(dir);
-		var at = new Vector2(m.Center.X - dir * 16f, m.position.Y);
+		// 12-06 鱼 #1:以前扔在它前面一格、头顶那一行(m.position.Y),它在空中时东西往下掉几十格,它那边按"那一处 5 格内"找不到就回 gone。
+		// 现在扔在它身子中间:服务器把东西分给离得最近的人(扔的人 100 帧内不算,原版 ownIgnore),一生成就在它的吸取范围里
+		var at = new Vector2(m.Center.X - dir * 4f, m.Center.Y);
+		// 扔之前记下地上已经有的同种东西(槽位→数量),之后按"新冒出来的/变多的"认哪些是这一单扔出去的(TrackGround)
+		if (_given == 0) SnapGround();
 		int left = _count - _given, given0 = _given;
 		// 【先给背包里的,热键栏的最后动】(11-13 联机直播:身上两把迷你鲨,给队友时把热键栏第 0 格正在用的那把给了,
 		// 召唤物随后占了空出来的第 0 格,战斗把背包里那把挪到第 7 格)。背包 10~57 先,热键栏 0~9 后
@@ -1010,8 +1047,167 @@ public class GiveJob : ModSystem
 			if (it.stack <= 0) p.inventory[i] = new Item();
 			left -= n; _given += n;
 		}
-		if (_given > given0) NoteGift(_type, at);
+		if (_given > given0) { NoteGift(_type, at); _afterThrow = Have(p, _type, true); _throwX = (int)(at.X / 16f); _throwY = (int)(at.Y / 16f); }
 		return at;
+	}
+
+	// ───────── 扔出去以后跟着那几件东西(12-06 鱼 #1) ─────────
+	// 联机客户端 NewItem 用的是临时格 400,服务器分了真格子再广播回来,所以不按槽位号认:扔之前记下地上已有的同种东西(槽位→数量),
+	// 之后"新冒出来的槽位"和"原来那堆变多的部分"就是这一单扔出去的(服务器会把挨着的同种东西合成一堆)。
+	// 东西会往下掉,按扔的地方左右 TrackCols、往上 TrackUp、往下 TrackDown 的框找
+	const int DropSteadyFrames = 20, DropAirWaitFrames = 90;
+	const int TrackCols = 30, TrackUp = 20, TrackDown = 150;
+	const int RecoverFrames = 60 * 75, RecoverGraceFrames = 60 * 2;
+	static int _closeRun, _afterThrow, _throwX = -1, _throwY = -1, _recoverAt;
+	static string _recoverWhy = "";
+	static readonly Dictionary<int, int> _preGround = new();
+	// 开单时每个在线玩家身上这种东西各几个(联机原版把别人的背包同步过来),东西不见了好查是谁捡走的
+	static readonly Dictionary<int, int> _othersStart = new();
+
+	static void SnapGround()
+	{
+		_preGround.Clear();
+		for (int i = 0; i < Main.maxItems; i++)
+		{
+			var it = Main.item[i];
+			if (it != null && it.active && it.type == _type) _preGround[i] = it.stack;
+		}
+	}
+
+	// 地上还有几个是这一单扔出去的;gx/gy = 最多的那一堆在哪
+	static int GroundOurs(out int gx, out int gy)
+	{
+		gx = gy = -1;
+		if (_throwX < 0) return 0;
+		int n = 0, best = 0;
+		for (int i = 0; i < Main.maxItems; i++)
+		{
+			var it = Main.item[i];
+			if (it == null || !it.active || it.type != _type) continue;
+			int x = (int)(it.Center.X / 16f), y = (int)(it.Center.Y / 16f);
+			if (Math.Abs(x - _throwX) > TrackCols || y < _throwY - TrackUp || y > _throwY + TrackDown) continue;
+			int ours = _preGround.TryGetValue(i, out int was) ? Math.Max(0, it.stack - was) : it.stack;
+			if (ours <= 0) continue;
+			n += ours;
+			if (ours > best) { best = ours; gx = x; gy = y; }
+		}
+		return Math.Min(n, _given);
+	}
+
+	static void SnapOthers()
+	{
+		_othersStart.Clear();
+		for (int i = 0; i < Main.maxPlayers; i++)
+		{
+			var o = Main.player[i];
+			if (i != Main.myPlayer && o != null && o.active) _othersStart[i] = Have(o, _type, true);
+		}
+	}
+
+	// 队友(收的一方)背包多了几个:看联机同步过来的它的背包(主背包/弹药/钱/虚空袋),不靠它回话
+	static int MateGain()
+	{
+		var mm = _mate >= 0 ? Main.player[_mate] : null;
+		return mm != null && mm.active ? Math.Max(0, Have(mm, _type, true) - _mateStart) : 0;
+	}
+
+	// 除了我和收的一方,还有谁身上这种东西变多了(被别人捡走了)
+	static string OthersGain()
+	{
+		var notes = new List<string>();
+		foreach (var kv in _othersStart)
+		{
+			if (kv.Key == _mate) continue;
+			var o = Main.player[kv.Key];
+			if (o == null || !o.active) continue;
+			int g = Have(o, _type, true) - kv.Value;
+			if (g > 0) notes.Add($"{o.name} 身上多了 {g} 个");
+		}
+		return string.Join("、", notes);
+	}
+
+	// 扔的地方往下找到第一块实心地面,中间有没有岩浆(东西掉进岩浆会烧没)
+	static bool LavaBelowThrow()
+	{
+		if (_throwX < 0) return false;
+		for (int y = _throwY; y < _throwY + TrackDown; y++)
+			for (int x = _throwX - 1; x <= _throwX + 1; x++)
+			{
+				if (!Predicates.InBounds(x, y)) return false;
+				if (Predicates.IsLava(x, y)) return true;
+				if (x == _throwX && Predicates.IsGround(x, y)) return false;
+			}
+		return false;
+	}
+
+	// 【没交到就捡回来】(12-06 鱼 #1:回 failed 了事,东西两头都没有)。收的一方没收到(gone/还在地上/没回话)时不直接报失败,先核实:
+	// ① 它背包(同步过来的)多了 → 算给到了;② 别人背包多了 → 报被谁捡走了;③ 地上还找得到 → 撤掉"刚给出去不捡"的保护,
+	// 点名 /loot_go 自己捡回来(Ph.Recover),捡完报捡回几个;④ 都找不到 → 说清最可能去哪了(岩浆/它的模组背包/没同步)
+	static void BeginRecover(string why)
+	{
+		_recoverWhy = why;
+		int gain = MateGain();
+		var mm = _mate >= 0 ? Main.player[_mate] : null;
+		string mname = mm?.name ?? "队友";
+		if (gain >= _given)
+		{
+			Finish("done", $"{mname} 背包里 {_itemName} 多了 {gain} 个(按联机同步过来的它的背包算,它那边没报收到:{why}),算给到了", noCountCheck: true);
+			return;
+		}
+		_gifts.RemoveAll(g => g.Type == _type);   // 不再挡自己的拾取:要捡回来
+		int ground = GroundOurs(out int gx, out int gy);
+		if (ground > 0)
+		{
+			var only = new HashSet<int> { _type };
+			if (LootSweep.Start(gx, gy, Math.Max(20, Math.Abs(gy - _throwY) + 10), RecoverFrames / 60, out string lwhy, only, owner: "give_recover"))
+			{
+				DiagLog.Write($"[trade] {mname} 没收到({why}),地上还有 {ground} 个在 ({gx},{gy}),去捡回来");
+				Go(Ph.Recover);
+				_recoverAt = 0;
+				return;
+			}
+			Finish("failed", $"{_itemName} x{_given} 没交到 {mname} 手上({why})。东西还在地上:{ground} 个在 ({gx},{gy}),我想去捡回来但没开成({lwhy});"
+				+ $"已撤掉\"刚给出去不捡\"的保护,走近会自动捡,或者 /loot_go {{\"x\":{gx},\"y\":{gy},\"radius\":15,\"items\":[{_type}]}}", noCountCheck: true);
+			return;
+		}
+		Finish("failed", LostText(why, gain), noCountCheck: true);
+	}
+
+	// 地上找不到时说清东西最可能去哪了
+	static string LostText(string why, int gain)
+	{
+		var me = Main.LocalPlayer;
+		var mm = _mate >= 0 ? Main.player[_mate] : null;
+		string mname = mm?.name ?? "队友";
+		int now = me != null && me.active ? Have(me, _type, true) : 0;
+		string others = OthersGain();
+		string where = others.Length > 0 ? $"被别人捡走了:{others}"
+			: gain > 0 ? $"{mname} 背包多了 {gain} 个(只到了一部分)"
+			: LavaBelowThrow() ? $"扔的地方 ({_throwX},{_throwY}) 下面有岩浆,多半掉进岩浆烧没了"
+			: $"地上、我和所有人的背包都没找到;最可能是 {mname} 捡了但进了它的模组背包/储物袋(那些不同步给我,看不见),让它查一下背包和储物袋";
+		return $"{_itemName} x{_given} 扔在 {mname} 身边 ({_throwX},{_throwY}),它那边没收到({why})。我身上现在 {now} 个(开单时 {_startAll});{where}";
+	}
+
+	// 捡回来那一步:等点名拾取跑完(或超时),报捡回几个;捡的过程中队友背包多了也算给到
+	static void RecoverTick(Player p)
+	{
+		_recoverAt++;
+		int gain = MateGain();
+		string mname = _mate >= 0 && Main.player[_mate] != null ? Main.player[_mate].name : "队友";
+		if (gain >= _given)
+		{
+			if (LootSweep.IsRunning) LootSweep.Stop("给的东西队友收到了");
+			Finish("done", $"{mname} 背包里 {_itemName} 多了 {gain} 个(去捡回来的路上它捡到了),算给到了", noCountCheck: true);
+			return;
+		}
+		if (_recoverAt < RecoverGraceFrames || LootSweep.IsRunning && _recoverAt < RecoverFrames + 60 * 5) return;
+		if (LootSweep.IsRunning) LootSweep.Stop("捡回给出去的东西超时");
+		int back = Math.Max(0, Have(p, _type, true) - _afterThrow);
+		int ground = GroundOurs(out int gx, out int gy);
+		string tail = ground > 0 ? $";还有 {ground} 个在地上 ({gx},{gy}) 没捡到(/loot_go {{\"x\":{gx},\"y\":{gy},\"radius\":15,\"items\":[{_type}]}})"
+			: back + gain < _given ? ";剩下的:" + LostText(_recoverWhy, gain) : "";
+		Finish("failed", $"{_itemName} x{_given} 没交到 {mname} 手上({_recoverWhy})。我去捡回来了 {back}/{_given} 个,在我身上{(gain > 0 ? $";它背包多了 {gain} 个" : "")}{tail};"
+			+ "等它停下来(或站到一起)再 /give", noCountCheck: true);
 	}
 
 	// 【给出去的别又被自己捡回来】(11-27 day12 克 bug 6:第五场撒旦后克把地狱之剑给 Nek(真人,不是 AiClient,不会自己来接),
@@ -1258,7 +1454,10 @@ public class GiveJob : ModSystem
 		for (int i = 0; i < Main.maxItems && !left; i++)
 		{
 			var it = Main.item[i];
-			if (it != null && it.active && it.type == _dwType && Vector2.Distance(it.Center, c) < 80f) left = true;
+			if (it == null || !it.active || it.type != _dwType) continue;
+			// 12-06 鱼 #1:扔在空中的东西会往下掉,那一处 5 格内没了不等于没了:正下方一条(左右 6 格、往下 TrackDown 格)也算还在地上
+			float dx = Math.Abs(it.Center.X - c.X) / 16f, dy = (it.Center.Y - c.Y) / 16f;
+			if (Vector2.Distance(it.Center, c) < 80f || dx <= 6f && dy >= -2f && dy <= TrackDown) left = true;
 		}
 		int from = _dwFrom, id = _dwId, n = _dwN;
 		// 【12-02 克 K20:"它捡到了"其实没给到】以前只看"那一处 5 格内没这种东西了"就回 got:给的一方照我的旧位置扔到了主播脚边,
@@ -1326,6 +1525,9 @@ public class GiveJob : ModSystem
 		+ ",\"favorited_ok\":" + (_fav ? "true" : "false") + ",\"broom_paused\":" + (_broomPaused ? "true" : "false")
 		+ ",\"queued\":" + _queue.Count + ",\"queue\":" + QueueJson()
 		+ ",\"mate\":" + MateJson(_mate)   // 12-04 #47:对方现在在哪(现读),pos_stale 看是不是旧坐标
+		// 12-06 鱼 #1:扔出去以后东西在哪(地上还剩几个、对方背包多了几个);recovering = 对方没收到,正在捡回来
+		+ (IsRunning && _given > 0 ? ",\"tracking\":{\"thrown_at\":[" + _throwX + "," + _throwY + "],\"on_ground\":" + GroundOurs(out _, out _) + ",\"mate_gain\":" + MateGain()
+			+ ",\"recovering\":" + (_ph == Ph.Recover ? "true" : "false") + "}" : "")
 		+ (_ph == Ph.WaitRoom ? ",\"waiting_room\":{\"mate_room\":" + _lastRoom + ",\"mate_free_slots\":" + _lastFree + ",\"need\":" + (_count - _given)
 			+ ",\"waited_s\":" + _phFrames / 60 + ",\"max_s\":" + WaitRoomFrames / 60 + ",\"then\":\"" + _roomResume + "\"}" : "") + "}"
 		+ ",\"receive\":{\"outcome\":\"" + RecvOutcome + "\",\"running\":" + (RecvRunning ? "true" : "false") + ",\"reason\":\"" + HttpServerSystem.JsonEscPublic(RecvReason)

@@ -241,6 +241,9 @@ namespace AiTerra
 					AddTo(cur, n);
 					if (!nearest.TryGetValue(fam, out var o) || Vector2Dist(n.Center, p.Center) < Vector2Dist(o.Center, p.Center)) nearest[fam] = n;
 				}
+				// 12-07:石巨人头的血并进石巨人那一条(第一阶段本体打不动,只看本体 boss_gone 会报「剩 73232/73312」);
+				// life_max 按见过的最大值记,头死了以后还是本体+头,剩余血量一路往下走
+				else if (n.type == NPCID.GolemHead && NPC.AnyNPCs(NPCID.Golem)) AddTo(cur, n);
 				else if (n.townNPC && !_town.Contains(n.type))
 				{
 					_town.Add(n.type);
@@ -301,7 +304,7 @@ namespace AiTerra
 		internal static void NoteDefeat(string name) { }
 
 		// 世界吞噬怪头/身/尾并成一种
-		static int Family(int type) => type is NPCID.EaterofWorldsBody or NPCID.EaterofWorldsTail ? NPCID.EaterofWorldsHead : type;
+		static int Family(int type) => type is NPCID.EaterofWorldsBody or NPCID.EaterofWorldsTail ? NPCID.EaterofWorldsHead : type == NPCID.GolemHead ? NPCID.Golem : type;
 
 		static bool IsBoss(NPC n) =>
 			n.boss || (n.type >= 0 && n.type < NPCID.Sets.ShouldBeCountedAsBoss.Length && NPCID.Sets.ShouldBeCountedAsBoss[n.type])

@@ -305,6 +305,7 @@ namespace AiTerra
 		static float ShotSpeed(Player p, Item weapon)
 		{
 			if (weapon.shoot <= ProjectileID.None) return 0f;
+			if (WeaponRotation.HoldoutBulletSpeed(weapon) is float bullet) return bullet;   // 12-07 激光机枪按真激光的速度推提前量
 			(int proj, float px) = (weapon.shoot, weapon.shootSpeed);
 			bool loaded = weapon.useAmmo <= AmmoID.None || p.PickAmmo(weapon, out proj, out px, out _, out _, out _, true);
 			if (!loaded) return 0f;

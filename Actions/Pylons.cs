@@ -99,6 +99,58 @@ namespace AiTerra
 
 		public static IReadOnlyList<TeleportPylonInfo> All => Main.PylonSystem.Pylons;
 
+		// ── 【改环境前后看晶塔】(12-06 克 K15:家里喷成神圣后森林晶塔失效,没人提醒,主播自己放了神圣晶塔才发现)──
+		// 喷的范围(格,外扩 margin)碰到哪座晶塔的环境扫描框(原版 buffScanArea,塔为中心),就把那座塔现在能不能用记下来。
+		// 开工时 RiskNote 按要变成的地预判(森林塔怕神圣/腐化/猩红;神圣塔怕净化和腐化猩红),完了 BrokenNote 和开工时比:
+		// 原来能用、现在环境不对了的报出来(回包/结束原因 + pylon_biome_broken 事件)
+		public static List<(TeleportPylonInfo p, bool ok)> InScan(int x1, int y1, int x2, int y2, int margin = 3)
+		{
+			var list = new List<(TeleportPylonInfo, bool)>();
+			var area = new Rectangle(x1 - margin, y1 - margin, x2 - x1 + 1 + 2 * margin, y2 - y1 + 1 + 2 * margin);
+			foreach (var p in All)
+			{
+				if (p.TypeOfPylon == TeleportPylonType.Victory) continue;
+				if (!BiomeRules.ScanRect(p.PositionInTiles.X, p.PositionInTiles.Y).Intersects(area)) continue;
+				list.Add((p, BiomeOk(p.TypeOfPylon, p.PositionInTiles, out _)));
+			}
+			return list;
+		}
+
+		// result:pure / hallow / corrupt / crimson(要喷成的地)。返回空 = 看不出风险
+		public static string RiskNote(List<(TeleportPylonInfo p, bool ok)> before, string result)
+		{
+			var risks = new List<string>();
+			foreach (var (p, ok) in before)
+			{
+				var t = p.TypeOfPylon;
+				string at = $"{Name(t)}({p.PositionInTiles.X},{p.PositionInTiles.Y})";
+				if (!ok) { risks.Add($"{at}现在就因为环境用不了"); continue; }
+				if (t == TeleportPylonType.SurfacePurity && result is "hallow" or "corrupt" or "crimson" or "biome")
+					risks.Add($"{at}在喷的范围旁边,喷成{ResultCn(result)}方块够多(神圣/腐化/猩红 125 格以上)森林晶塔就失效");
+				else if (t == TeleportPylonType.Hallow && result is "pure" or "corrupt" or "crimson")
+					risks.Add($"{at}在喷的范围旁边,神圣方块被转掉不够了神圣晶塔就失效");
+			}
+			return risks.Count == 0 ? "" : "晶塔提醒:" + string.Join(";", risks) + "。要保住就把范围挪开塔(塔周围左右 " + Main.buffScanAreaWidth / 2 + " 列、上下 " + Main.buffScanAreaHeight / 2 + " 行是它的环境扫描框),或者喷完换一座对应环境的晶塔";
+		}
+
+		public static string BrokenNote(List<(TeleportPylonInfo p, bool ok)> before, out int broken)
+		{
+			broken = 0;
+			var lines = new List<string>();
+			foreach (var (p, ok) in before)
+			{
+				if (!ok) continue;
+				// 塔被拆了/换了不算
+				if (!All.Any(o => o.PositionInTiles == p.PositionInTiles && o.TypeOfPylon == p.TypeOfPylon)) continue;
+				if (BiomeOk(p.TypeOfPylon, p.PositionInTiles, out string why)) continue;
+				broken++;
+				lines.Add($"{Name(p.TypeOfPylon)}({p.PositionInTiles.X},{p.PositionInTiles.Y})改完环境后用不了了:{why}");
+			}
+			return string.Join(";", lines);
+		}
+
+		static string ResultCn(string r) => r switch { "pure" => "纯净", "hallow" => "神圣", "corrupt" => "腐化", "crimson" => "猩红", "biome" => "别的群系", _ => r };
+
 		public static TeleportPylonInfo? Existing(TeleportPylonType t)
 		{
 			foreach (var p in All) if (p.TypeOfPylon == t) return p;

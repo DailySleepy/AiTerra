@@ -37,7 +37,57 @@ namespace AiTerra
 		}
 
 		// 开这一个至少要几个空格
-		public static int NeedFree(Item it) => ItemID.Sets.BossBag[it.type] ? 6 : ItemID.Sets.IsFishingCrate[it.type] ? 4 : 3;
+		// 【12-07 #3c:宝藏袋一律要 6 格,背包老是满时开袋失败好几次】宝藏袋改成按这个袋子的掉落表估:必掉的(且背包里没有没叠满的同种)每样一格,
+		// 几选一/有概率掉的按概率加起来向上取整,再留 1 格余量;钱币进钱币格不算。估出来夹在 2~6 之间,估不出来照旧 6。
+		// 匣子 4 格、别的 3 格不变
+		public static int NeedFree(Item it) => NeedFree(Main.LocalPlayer, it);
+
+		public static int NeedFree(Player p, Item it)
+		{
+			if (it == null || it.IsAir) return 3;
+			if (!ItemID.Sets.BossBag[it.type]) return ItemID.Sets.IsFishingCrate[it.type] ? 4 : 3;
+			int est = EstimateBagSlots(p, it.type);
+			return est < 0 ? 6 : System.Math.Clamp(est, 2, 6);
+		}
+
+		static int EstimateBagSlots(Player p, int type)
+		{
+			try
+			{
+				var list = new List<Terraria.GameContent.ItemDropRules.DropRateInfo>();
+				foreach (var rule in Main.ItemDropsDB.GetRulesForItemID(type))
+					rule.ReportDroprates(list, new Terraria.GameContent.ItemDropRules.DropRateInfoChainFeed(1f));
+				if (list.Count == 0) return -1;
+				var rate = new Dictionary<int, float>();
+				foreach (var d in list)
+				{
+					if (d.itemId <= 0 || d.dropRate <= 0f) continue;
+					if (d.conditions != null && d.conditions.Any(c => c != null && !c.CanShowItemDropInUI())) continue;
+					if (!ContentSamples.ItemsByType.TryGetValue(d.itemId, out var s) || s.IsACoin) continue;
+					if (p != null && StacksIntoBag(p, d.itemId)) continue;
+					rate[d.itemId] = System.Math.Min(1f, rate.GetValueOrDefault(d.itemId) + d.dropRate);
+				}
+				int sure = rate.Values.Count(v => v >= 0.999f);
+				float maybe = rate.Values.Where(v => v < 0.999f).Sum();
+				return sure + (int)System.Math.Ceiling(maybe - 0.001f) + 1;
+			}
+			catch { return -1; }
+		}
+
+		// 背包里已经有没叠满的同种:掉出来叠进去,不占新格
+		static bool StacksIntoBag(Player p, int type)
+		{
+			for (int i = 0; i < 50; i++)
+				if (p.inventory[i] is { IsAir: false } x && x.type == type && x.stack < x.maxStack) return true;
+			return false;
+		}
+
+		// 背包里第一个宝藏袋要几格(boss_bag 事件的 hint 用)
+		static int NeedFirstBag(Player p)
+		{
+			for (int i = 0; i < 58; i++) if (p.inventory[i] is { IsAir: false } it && ItemID.Sets.BossBag[it.type]) return NeedFree(p, it);
+			return 6;
+		}
 
 		public static int FreeSlots(Player p)
 		{
@@ -64,7 +114,7 @@ namespace AiTerra
 			_what = string.IsNullOrWhiteSpace(what) ? "boss" : what.Trim().ToLowerInvariant();
 			if (_what is not ("boss" or "crates" or "crate" or "all")) { why = "bad_what(boss|crates|all)"; return false; }
 			_roomTries = 0; _waitRoom = false; _waitFetch = false; _fetchTries = 0; _fetchJob = ""; _fetchNote = ""; _busyWait = 0;
-			_max = max; _opened = 0; _ticks = 0; _names.Clear(); _steps.Clear();
+			_max = max; _opened = 0; _ticks = 0; _names.Clear(); _steps.Clear(); _got.Clear(); _gotUntil = 0; _gotReported = true;
 			// 0. 下坐骑:宠物(小鲸鱼)骑着坐骑一抱就放下,存/取都做不了
 			if (p.mount.Active) { TryDismount(p, out string dn); Step(dn); }
 			int slot = Find(p);
@@ -244,6 +294,7 @@ namespace AiTerra
 		public static void Tick()
 		{
 			Watch();
+			ReportGot();
 			if (!_running) return;
 			var p = Main.LocalPlayer;
 			if (p == null || !p.active || p.dead) { Finish("failed", "player_dead"); return; }
@@ -310,6 +361,46 @@ namespace AiTerra
 			}
 			_opened++;
 			_names[name] = _names.GetValueOrDefault(name) + 1;
+			_gotUntil = Main.GameUpdateCount + GotWindowTicks; _gotReported = false;
+		}
+
+		// ───── 12-07 #13:开袋开出了什么 ─────
+		// 鱼说光之女皇专家袋没出翱翔徽章。鱼的日志 1207_203807:858409 开了光女袋(只记"开了 1 个:宝藏袋（光之女皇）x1",不列开出什么),
+		// 864255 鱼说"没徽章",864920 /pet_bank deposit(不是游戏里自动触发的,多半是鱼自己调的)把 翱翔徽章x1 连同别的 7 格一起存进了小鲸鱼。
+		// 结论:袋子开了、徽章也捡进了背包,是开袋回包不列开出了什么,鱼没看到,随后整包存宠物把它存走了;徽章还在鱼的小鲸鱼里。
+		// 现在:开袋后 GotWindowTicks 内本机捡起来的东西(钱币、袋子不算)记下来,/open_bags 状态 got、bag_opened 事件、Last 里都列出来;
+		// 开出来的东西 RecentFromBagTicks 内 /stash、/pet_bank deposit 不点名时不收(见 Stash.ToStore)
+		const int GotWindowTicks = 60 * 4;
+		public const uint RecentFromBagTicks = 60 * 120;
+		static uint _gotUntil;
+		static bool _gotReported = true;
+		static readonly Dictionary<string, int> _got = new();
+		static readonly Dictionary<int, uint> _fromBag = new();
+
+		internal static void NotePicked(Item item)
+		{
+			if (item == null || item.IsAir || item.IsACoin || Main.GameUpdateCount > _gotUntil || _gotUntil == 0) return;
+			if (ItemID.Sets.BossBag[item.type] || ItemID.Sets.IsAPickup[item.type]) return;
+			_got[item.Name] = _got.GetValueOrDefault(item.Name) + item.stack;
+			_fromBag[item.type] = Main.GameUpdateCount;
+		}
+
+		internal static void ClearFromBag() { _fromBag.Clear(); _got.Clear(); _gotUntil = 0; _gotReported = true; }
+
+		public static bool RecentlyFromBag(int type) => _fromBag.TryGetValue(type, out uint t) && Main.GameUpdateCount - t < RecentFromBagTicks;
+
+		static string GotText() => string.Join("、", _got.Select(kv => kv.Value > 1 ? $"{kv.Key}x{kv.Value}" : kv.Key));
+
+		// 开袋窗口过了:报一次开出了什么
+		static void ReportGot()
+		{
+			if (_gotReported || _gotUntil == 0 || Main.GameUpdateCount <= _gotUntil) return;
+			_gotReported = true;
+			string got = GotText();
+			if (!_running) Last = Last + (got.Length > 0 ? ";开出:" + got : ";开出的东西没看到进背包(掉在地上?看脚下)");
+			DiagLog.Write($"[bags] 开出:{(got.Length > 0 ? got : "(没看到捡进背包的)")}");
+			EventBus.Emit("bag_opened", "{\"opened\":\"" + HttpServerSystem.JsonEscPublic(string.Join("、", _names.Select(kv => $"{kv.Key}x{kv.Value}"))) + "\",\"got\":\""
+				+ HttpServerSystem.JsonEscPublic(got) + "\",\"note\":\"开出来的东西 2 分钟内 /stash、/pet_bank deposit 不点名时不收\"}");
 		}
 
 		// ── 提醒:背包里的宝藏袋变多了 ──
@@ -336,7 +427,7 @@ namespace AiTerra
 			{
 				int free = FreeSlots(p);
 				EventBus.Emit("boss_bag", "{\"bags\":" + bags + ",\"names\":[" + string.Join(",", names.Select(n => "\"" + HttpServerSystem.JsonEscPublic(n) + "\"")) + "],\"inventory_free\":" + free
-					+ ",\"hint\":\"" + HttpServerSystem.JsonEscPublic(free >= 6 ? "POST /open_bags 开" : "背包空格不够;POST /open_bags 会先把杂物(方块/墙/时装/墓碑)挪进虚空袋/宠物/旁边箱子再开,都存不下就扔明显的垃圾(墓碑/普通方块/淘汰的旧装备),还不够再 tb_stash") + "\"}");
+					+ ",\"hint\":\"" + HttpServerSystem.JsonEscPublic(free >= NeedFirstBag(p) ? "POST /open_bags 开" : "背包空格不够;POST /open_bags 会先把杂物(方块/墙/时装/墓碑)挪进虚空袋/宠物/旁边箱子再开,都存不下就扔明显的垃圾(墓碑/普通方块/淘汰的旧装备),还不够再 tb_stash") + "\"}");
 				DiagLog.Write($"[bags] 背包里宝藏袋 {_lastBags}→{bags},空格 {free}");
 			}
 			_lastBags = bags;
@@ -348,7 +439,9 @@ namespace AiTerra
 			var sb = new StringBuilder("{\"ok\":true,\"outcome\":\"").Append(Outcome).Append("\",\"running\":").Append(_running ? "true" : "false")
 				.Append(",\"reason\":\"").Append(HttpServerSystem.JsonEscPublic(Reason)).Append("\",\"last\":\"").Append(HttpServerSystem.JsonEscPublic(Last)).Append('"')
 				// 11-28 克6:这一次(或上一次)开袋自己做了哪几步:下坐骑、腾格子、从虚空袋/宠物取袋子
-				.Append(",\"steps\":[").Append(string.Join(",", _steps.Select(s => "\"" + HttpServerSystem.JsonEscPublic(s) + "\""))).Append(']');
+				.Append(",\"steps\":[").Append(string.Join(",", _steps.Select(s => "\"" + HttpServerSystem.JsonEscPublic(s) + "\""))).Append(']')
+				// 12-07 #13:这一次开袋开出了什么(开完 4 秒内捡进背包的,钱币不算)
+				.Append(",\"got\":\"").Append(HttpServerSystem.JsonEscPublic(GotText())).Append('"');
 			if (p != null)
 			{
 				// 虚空袋/宠物里收着的、能开的(/open_bags 会先取出来再开)
@@ -574,7 +667,7 @@ namespace AiTerra
 			ItemID.CorruptSandstone, ItemID.CrimsonSandstone, ItemID.HallowHardenedSand, ItemID.HallowSandstone,
 		};
 
-		static bool PlainBlock(Item it) => it != null && !it.IsAir && JunkBlocks.Contains(it.type);
+		internal static bool PlainBlock(Item it) => it != null && !it.IsAir && JunkBlocks.Contains(it.type);
 
 		static readonly HashSet<string> TrashReasons = new() { "时装", "纪念章", "淘汰的镐", "淘汰的斧", "淘汰的锤", "淘汰的钓竿", "淘汰的护甲" };
 
@@ -655,13 +748,13 @@ namespace AiTerra
 	{
 		public override bool OnPickup(Item item, Player player)
 		{
-			if (item != null && player != null && player.whoAmI == Main.myPlayer && Main.netMode != NetmodeID.Server) BagRoom.NotePicked(item.type);
+			if (item != null && player != null && player.whoAmI == Main.myPlayer && Main.netMode != NetmodeID.Server) { BagRoom.NotePicked(item.type); OpenBags.NotePicked(item); }
 			return true;
 		}
 	}
 
 	public class BagRoomSystem : Terraria.ModLoader.ModSystem
 	{
-		public override void OnWorldUnload() => BagRoom.ClearPicked();
+		public override void OnWorldUnload() { BagRoom.ClearPicked(); OpenBags.ClearFromBag(); }
 	}
 }

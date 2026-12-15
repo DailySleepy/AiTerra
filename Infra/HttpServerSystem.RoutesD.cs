@@ -378,6 +378,12 @@ namespace AiTerra
 				if (wanted >= 0 && (payload ?? "").Contains("\"item\"")) WeaponRotation.OnlyItem = wanted;
 				int only = WeaponRotation.OnlyItem;
 				var o = new JsonObj().Bool("ok", true).Int("item", only).Str("name", only > 0 ? Lang.GetItemNameValue(only) : "");
+				// 12-07 K3:锁的武器不在快捷栏就挪进去(自动战斗只用快捷栏的),回包 hotbar 写挪到哪/为什么没挪
+				if (only > 0 && wanted > 0 && OnMain(() => { int s = WeaponPriority.ForceToHotbar(Main.LocalPlayer, only, out string n); return (s, n); }, out var mv))
+				{
+					o.Str("hotbar", mv.n);
+					if (mv.s < 0) o.Str("warning_hotbar", "锁的武器不在快捷栏,自动战斗用不上:" + mv.n);
+				}
 				if (only > 0 && MouseSteered(only))
 					o.Bool("guided", true).Str("warning", "这类武器要跟鼠标引导,自动战斗打不准,必要时会临时换武器");
 				return Ok(o.Done());

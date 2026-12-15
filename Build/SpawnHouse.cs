@@ -112,6 +112,7 @@ namespace AiTerra
 			int sy = _bed.y - row + 2;
 			if (!Player.CheckSpawn(sx, sy)) { why = $"床({sx},{sy})所在房间不算合法住房"; Finish("failed", why); return true; }
 			if (RecedingNav.Active) RecedingNav.Stop();
+			SpawnWatch.Allow("spawn_house 盖完设重生点");   // 12-07:点名改的,不当误改拦回去
 			p.ChangeSpawn(sx, sy);
 			Spawn = (sx, sy);
 			Chatter.Say($"[AiTerra] 重生点设在床边({sx},{sy})", 120, 255, 120);

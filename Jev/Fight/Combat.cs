@@ -60,7 +60,8 @@ namespace AiTerra
 		// 体节类(毁灭者、共血的)不粘:各节共用血量,打最近那节就行,原来的"打最近的体节"不动
 		static bool Segmented(NPC n) => n.realLife >= 0 || DestroyerSegment(n.type) || n.type == Terraria.ID.NPCID.TheDestroyer
 			|| n.type is Terraria.ID.NPCID.EaterofWorldsHead or Terraria.ID.NPCID.EaterofWorldsBody or Terraria.ID.NPCID.EaterofWorldsTail;
-		static bool LockScope(NPC n) => n != null && (MoonLordPart(n.type) || BossLockAll && !Segmented(n));
+		// 12-07:石巨人头和拳头也粘(日志:两只拳头之间 2000 帧换了 74 次,跟鼠标飞的彩虹魔杖导弹在两只拳头之间来回跑)
+		static bool LockScope(NPC n) => n != null && (MoonLordPart(n.type) || GolemHeadFirst && (n.type == NPCID.GolemHead || GolemFist(n.type)) || BossLockAll && !Segmented(n));
 		static bool MoonLordUp() => FirstNpc(n => n.active && MoonLordPart(n.type)) >= 0;
 
 		// 按格号从小到大扫 Main.npc(只到 maxNPCs-1,最后那个占位格不看),返回第一个满足条件的格号;没有 = -1
@@ -627,6 +628,13 @@ namespace AiTerra
 
 		static bool GolemFist(int type) => type is Terraria.ID.NPCID.GolemFistLeft or Terraria.ID.NPCID.GolemFistRight;
 
+		// 【石巨人第一阶段先打头】(12-07 直播 bug 汇总第一条:打两分钟本体只掉 80 血)。原版 AI_045:头(246)在场时本体每帧 dontTakeDamage=true,
+		// 本体打不动、Pick 本来就跳过它;那两分钟的伤害其实打在头和拳头上(录像:头 122187→94855、两只拳头各 48875→2.3~2.6 万),
+		// 日志里 boss 目标在头/左拳/右拳之间来回换了一百多次。传奇档拳头 4.9 万血、打死了也不进二阶段,头才是进二阶段的那块:
+		// 看得见的头排在拳头前面,头看不见才按 11-10看得见的拳头先清。二阶段头脱离成 GolemHeadFree(原版无敌)→ 本体可打,照常打本体。
+		// /combat_tune {golem_head:false} 回到拳头先清
+		public static bool GolemHeadFirst = true;
+
 		// 石巨人附着头和拳头都用 BossFire。攻击优先级单独比较，走位的部件归类照旧。
 		static bool BossAttackTarget(NPC npc) => npc.boss || DestroyerSegment(npc.type)
 			|| npc.type == Terraria.ID.NPCID.GolemHead || GolemFist(npc.type);
@@ -637,7 +645,7 @@ namespace AiTerra
 			cx = cy = dist = 0;
 			int pick = -1;
 			float pickScore = float.MinValue;
-			bool pickFist = false;   // 挑中的是不是看得见的石巨人拳头(拳头那一档排在前面)
+			int pickTier = 0;   // 挑中的那档:2 = 看得见的石巨人头(GolemHeadFirst)、1 = 看得见的石巨人拳头、0 = 其它(高档排在前面)
 			// 先打魔焰眼
 			// 考虑到机甲混战。
 			// 魔焰眼被挡住时，仍可攻击露在视线内的激光眼。
@@ -671,7 +679,8 @@ namespace AiTerra
 				int s = BossStick;
 				stick = s >= 0 && LockScope(Main.npc[s]) ? s : -1;
 			}
-			bool curOk = false, curFist = false, curSeen = false, pickSeen = false;
+			bool curOk = false, curSeen = false, pickSeen = false;
+			int curTier = 0;
 			int curX = 0, curY = 0, curD = 0;
 			// boss 在场时召唤师不抽没伤害的小怪(月蛭凝块 401、教徒分身 440 这类,damage=0):鞭子一抽,仆从就跟着改打它
 			bool whipHarmless = !bossPass && BossLockOn && BossOnField() && WhipFighter(p);
@@ -724,18 +733,21 @@ namespace AiTerra
 					AddCandidate(i, score, guard, fx, fy, d);
 				}
 				// 主播 11-10:看得见的石巨人拳头那一档先清,同一档里比分
+				// 12-07 石巨人第一阶段:头活着时本体原版每帧 dontTakeDamage=true(AI_045:dontTakeDamage = 头 246 在场),上面已经跳过;
+				// 看得见的头排在拳头前面(GolemHeadFirst),拳头只在头看不见时按老规则先清
 				bool visibleFist = fist && seen;
-				if (bossPass && i == stick) { curOk = true; curFist = visibleFist; curSeen = seen; curX = fx; curY = fy; curD = d; }
-				bool better = visibleFist != pickFist ? visibleFist : !(score <= pickScore);
+				int tier = GolemHeadFirst && foe.type == NPCID.GolemHead && seen ? 2 : visibleFist ? 1 : 0;
+				if (bossPass && i == stick) { curOk = true; curTier = tier; curSeen = seen; curX = fx; curY = fy; curD = d; }
+				bool better = tier != pickTier ? tier > pickTier : !(score <= pickScore);
 				if (!better) continue;
-				(pick, pickScore, pickFist, pickSeen) = (i, score, visibleFist, seen);
+				(pick, pickScore, pickTier, pickSeen) = (i, score, tier, seen);
 				(cx, cy, dist) = (fx, fy, d);
 			}
 			// 【换 boss 目标滞后】当前那块还能打(这一轮挑得上)、挑出来的是另一块:那一块要连着 BossSwitchHoldTicks 帧都更好才换。
 			// 两块不在同一档(石巨人看得见的拳头先打;当前那块隔墙看不见、新的看得见)、当前那块不在锁定范围(LockScope)就照原来立刻换
 			if (bossPass && BossLockOn && pick >= 0 && stick >= 0)
 			{
-				bool sameTier = curOk && curFist == pickFist && curSeen == pickSeen;
+				bool sameTier = curOk && curTier == pickTier && curSeen == pickSeen;
 				if (pick == stick || !sameTier || !LockScope(Main.npc[pick])) _bossChallenger = -1;
 				else
 				{
@@ -1329,7 +1341,8 @@ namespace AiTerra
 			else if (Port145Weapons.ChargeShot(weapon.type)) hold = p.channel;
 			else
 			{
-				int every = WeaponRotation.IsYoyo(weapon) ? BossFire.BossChannelRepickTicks : BossFire.ChannelRepickTicks;
+				// 12-07 #8:激光机枪/幻影弓越按越快(满速要按住 120 帧),90 帧松一次永远到不了满速,和悠悠球一样用 boss 那档的间隔
+				int every = WeaponRotation.IsYoyo(weapon) || WeaponRotation.RampsUp(weapon) ? BossFire.BossChannelRepickTicks : BossFire.ChannelRepickTicks;
 				hold = WeaponRotation.Channel(weapon) && p.channel && ++_channelTicks % every != 0;
 			}
 			if (hold) p.controlUseItem = true;
@@ -1382,6 +1395,7 @@ namespace AiTerra
 		// 装不上弹药 = 0,Lead 就瞄中心
 		static float ShotSpeed(Player p, Item weapon)
 		{
+			if (WeaponRotation.HoldoutBulletSpeed(weapon) is float bullet) return bullet;   // 12-07 激光机枪按真激光的速度推提前量
 			var (proj, px) = (weapon.shoot, weapon.shootSpeed);
 			if (weapon.useAmmo != AmmoID.None && !p.PickAmmo(weapon, out proj, out px, out _, out _, out _, true)) return 0f;
 			return ContentSamples.ProjectilesByType.TryGetValue(proj, out Projectile sample) ? px * (sample.extraUpdates + 1) : px;

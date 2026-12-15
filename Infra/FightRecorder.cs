@@ -49,6 +49,8 @@ namespace AiTerra
 
 		// ── 胜负:图鉴击杀数涨了才算打死(同 BossOutcome 的硬证据;单机 RegisterKill 在 boss 消失之前) ──
 		static int _bossType = -1, _kills0, _bossLife = -1, _bossLifeMax = -1;
+		// 12-07 石巨人:头的血(第一阶段本体打不动,boss_life 只看本体会一直是满的);-1 = 这场没见过头
+		static int _headLife = -1, _headLifeMax = -1;
 		static int KillCount(int type)
 		{
 			try { return type > 0 && Terraria.ID.ContentSamples.NpcsByNetId.TryGetValue(type, out var s) ? Main.BestiaryTracker.Kills.GetKillCount(s) : 0; }
@@ -84,7 +86,7 @@ namespace AiTerra
 				_start = Main.GameUpdateCount;
 				_frames = _hits = _hpLost = _hpRaw = 0;
 				_staged = false;
-				_bossType = focus.type; _kills0 = KillCount(focus.type); _bossLife = focus.life; _bossLifeMax = focus.lifeMax;
+				_bossType = focus.type; _kills0 = KillCount(focus.type); _bossLife = focus.life; _bossLifeMax = focus.lifeMax; _headLife = _headLifeMax = -1;
 				LastPath = _path;
 				_q.Add(Meta(p, focus, isBoss, pl));
 				DiagLog.Write($"[fightrec] 开录 {_path}");
@@ -103,7 +105,9 @@ namespace AiTerra
 				.Append(",\"hits\":").Append(_hits).Append(",\"hp_lost\":").Append(_hpLost).Append(",\"hp_raw\":").Append(_hpRaw)
 				.Append(",\"dropped\":").Append(_dropped)
 				.Append(",\"killed\":").Append(KillCount(_bossType) > _kills0 ? "true" : "false")
-				.Append(",\"boss_life\":[").Append(_bossLife).Append(',').Append(_bossLifeMax).Append("]}");
+				.Append(",\"boss_life\":[").Append(_bossLife).Append(',').Append(_bossLifeMax).Append(']');
+			if (_headLifeMax > 0) sb.Append(",\"head_life\":[").Append(_headLife).Append(',').Append(_headLifeMax).Append(']');
+			sb.Append('}');
 			_q.TryAdd(sb.ToString());
 			_q.TryAdd("\u0002");   // 关文件
 			DiagLog.Write($"[fightrec] 收录 {result} {_frames}帧 受击{_hits} → {_path}");
@@ -210,6 +214,7 @@ namespace AiTerra
 				var n = Main.npc[i];
 				if (n == null || !n.active || n.friendly || n.lifeMax <= 5) continue;
 				if (n.type == _bossType) { _bossLife = n.life; _bossLifeMax = n.lifeMax; }
+				else if (n.type == Terraria.ID.NPCID.GolemHead && _bossType == Terraria.ID.NPCID.Golem) { _headLife = n.life; _headLifeMax = n.lifeMax; }
 				if (Vector2.DistanceSquared(n.Center, c) > RangePx * RangePx && i != _focus) continue;
 				if (cnt++ > 0) sb.Append(',');
 				sb.Append('[').Append(n.type).Append(',').Append(i).Append(',').Append(F1(n.Center.X)).Append(',').Append(F1(n.Center.Y))
@@ -297,7 +302,7 @@ namespace AiTerra
 				.Append(",\"legend_margin\":").Append(Planner.LegendMargin ? 1 : 0)
 				.Append(",\"floor_guard\":").Append(Planner.FloorGuard ? 1 : 0).Append(",\"king_tele_guess\":").Append(Planner.KingTeleGuess ? 1 : 0)
 				.Append(",\"eye_kite\":").Append(Dodge.EyeKite ? 1 : 0).Append(",\"king_kite\":").Append(Dodge.KingKite ? 1 : 0)
-				.Append(",\"boss_adds\":").Append(Combat.BossAddsFirst ? 1 : 0).Append(",\"scythe_wall\":").Append(Combat.ScytheThroughWall ? 1 : 0).Append(",\"auto_site\":").Append(Dodge.AutoSite ? 1 : 0).Append(",\"box_zone\":").Append(Planner.BoxZone ? 1 : 0).Append(",\"pit_return\":").Append(Dodge.PitReturnOn ? 1 : 0).Append(",\"bee_model\":").Append(Planner.BeeModel ? 1 : 0)
+				.Append(",\"boss_adds\":").Append(Combat.BossAddsFirst ? 1 : 0).Append(",\"golem_head\":").Append(Combat.GolemHeadFirst ? 1 : 0).Append(",\"scythe_wall\":").Append(Combat.ScytheThroughWall ? 1 : 0).Append(",\"auto_site\":").Append(Dodge.AutoSite ? 1 : 0).Append(",\"box_zone\":").Append(Planner.BoxZone ? 1 : 0).Append(",\"pit_return\":").Append(Dodge.PitReturnOn ? 1 : 0).Append(",\"bee_model\":").Append(Planner.BeeModel ? 1 : 0)
 				.Append(",\"test_god\":").Append(EmpressTestGod.AnyBoss ? 1 : 0).Append('}');
 			sb.Append(",\"cand\":[");
 			for (int i = 0; i < Planner.Candidates.Length; i++) { if (i > 0) sb.Append(','); sb.Append(Q(Dodge.CandidateName(i))); }

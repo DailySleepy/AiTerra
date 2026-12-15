@@ -427,6 +427,13 @@ namespace AiTerra
 				var on = Regex.Match(r.Payload ?? "", "\"on\"\\s*:\\s*(true|false)");
 				if (expanded.Success) DamageMeter.Expanded = expanded.Groups[1].Value == "true";
 				if (on.Success) DamageMeter.Enabled = on.Groups[1].Value == "true";
+				// 12-08:{"view":"damage|heal|tank"(伤害/奶量/抗伤)} 切画面上那一栏,{"window":"all|30s"(全场/近30秒)} 切窗口
+				var view = Regex.Match(r.Payload ?? "", "\"view\"\\s*:\\s*\"?([^\",}]+)\"?");
+				var window = Regex.Match(r.Payload ?? "", "\"window\"\\s*:\\s*\"?([^\",}]+)\"?");
+				if (view.Success && !DamageMeter.SetView(view.Groups[1].Value))
+					return (400, "{\"ok\":false,\"error\":\"bad_view\",\"hint\":\"view 写 damage/heal/tank 或 伤害/奶量/抗伤\"}");
+				if (window.Success && !DamageMeter.SetWindow(window.Groups[1].Value))
+					return (400, "{\"ok\":false,\"error\":\"bad_window\",\"hint\":\"window 写 all/30s 或 全场/30秒\"}");
 				return Text503(DamageMeter.Json, Busy);
 			}
 
@@ -757,6 +764,9 @@ namespace AiTerra
 				else if (a.Item is < 0)
 					res = (400, "{\"ok\":false,\"error\":\"unknown_item\",\"detail\":\"" + Esc("认不出物品:" + a.ItemRaw + "。item 给物品 id(数字或数字字符串都行)或名字,先用 /mine_lookup 查")
 						+ "\",\"candidates\":" + ItemFuzzy.CandidatesJson(a.ItemRaw) + "}");
+				else if (a.Item == null && a.TileBad != null)
+					res = (400, "{\"ok\":false,\"error\":\"unknown_tile\",\"detail\":\"" + Esc("认不出格子种类:" + a.TileBad + "。tile 给 TileID 数字、内部名(如 LihzahrdAltar)或中文名(如 丛林蜥蜴祭坛)")
+						+ "\",\"candidates\":" + a.TileCandidates + "}");
 				else if (a.Item == null && a.Tile == null)
 					res = (400, "{\"ok\":false,\"error\":\"bad_params\",\"usage\":\"POST /mine_item {\\\"item\\\":4988,\\\"count\\\":1}\"}");
 				else res = a.FindOnly ? MineItemFind(r, a) : MineItemDig(r, a);
@@ -769,6 +779,9 @@ namespace AiTerra
 				// radius 被截了要说清问了多少、用了多少、为什么(12-02 K10)
 				if (!a.Exact && a.RadiusRaw is int asked && asked != a.Radius && body != null && body.Length > 1 && body[0] == '{' && body.EndsWith("}"))
 					body = WithTail(body, ",\"radius_clamped\":{\"asked\":" + asked + ",\"used\":" + a.Radius + ",\"why\":\"" + Esc(ClampWhy(asked, a.FindOnly)) + "\"}");
+				// 12-07 #9:max_radius 超过上限也说清(以前 2500 被悄悄截成 1500,回包看不出来)
+				if (a.MaxRaw is int maxAsked && maxAsked > MineSearchMax && body != null && body.Length > 1 && body[0] == '{' && body.EndsWith("}"))
+					body = WithTail(body, ",\"max_radius_clamped\":{\"asked\":" + maxAsked + ",\"used\":" + MineSearchMax + ",\"why\":\"" + Esc($"max_radius 最大 {MineSearchMax}") + "\"}");
 				return (res.Status, body);
 			}
 
@@ -777,15 +790,19 @@ namespace AiTerra
 			static string ClampWhy(int asked, bool findOnly)
 			{
 				if (asked < 1) return "radius 至少 1(要只挖一格:radius:0 同时给 x,y)";
-				if (findOnly) return "find_only 搜索半径最大 1500";
-				return "开挖时 radius 最大 300(太远路上容易死)。要找更远的:先 find_only:true 看(最大 1500),或者走近了再挖;"
-					+ "要在 300 挖完后自动往外放宽:加 \"expand\":true 或 \"max_radius\":N(最大 1500)";
+				if (findOnly) return $"find_only 搜索半径最大 {MineSearchMax}";
+				return $"开挖时 radius 最大 300(太远路上容易死)。要找更远的:先 find_only:true 看(最大 {MineSearchMax}),或者走近了再挖;"
+					+ $"要在 300 挖完后自动往外放宽:加 \"expand\":true 或 \"max_radius\":N(最大 {MineSearchMax})";
 			}
+
+			// 12-07 #9:find_only 半径 / max_radius 上限 1500 → 3000(大世界 8400 宽,1500 从家够不到另一头的丛林/生命果;
+			// 扫描先夹到世界边界,3000 最多扫整张图一遍)
+			const int MineSearchMax = 3000;
 
 			sealed class MineItemArgs
 			{
 				public int? Item, Tile, X, Y, RadiusRaw, MaxRaw;
-				public string ItemRaw = "";
+				public string ItemRaw = "", TileBad, TileCandidates = "[]";
 				public bool FindOnly, Exact, RadiusGiven, Expand;
 				public int Radius, Count, N;
 
@@ -793,6 +810,12 @@ namespace AiTerra
 				{
 					Item = r.Int("item");
 					Tile = r.Int("tile");
+					// 12-06 克 K14:tile 也认名字(TileID 内部名 "LihzahrdAltar"、中文地图名、常用俗名"丛林蜥蜴祭坛"、放下来是这格的物品名)
+					if (Tile == null && r.Str("tile") is string ts && ts.Trim().Length > 0)
+					{
+						int tt = MineTable.ResolveTileName(ts, out TileCandidates);
+						if (tt >= 0) Tile = tt; else TileBad = ts;
+					}
 					if (Item == null)
 					{
 						int byName = HttpParams.PayloadItem(r.Payload, "item", out ItemRaw);
@@ -805,7 +828,7 @@ namespace AiTerra
 					FindOnly = r.Is("find_only", true);
 					RadiusRaw = r.Int("radius");
 					Exact = RadiusRaw is <= 0 && X != null && Y != null;
-					Radius = Exact ? 0 : Math.Clamp(RadiusRaw ?? 40, 1, FindOnly ? 1500 : 300);
+					Radius = Exact ? 0 : Math.Clamp(RadiusRaw ?? 40, 1, FindOnly ? MineSearchMax : 300);
 					Count = Math.Max(0, r.Int("count") ?? 0);
 					N = Math.Clamp(r.Int("n") ?? 10, 1, 100);
 					RadiusGiven = RadiusRaw != null;
@@ -817,7 +840,7 @@ namespace AiTerra
 				{
 					Expand = Expand,
 					RadiusGiven = RadiusGiven,
-					MaxRadius = Math.Clamp(MaxRaw ?? 1000, minMax, 1500),
+					MaxRadius = Math.Clamp(MaxRaw ?? 1000, minMax, MineSearchMax),
 					// to_void 不给 = 身上有虚空袋就用
 					ToVoid = r.Is("to_void", true) ? true : r.Is("to_void", false) ? false : null,
 					Smelt = r.Is("smelt", true),
@@ -882,8 +905,8 @@ namespace AiTerra
 						? MineMulti.Start(targets, chests, a.X, a.Y, radius, opts.MaxRadius, opts, out why)
 						: MineTable.StartDigMulti(targets, a.X, a.Y, radius, out why, opts);
 				}, 8000);
-				if (body != Ok) return (status, body);
-				var sb = new StringBuilder("{\"ok\":true");
+				if (body != Ok && !(body ?? "").StartsWith("{\"ok\":true")) return (status, body);
+				var sb = new StringBuilder("{\"ok\":true").Append(PreemptedTail);
 				if (Harvest.IsRunning) sb.Append(MineTable.LastStartJson);
 				sb.Append(",\"targets\":[")
 					.Append(string.Join(",", targets.Select(t => "{\"item\":" + t.item + ",\"name\":\"" + Esc(MineTable.ItemName(t.item)) + "\",\"count\":" + t.count + "}")))
@@ -915,7 +938,7 @@ namespace AiTerra
 					return MineTable.StartDig(a.Item, a.Tile, a.X, a.Y, a.Radius, a.Count, out why, opts);
 				}, 8000);
 				// 开工了:带上候选格、群系、危险群系去掉多少(StartDig 在主线程上写的)
-				if (body == Ok && MineTable.LastStartJson.Length > 0) body = "{\"ok\":true" + MineTable.LastStartJson + "}";
+				if ((body == Ok || (body ?? "").StartsWith("{\"ok\":true")) && MineTable.LastStartJson.Length > 0) body = "{\"ok\":true" + MineTable.LastStartJson + PreemptedTail + "}";
 				return (status, body);
 			}
 

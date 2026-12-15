@@ -5,6 +5,7 @@ using System.Text;
 using Microsoft.Xna.Framework;
 using Terraria;
 using Terraria.ID;
+using Terraria.ModLoader;
 using AiTerra.Nav.Core;
 using AiTerra.Nav.Game;
 
@@ -54,6 +55,13 @@ namespace AiTerra
 		static (int x, int y) _pond, _stand;
 		static int _size, _want, _bites, _misses, _frames, _ticks, _limit;
 		static bool _pressed;
+		// 【12-07 #6 钓鱼不稳】(克 12-07 日志:/fish (6353,348) 连走 3 段都报"看不到水面",给 x:6358 才钓上;tb_fish 抛竿没反应)。
+		// 找岸:挑过的岸记下来,重挑时跳过(原来回回挑同一格、白走三段);最多走 MaxShoreLegs 段。
+		// 抛竿:连按几次都没出浮标就查原因(手上不是钓竿/挂在绳上/光标压在界面上/别的模组拒了),写进 cast_note,按够次数收工说清楚
+		static int _noBobber, _reelingWait;
+		static string _castNote = "";
+		static readonly List<(int x, int y)> _triedShore = new();
+		const int MaxShoreLegs = 5, NoBobberDiag = 4, NoBobberGiveUp = 10, ReelingWaitMax = 120;
 		static Dictionary<int, int> _before = new();
 		static string _gained = "{}";
 
@@ -124,6 +132,7 @@ namespace AiTerra
 			_bites = _misses = _frames = _ticks = 0;
 			_chairLegs = 0; _shoreLegs = 0; _repicks = 0;
 			_pressed = false;
+			_noBobber = _reelingWait = 0; _castNote = ""; _triedShore.Clear();
 			_before = Inventory(p);
 			// 开工时身上的鱼饵种类:收获里不算它们(松露虫这类"更好的体验"用了不消耗的,数量会跳成一大堆,11-20 收获里报了松露虫 9971)
 			_baitTypes = new HashSet<int>(p.inventory.Take(58).Where(it => it != null && !it.IsAir && it.bait > 0).Select(it => it.type));
@@ -205,6 +214,7 @@ namespace AiTerra
 				_shoreLegs++;
 				if (ShoreSpot(p) is { } spot)
 				{
+					_triedShore.Add(spot);
 					DiagLog.Write($"[fish] 去岸边 ({spot.x},{spot.y}),从那里看得到水面 第{_shoreLegs}段");
 					RecedingNav.Start(spot.x, spot.y, RecedingNav.Mode.Stand);
 				}
@@ -300,12 +310,15 @@ namespace AiTerra
 				// 去椅子的第一段只走到附近:还够不着椅子就接着走下一段(这次不避水)
 				if (_chair is { } ch && _chairLegs < MaxChairLegs
 					&& Vector2.Distance(p.Center, new Vector2(ch.x * 16f + 8f, ch.y * 16f)) > SitPx) { GoShore(p); return; }
-				if (SurfaceInSight(p) == null && _chair == null && _shoreLegs < 3 && ShoreSpot(p) is { } again
+				// 站到的这格(寻路可能差一列)也算试过,重挑时别再挑它和它隔壁
+				if (SurfaceInSight(p) == null && _chair == null) _triedShore.Add(_stand);
+				if (SurfaceInSight(p) == null && _chair == null && _shoreLegs < MaxShoreLegs && ShoreSpot(p) is { } again
 					&& (again.x != _stand.x || System.Math.Abs(again.y - _stand.y) > 1))
 				{
-					// 到了还看不到:从现在的位置再挑一格岸走过去(最多 3 段)
+					// 到了还看不到:从现在的位置再挑一格没试过的岸走过去(最多 MaxShoreLegs 段)
 					_ph = Ph.Walk;
 					_shoreLegs++;
+					_triedShore.Add(again);
 					DiagLog.Write($"[fish] 在 ({_stand.x},{_stand.y}) 看不到水面,换到 ({again.x},{again.y}) 第{_shoreLegs}段");
 					RecedingNav.Start(again.x, again.y, RecedingNav.Mode.Stand);
 					return;
@@ -320,14 +333,14 @@ namespace AiTerra
 					_size = moved.size;
 					_realSize = RealPondSize(moved.x, moved.y);
 					_chair = ChairNear(moved.x, moved.y);
-					_chairLegs = 0; _shoreLegs = 0;
+					_chairLegs = 0; _shoreLegs = 0; _triedShore.Clear();
 					GoShore(p);
 					return;
 				}
 				if (SurfaceInSight(p) == null)
 				{
 					string nav =_chair != null ? $"去椅子走了 {_chairLegs} 段没走到,停在 ({_stand.x},{_stand.y}),看 /nav2/status" : RecedingNav.LastDetail;
-					Finish("failed", $"走到水边了但看不到水面 {nav}"); return;
+					Finish("failed", $"走到水边了但看不到水面 {nav}{ShoreFailHint()}"); return;
 				}
 				Sit(p);
 				_ph = Ph.Cast;
@@ -618,17 +631,41 @@ namespace AiTerra
 			{
 				if (_tail) { TailCast(p); return; }
 				if (p.itemAnimation > 0 || p.itemTime > 0) return;
-				if (SurfaceInSight(p) is not { } spot) { Finish("failed", "看不到水面"); return; }
+				// 上一竿的浮标还在往回收(ai0 != 0,Bobber() 看不见它):这时按只会再收一次线、不出新浮标,
+				// 原来每次都算一次"按了",看着像抛竿没反应。等它收完;卡太久(联机丢包等)直接清掉
+				if (TailFish.MyBobber(p) is { } old)
+				{
+					if (++_reelingWait > ReelingWaitMax)
+					{
+						DiagLog.Write($"[fish] 旧浮标收了 {ReelingWaitMax} 帧还在 ({old.Center.X / 16f:0},{old.Center.Y / 16f:0}) ai0={old.ai[0]},清掉重抛");
+						old.Kill();
+						_reelingWait = 0;
+					}
+					return;
+				}
+				_reelingWait = 0;
+				if (SurfaceInSight(p) is not { } spot) { Finish("failed", $"看不到水面 人在 ({(int)(p.Center.X / 16f)},{(int)(p.Center.Y / 16f)}){ShoreFailHint()}"); return; }
 				if (_pressed) { _pressed = false; return; }
-				float lob = Lobs[_misses % Lobs.Length];
+				if (_noBobber >= NoBobberDiag)
+				{
+					string why = NoBobberWhy(p);
+					_castNote = $"按了 {_noBobber} 次没出浮标:{why}";
+					if (_noBobber == NoBobberDiag || _noBobber % 3 == 0) DiagLog.Write($"[fish] {_castNote}");
+					if (_noBobber >= NoBobberGiveUp) { Finish("failed", "抛竿没出浮标:" + _castNote); return; }
+				}
+				// 没出浮标时换着弧度按(光标点到界面上就点不进世界,换个高度多半就落到外面了)
+				float lob = Lobs[(_misses + _noBobber) % Lobs.Length];
 				var target = new Vector2(spot.x * 16f + 8f, spot.y * 16f + 8f);
 				float dist = Vector2.Distance(p.Center, target);
 				Cursor.AimPx(target.X, target.Y - dist * lob);
 				p.controlUseItem = true;
 				_pressed = true;
+				_noBobber++;
 				_frames = 0;
 				return;
 			}
+			if (_noBobber >= NoBobberDiag) DiagLog.Write($"[fish] 按了 {_noBobber} 次后出浮标了");
+			_noBobber = 0; _castNote = "";
 			_castWait = _nudge = 0;
 			// 尾巴抛进水了就把"没抛进"清零:那几次多半是浮标被半路收回(见 TraceBobber),不是够不着
 			// 【找岸段数抛进水就清零】(11-24 按目标钓实测:段数整轮累计,钓几分钟里被打怪/走位带离岸 3 回就报"尾巴够不到水面"收工,
@@ -729,9 +766,14 @@ namespace AiTerra
 		}
 
 		// 视线内最近的水面格,往水里多伸两格,不然浮标落在岸边
-		static (int x, int y)? SurfaceInSight(Player p)
+		static (int x, int y)? SurfaceInSight(Player p) => SurfaceFrom(p.Center);
+
+		// 从人中心 c 看:除了中心,再从头顶看一眼(12-07 #6:岸边一个小坎挡住了中心的视线,浮标是往上抛的弧线,头顶看得到就抛得进;
+		// 原来只看中心,寻路停的那格比挑的岸差一列就报"看不到水面")
+		static (int x, int y)? SurfaceFrom(Vector2 c)
 		{
-			int cx = (int)(p.Center.X / 16f), cy = (int)(p.Center.Y / 16f);
+			int cx = (int)(c.X / 16f), cy = (int)(c.Y / 16f);
+			var head = c + new Vector2(0f, -12f);
 			(int x, int y)? best = null;
 			int bestDist = int.MaxValue;
 			for (int x = cx - CastCells; x <= cx + CastCells; x++)
@@ -741,29 +783,73 @@ namespace AiTerra
 					int inside = x + (x >= _pond.x ? -2 : 2);
 					int d = (x - cx) * (x - cx) + (y - cy) * (y - cy);
 					if (d >= bestDist) continue;
-					if (!Collision.CanHitLine(p.Center, 1, 1, new Vector2(x * 16f + 8f, (y - 1) * 16f + 8f), 1, 1)
-						&& !Collision.CanHitLine(p.Center, 1, 1, new Vector2(x * 16f + 8f, y * 16f + 8f), 1, 1)) continue;
+					var above = new Vector2(x * 16f + 8f, (y - 1) * 16f + 8f);
+					var at = new Vector2(x * 16f + 8f, y * 16f + 8f);
+					if (!Collision.CanHitLine(c, 1, 1, above, 1, 1) && !Collision.CanHitLine(c, 1, 1, at, 1, 1)
+						&& !Collision.CanHitLine(head, 1, 1, above, 1, 1)) continue;
 					bestDist = d;
 					best = (OurSurface(inside, y) ? inside : x, y);
 				}
 			return best;
 		}
 
-		// 水面 _pond 附近一格干的、能站、站着看得到水面的岸。离人近的优先(少走路),同样近的离水面近的优先
+		static bool Tried(int x, int y)
+		{
+			foreach (var t in _triedShore)
+				if (System.Math.Abs(t.x - x) <= 1 && System.Math.Abs(t.y - y) <= 1) return true;
+			return false;
+		}
+
+		// 抛竿连着没出浮标:查得到的原因挨个列出来;挂绳这种能自己解的顺手解掉
+		static string NoBobberWhy(Player p)
+		{
+			var why = new List<string>();
+			var held = p.HeldItem;
+			if (held == null || held.IsAir || held.fishingPole <= 0) why.Add($"手上是 {(held == null || held.IsAir ? "空手" : held.Name)} 不是钓竿(第{p.selectedItem}格)");
+			if (p.pulley) { why.Add("挂在绳子上,已松开绳"); p.pulley = false; }
+			if (p.noItems) why.Add("有诅咒类 debuff,用不了物品");
+			if (p.CCed) why.Add("被定身/冰冻");
+			if (p.mouseInterface) why.Add("光标压在界面上(背包/箱子/聊天),点击没落进世界");
+			if (Main.mapFullscreen) why.Add("开着大地图");
+			if (p.mount.Active) why.Add($"骑着坐骑 {p.mount.Type}");
+			if (why.Count == 0 && held != null && !held.IsAir && !CombinedHooks.CanUseItem(p, held)) why.Add("有模组 CanUseItem 拒了这把钓竿(看聊天栏有没有提示)");
+			if (why.Count == 0) why.Add("原版没看到拒的迹象");
+			return string.Join(";", why) + $" [手={held?.Name} anim={p.itemAnimation} release={p.releaseUseItem} 人({(int)(p.Center.X / 16f)},{(int)(p.Center.Y / 16f)})]";
+		}
+
+		// 看不到水面失败时补一句:试过哪些岸、这片水的水面在哪几列,方便换个 x 再发
+		static string ShoreFailHint()
+		{
+			var sb = new StringBuilder();
+			if (_triedShore.Count > 0)
+				sb.Append(";试过的岸 ").Append(string.Join(" ", _triedShore.Select(t => $"({t.x},{t.y})")));
+			int lo = int.MaxValue, hi = int.MinValue, row = 0;
+			for (int x = _pond.x - CastCells * 2; x <= _pond.x + CastCells * 2; x++)
+				for (int y = _pond.y - 8; y <= _pond.y + 8; y++)
+					if (OurSurface(x, y)) { if (x < lo) { lo = x; row = y; } if (x > hi) hi = x; break; }
+			if (lo <= hi) sb.Append($";这片水的水面在 x {lo}~{hi}(行约 {row}),换个靠水边的 x 再发 /fish");
+			return sb.ToString();
+		}
+
+		// 水面 _pond 附近一格干的、能站、站着看得到水面的岸。离人近的优先(少走路),同样近的离水面近的优先。
+		// 12-07 #6:寻路"站到 (x,y)"时人可能站在 x-1~x+1 两列(Search.StandAt 认左一列),原来只按"人站在 x、x+1 中间、眼在第 y-1 行"量视线,
+		// 和到了之后 SurfaceInSight 量的不是一回事 —— 挑的岸到了看不到。现在按到了之后同一套(SurfaceFrom)量两种站法,
+		// 两种都看得到的优先;试过的岸跳过;范围放宽到给的水面两边各 CastCells+6 列
 		static (int x, int y)? ShoreSpot(Player p)
 		{
 			int pcx = (int)(p.Center.X / 16f), pcy = (int)(p.Center.Y / 16f);
 			// 水面格:给的那格附近真正的水面(给的坐标可能在水下几格)
-			var surf = new System.Collections.Generic.List<(int x, int y)>();
-			for (int x = _pond.x - CastCells; x <= _pond.x + CastCells; x++)
-				for (int y = _pond.y - 6; y <= _pond.y + 6; y++)
-					if (OurSurface(x, y)) surf.Add((x, y));
-			if (surf.Count == 0) return null;
+			bool any = false;
+			for (int x = _pond.x - CastCells - 8; x <= _pond.x + CastCells + 8 && !any; x++)
+				for (int y = _pond.y - 8; y <= _pond.y + 8 && !any; y++)
+					if (OurSurface(x, y)) any = true;
+			if (!any) return null;
 			(int x, int y)? best = null;
 			long bestScore = long.MaxValue;
-			for (int x = _pond.x - CastCells + 2; x <= _pond.x + CastCells - 2; x++)
-				for (int y = _pond.y - 10; y <= _pond.y + 3; y++)
+			for (int x = _pond.x - CastCells - 6; x <= _pond.x + CastCells + 6; x++)
+				for (int y = _pond.y - 12; y <= _pond.y + 4; y++)
 				{
+					if (Tried(x, y)) continue;
 					// 脚下实地或平台,身子三格干的、不实心(两列宽)
 					if (!Predicates.InBounds(x, y + 1) || !Predicates.InBounds(x + 1, y - 2)) continue;
 					var floor = Main.tile[x, y + 1];
@@ -776,16 +862,15 @@ namespace AiTerra
 							if (Blocks(t) || t.LiquidAmount > 0) ok = false;
 						}
 					if (!ok) continue;
-					var eye = new Vector2(x * 16f + 16f, (y - 1) * 16f + 8f);
-					int near = int.MaxValue;
-					foreach (var s in surf)
-					{
-						int d = (s.x - x) * (s.x - x) + (s.y - y) * (s.y - y);
-						if (d >= near || d > CastCells * CastCells) continue;
-						if (Collision.CanHitLine(eye, 1, 1, new Vector2(s.x * 16f + 8f, (s.y - 1) * 16f + 8f), 1, 1)) near = d;
-					}
-					if (near == int.MaxValue) continue;
-					long score = (long)((x - pcx) * (x - pcx) + (y - pcy) * (y - pcy)) * 4 + near;
+					// 人宽 20px、高 42px,脚踩第 y+1 行:中心 y*16-5;左边贴第 x 列中心 x*16+10,贴第 x-1 列 (x-1)*16+10
+					float cyPx = y * 16f - 5f;
+					var sA = SurfaceFrom(new Vector2(x * 16f + 10f, cyPx));
+					var sB = SurfaceFrom(new Vector2((x - 1) * 16f + 10f, cyPx));
+					if (sA == null && sB == null) continue;
+					var s = sA ?? sB.Value;
+					int near = (s.x - x) * (s.x - x) + (s.y - y) * (s.y - y);
+					// 只有一种站法看得到:能用,但排在两种都看得到的后面
+					long score = (long)((x - pcx) * (x - pcx) + (y - pcy) * (y - pcy)) * 4 + near + (sA != null && sB != null ? 0 : 4000);
 					if (score < bestScore) { bestScore = score; best = (x, y); }
 				}
 			return best;
@@ -1185,6 +1270,9 @@ namespace AiTerra
 			  .Append(",\"mode\":\"").Append(_tail ? "tail" : _rodFallback ? "rod_after_tail" : p != null && TailFish.Mode(p) == TailFish.Kind.Pet ? "pet" : "normal").Append('"')
 			  .Append(",\"bites\":").Append(_bites)
 			  .Append(",\"misses\":").Append(_misses)
+			  // 12-07 #6:抛竿连着没出浮标的原因;找岸试过的站位
+			  .Append(",\"cast_note\":\"").Append(HttpServerSystem.JsonEscPublic(_castNote)).Append('"')
+			  .Append(",\"shore_tried\":[").Append(string.Join(",", _triedShore.Select(t => $"[{t.x},{t.y}]"))).Append(']')
 			  .Append(",\"pond\":[").Append(_pond.x).Append(',').Append(_pond.y).Append(']')
 			  // 11-30 第 19 条:pond_size 是自己数的连通水格数(以前是原版量的,开着「更好的体验」时恒为 114514);原值在 pond_size_raw
 			  .Append(",\"pond_size\":").Append(_realSize)

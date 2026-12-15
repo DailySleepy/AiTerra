@@ -10,7 +10,152 @@ namespace AiTerra
     public static class InventoryDrop
     {
         static string _last = "{\"outcome\":\"idle\",\"running\":false}";
-        public static string StatusJson() => System.Threading.Volatile.Read(ref _last);
+        // 12-07 修 12-06 克 K2:带上排队的和最近排队丢完的
+        public static string StatusJson()
+        {
+            string last = System.Threading.Volatile.Read(ref _last);
+            string extra;
+            lock (_q) extra = QueueJson();
+            return extra.Length == 0 || !last.EndsWith("}") ? last : last.Substring(0, last.Length - 1) + extra + "}";
+        }
+
+        // ───── 【/drop 排队】(12-07 修 12-06 克 K2)─────
+        // 克连着发几个 /drop(间隔几帧),只有最后一个真丢出去了,要隔 1.5 秒一个一个发。日志 1206_203801:398453 土块、398469 木箭、398472 照明弹
+        // 三个都记了"丢出",地上看到了土块和照明弹,木箭没再出现 —— 推测是联机客户端丢东西都借 Main.item[400] 这一格发 21 号包,
+        // 几帧内连丢,服务器那边没跟上(没查实是哪一步丢的)。现在:离上一次丢不到 GapTicks,或者前面还有排队的,就排队,
+        // 由 InventoryDropSystem 每 GapTicks 丢一个;回包说排在第几、大概几秒后丢。/drop {"items":[...]} 一次排好几样
+        public const int GapTicks = 60;
+        sealed class Queued
+        {
+            public string Item; public int Slot = -1, Type, Seq; public int? Count;
+            public bool AllowFav, AllowBuild, NearShimmer, ByName;
+        }
+        static readonly List<Queued> _q = new();
+        static readonly List<string> _qDone = new();   // 最近排队丢完的(最多 12 条),/drop_status 的 queue_done
+        static uint _lastDropTick;
+        static bool _everDropped;
+        static int _seq;
+
+        static string QueueJson()
+        {
+            if (_q.Count == 0 && _qDone.Count == 0) return "";
+            var sb = new System.Text.StringBuilder(",\"queue\":[");
+            for (int i = 0; i < _q.Count; i++)
+            {
+                if (i > 0) sb.Append(',');
+                sb.Append("{\"pos\":").Append(i + 1).Append(",\"id\":").Append(_q[i].Seq).Append(",\"item\":\"")
+                  .Append(HttpServerSystem.JsonEscPublic(_q[i].Type > 0 ? Lang.GetItemNameValue(_q[i].Type) : _q[i].Item ?? "")).Append("\"}");
+            }
+            sb.Append("],\"queue_done\":[").Append(string.Join(",", _qDone)).Append(']');
+            return sb.ToString();
+        }
+
+        // 现在能不能直接丢(前面没排队的、离上一次丢够 GapTicks)
+        static bool CanDropNow() => _q.Count == 0 && (!_everDropped || Main.GameUpdateCount - _lastDropTick >= GapTicks);
+
+        // HTTP 入口:按名字(byName)或按格号丢。能马上丢就马上丢(回包和以前一样),不能就排队
+        public static (int Status, string Body) DropOrQueue(string item, int slot, int? count, bool allowFav, bool allowBuild, bool nearShimmer, bool byName)
+        {
+            var p = Main.LocalPlayer;
+            if (Main.gameMenu || p == null || !p.active || p.dead) return Fail("no_player", slot);
+            // 先查一遍:背包里没有、收藏了、建材没给 allow_building,当场报,不排队
+            int s = byName ? FindSlot(p, item, allowFav) : slot;
+            if (byName && s < 0) return Fail(MissingWhy(p, item, allowFav), -1, extra: item);
+            if (!byName && (s < 0 || s >= 58)) return Fail("slot_out_of_range", slot);
+            var src = p.inventory[s];
+            if (src == null || src.IsAir) return Fail("empty_slot", s);
+            if (src.favorited && !allowFav) return Fail("favorited", s);
+            if (IsBuildingStaple(src.type) && !allowBuild) return Fail("building_material", s, extra: src.Name);
+            if (CanDropNow())
+            {
+                AllowNearShimmer = nearShimmer;
+                return byName && count.HasValue ? DropByName(item, count, allowFav, allowBuild) : Drop(s, count, allowFav, allowBuild);
+            }
+            var q = Enqueue(p, byName ? item : null, s, count, allowFav, allowBuild, nearShimmer, byName);
+            return (200, QueuedBody(q));
+        }
+
+        static Queued Enqueue(Player p, string item, int slot, int? count, bool allowFav, bool allowBuild, bool nearShimmer, bool byName)
+        {
+            var q = new Queued { Item = item, Slot = slot, Type = p.inventory[slot]?.type ?? 0, Count = count, AllowFav = allowFav, AllowBuild = allowBuild, NearShimmer = nearShimmer, ByName = byName, Seq = ++_seq };
+            lock (_q) _q.Add(q);
+            DiagLog.Write($"[drop] 排队 #{q.Seq} {Lang.GetItemNameValue(q.Type)}{(count.HasValue ? "x" + count : "")} 第 {_q.Count} 个");
+            return q;
+        }
+
+        static string QueuedBody(Queued q)
+        {
+            int pos = _q.IndexOf(q) + 1;
+            uint since = _everDropped ? Main.GameUpdateCount - _lastDropTick : GapTicks;
+            double eta = (System.Math.Max(0, GapTicks - (int)System.Math.Min(since, GapTicks)) + (pos - 1) * GapTicks) / 60.0;
+            return JsonSerializer.Serialize(new { ok = true, accepted = true, queued = true, outcome = "queued", running = true, id = q.Seq, position = pos,
+                item = Lang.GetItemNameValue(q.Type), item_id = q.Type, count = q.Count, eta_seconds = System.Math.Round(eta, 1),
+                note = $"连着丢的东西排队,每 {GapTicks / 60.0:0.#} 秒丢一个(联机连丢太快会丢失),这件排第 {pos} 个;结果看 /drop_status 的 queue_done" }, Day2Http.JsonOpt);
+        }
+
+        // /drop {"items":[...]}:一次排好几样。每样先查一遍,查不过的写进 rejected,查过的排队(第一样能马上丢就马上丢)
+        public static (int Status, string Body) DropMany(List<(string item, int? count)> items, bool allowFav, bool allowBuild, bool nearShimmer)
+        {
+            var p = Main.LocalPlayer;
+            if (Main.gameMenu || p == null || !p.active || p.dead) return Fail("no_player", -1);
+            var accepted = new List<object>();
+            var rejected = new List<object>();
+            foreach (var (item, count) in items)
+            {
+                int s = FindSlot(p, item, allowFav);
+                string why = s < 0 ? MissingWhy(p, item, allowFav)
+                    : IsBuildingStaple(p.inventory[s].type) && !allowBuild ? "building_material"
+                    : count is <= 0 ? "invalid_count" : null;
+                if (why != null) { rejected.Add(new { item, error = why, detail = Explain(why) }); continue; }
+                var q = Enqueue(p, item, s, count, allowFav, allowBuild, nearShimmer, true);
+                accepted.Add(new { item = Lang.GetItemNameValue(q.Type), id = q.Seq, position = _q.IndexOf(q) + 1 });
+            }
+            // 能马上丢就把第一个当场丢掉(Tick 下一帧也会丢,这里只是不白等)
+            if (accepted.Count > 0 && _q.Count > 0 && (!_everDropped || Main.GameUpdateCount - _lastDropTick >= GapTicks)) RunNext();
+            string body = JsonSerializer.Serialize(new { ok = accepted.Count > 0, accepted = accepted.Count > 0, queued = accepted, rejected,
+                note = $"按顺序每 {GapTicks / 60.0:0.#} 秒丢一个,大约 {System.Math.Round(accepted.Count * GapTicks / 60.0, 1)} 秒丢完;结果看 /drop_status 的 queue_done"
+                    + (rejected.Count > 0 ? ";rejected 里的没排上(建材要加 allow_building:true、收藏的要加 allow_favorited:true)" : "") }, Day2Http.JsonOpt);
+            return (accepted.Count > 0 ? 200 : 409, body);
+        }
+
+        // 丢排在最前面的那个,结果记进 queue_done
+        static void RunNext()
+        {
+            Queued q;
+            lock (_q) { if (_q.Count == 0) return; q = _q[0]; _q.RemoveAt(0); }
+            var p = Main.LocalPlayer;
+            (int Status, string Body) r;
+            if (p == null || !p.active || p.dead) r = Fail("no_player", q.Slot);
+            else
+            {
+                AllowNearShimmer = q.NearShimmer;
+                // 排队期间背包可能挪了格:按种类重新找
+                int s = q.Slot >= 0 && q.Slot < 58 && p.inventory[q.Slot] is { IsAir: false } it && it.type == q.Type ? q.Slot : FindSlot(p, q.Type.ToString(), q.AllowFav);
+                r = s < 0 ? Fail("item_not_in_inventory", q.Slot, extra: Lang.GetItemNameValue(q.Type))
+                    : q.ByName && q.Count.HasValue ? DropByName(q.Type.ToString(), q.Count, q.AllowFav, q.AllowBuild)
+                    : Drop(s, q.Count, q.AllowFav, q.AllowBuild);
+                AllowNearShimmer = false;
+            }
+            bool ok = r.Status == 200;
+            string why = "";
+            try { using var d = JsonDocument.Parse(r.Body); if (d.RootElement.TryGetProperty("reason", out var rv) && rv.ValueKind == JsonValueKind.String) why = rv.GetString(); } catch { }
+            lock (_q)
+            {
+                _qDone.Add("{\"id\":" + q.Seq + ",\"item\":\"" + HttpServerSystem.JsonEscPublic(Lang.GetItemNameValue(q.Type)) + "\",\"ok\":" + (ok ? "true" : "false")
+                    + (why.Length > 0 ? ",\"reason\":\"" + HttpServerSystem.JsonEscPublic(why) + "\"" : "") + "}");
+                while (_qDone.Count > 12) _qDone.RemoveAt(0);
+            }
+            if (!ok) DiagLog.Write($"[drop] 排队 #{q.Seq} {Lang.GetItemNameValue(q.Type)} 没丢成:{why}");
+        }
+
+        internal static void TickQueue()
+        {
+            if (_q.Count == 0) return;
+            if (_everDropped && Main.GameUpdateCount - _lastDropTick < GapTicks) return;
+            RunNext();
+        }
+
+        internal static void ForgetQueue() { lock (_q) { _q.Clear(); _qDone.Clear(); } _everDropped = false; }
         // 土和石头是建筑材料(垫方块、搭桥、填土吃水),默认不让丢,要丢得明说 allowBuilding(11-05:之前 8000 土丢没了)
         public static bool IsBuildingStaple(int type) => type is ItemID.DirtBlock or ItemID.StoneBlock;
 
@@ -58,12 +203,18 @@ namespace AiTerra
                 if (r.Why != null) { lastWhy = r.Why; break; }
                 done += r.Count; slots.Add(s);
                 if (worldIndex < 0) worldIndex = r.WorldIndex;
+                // 12-07 K2:联机一帧只丢一格,剩下的排队隔 GapTicks 再丢(同一帧连丢几格和连发 /drop 是同一个风险)
+                if (Main.netMode == NetmodeID.MultiplayerClient && done < want) break;
             }
             if (done <= 0) return Fail(lastWhy ?? "drop_failed", first);
             bool mp = Main.netMode == NetmodeID.MultiplayerClient;
+            Queued rest = null;
+            if (mp && done < want && lastWhy == null && FindSlot(p, type.ToString(), allowFavorited) is int rs && rs >= 0)
+                rest = Enqueue(p, type.ToString(), rs, requestedCount.HasValue ? want - done : null, allowFavorited, allowBuilding, AllowNearShimmer, true);
             int left = 0;
             for (int i = 0; i < 58; i++) if (p.inventory[i] is { } it && !it.IsAir && it.type == type) left += it.stack;
-            string body = JsonSerializer.Serialize(new { ok = true, accepted = true, outcome = done < want && requestedCount.HasValue ? "partial" : "done", running = false,
+            string body = JsonSerializer.Serialize(new { ok = true, accepted = true, outcome = rest != null ? "partial_queued" : done < want && requestedCount.HasValue ? "partial" : "done", running = rest != null,
+                rest_queued = rest == null ? null : new { id = rest.Seq, position = _q.IndexOf(rest) + 1, note = "联机一次只丢一格,剩下的排队每秒丢一格,看 /drop_status 的 queue_done" },
                 slot = first, slots, item_id = type, item = Lang.GetItemNameValue(type), dropped = done, requested = requestedCount, remaining = left,
                 world_item_id = worldIndex, pickup_delay_ticks = mp ? 100 : 600, no_autopick_seconds = RecentTicks / 60, stopped_because = lastWhy,
                 note = mp ? "联机:地上那件由服务器分配槽位,world_item_id=-1;原版服务器给丢的人 100 帧捡不起来,本机等回包后再补 600 帧" : null }, Day2Http.JsonOpt);
@@ -121,6 +272,7 @@ namespace AiTerra
             if (mp) NetMessage.SendData(MessageID.SyncEquipment, number: p.whoAmI, number2: slot);
             Recipe.FindRecipes();
             NoteDropped(p, type);
+            _lastDropTick = Main.GameUpdateCount; _everDropped = true;   // 12-07 K2:排队按这个隔开
             DiagLog.Write($"[drop] 丢出 {Lang.GetItemNameValue(type)}x{count} (槽{slot}){(mp ? " 联机,等服务器回包" : $" 世界物品#{worldIndex}")}");
             return new DropResult { Count = count, Type = type, WorldIndex = worldIndex };
         }
@@ -226,8 +378,10 @@ namespace AiTerra
 
         static (int Status, string Body) Fail(string reason, int slot, int status = 409, string extra = null)
         {
+            // 12-07 K2:建材被拦时 hint 直接写怎么改(插件/PowerShell 409 常常只显示 error 和 hint)
+            string hint = reason == "building_material" ? "建材要加 allow_building:true(土块/石块默认不丢)" : reason == "favorited" ? "收藏的要加 allow_favorited:true" : null;
             string body = JsonSerializer.Serialize(new { ok = false, accepted = false, outcome = "failed", running = false, error = reason, reason, slot,
-                item = extra, detail = Explain(reason) }, Day2Http.JsonOpt);
+                item = extra, detail = Explain(reason), hint }, Day2Http.JsonOpt);
             System.Threading.Volatile.Write(ref _last, body);
             return (status, body);
         }
@@ -236,11 +390,13 @@ namespace AiTerra
     // 联机丢东西后等服务器回包(InventoryDrop.TickMp)
     public class InventoryDropSystem : ModSystem
     {
-        public override void OnWorldUnload() => InventoryDrop.ForgetDropped();
+        public override void OnWorldUnload() { InventoryDrop.ForgetDropped(); InventoryDrop.ForgetQueue(); }
 
         public override void PostUpdateEverything()
         {
-            if (Main.dedServ || Main.gameMenu || Main.netMode != NetmodeID.MultiplayerClient) return;
+            if (Main.dedServ || Main.gameMenu) return;
+            InventoryDrop.TickQueue();   // 12-07 K2:排队的 /drop 单人也要丢
+            if (Main.netMode != NetmodeID.MultiplayerClient) return;
             InventoryDrop.TickMp();
         }
     }

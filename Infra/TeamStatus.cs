@@ -350,6 +350,12 @@ public class TeamStatus : ModSystem
 		sb.Append(",\"bosses\":[");
 		bool first = true;
 		int eowLife = 0, eowMax = 0, eowSegs = 0; NPC eowHead = null;
+		// 12-07 石巨人:第一阶段头(246)活着时本体原版打不动,伤害全在头上。头的血并进石巨人那一条(见 GolemEntry)
+		NPC golemHead = null;
+		for (int i = 0; i < Main.maxNPCs; i++)
+			if (Main.npc[i] is { active: true, type: NPCID.GolemHead } h && h.life > 0) { golemHead = h; break; }
+		if (golemHead != null) _golemHeadMax = golemHead.lifeMax;
+		else if (!NPC.AnyNPCs(NPCID.Golem)) _golemHeadMax = 0;
 		for (int i = 0; i < Main.maxNPCs; i++)
 		{
 			var n = Main.npc[i];
@@ -363,6 +369,7 @@ public class TeamStatus : ModSystem
 			if (!n.boss) continue;
 			if (!first) sb.Append(',');
 			first = false;
+			if (n.type == NPCID.Golem) { GolemEntry(sb, me, n, golemHead); continue; }
 			BossEntry(sb, me, n, n.FullName, n.life, n.lifeMax, 0);
 		}
 		if (eowHead != null)
@@ -371,6 +378,23 @@ public class TeamStatus : ModSystem
 			BossEntry(sb, me, eowHead, Lang.GetNPCNameValue(NPCID.EaterofWorldsHead), eowLife, eowMax, eowSegs);
 		}
 		sb.Append(']');
+	}
+
+	// 石巨人头的血量上限:头死了(二阶段)也按本体+头算总上限,pct 一路往下走不跳回 100;场上没石巨人时清零
+	static int _golemHeadMax;
+
+	// 【石巨人合成一条】(12-07 直播 bug 汇总第一条:/team 只看本体,打两分钟显示 73232/73312)。
+	// life/life_max/pct = 本体 + 头(二阶段头死了算 0);另给 phase(1 = 头在、本体打不动,2 = 头没了、打本体)、
+	// body_life/head_life、hittable(现在该打哪块)
+	static void GolemEntry(StringBuilder sb, Player me, NPC body, NPC head)
+	{
+		int headLife = head?.life ?? 0, headMax = head?.lifeMax ?? _golemHeadMax;
+		BossEntry(sb, me, body, body.FullName, body.life + headLife, body.lifeMax + headMax, 0);
+		sb.Length--;   // 去掉 BossEntry 收尾的 },接着补字段
+		sb.Append(",\"phase\":").Append(head != null ? 1 : 2)
+		  .Append(",\"body_life\":").Append(body.life).Append(",\"body_life_max\":").Append(body.lifeMax)
+		  .Append(",\"head_life\":").Append(headLife).Append(",\"head_life_max\":").Append(headMax)
+		  .Append(",\"hittable\":\"").Append(head != null ? "head" : "body").Append("\"}");
 	}
 
 	static void BossEntry(StringBuilder sb, Player me, NPC n, string name, int life, int max, int segs)

@@ -97,7 +97,9 @@ namespace AiTerra
 				Is = (t, s, d) => t == C1 && s == 51 },
 			new() { Key = "lihzahrd", Cn = "丛林蜥蜴箱", Where = "丛林神庙(进门要神庙钥匙,打完世纪之花)", Alias = new[] { "蜥蜴", "丛林蜥蜴", "丛林蜥蜴箱", "神庙", "temple" },
 				Is = (t, s, d) => t == C1 && s == 16 },
-			new() { Key = "biome", Cn = "地牢生物群系箱", Where = "地牢深处(丛林/腐化/猩红/神圣/冰雪/沙漠箱,要对应生物群系钥匙,打完世纪之花才开得了)", Alias = new[] { "生物群系", "生物群系箱", "钥匙箱", "biome_chest" },
+			new() { Key = "biome", Cn = "地牢生物群系箱", Where = "地牢深处(丛林/腐化/猩红/神圣/冰雪/沙漠箱,要对应生物群系钥匙,打完世纪之花才开得了)", Alias = new[] { "生物群系", "生物群系箱", "钥匙箱", "biome_chest",
+				// 12-06 克 K14:{"kind":"猩红"}/"crimson" 报 400。腐化/猩红/神圣箱原版只生成在地牢里(就是这一类)
+				"猩红", "猩红箱", "crimson", "腐化", "腐化箱", "corrupt", "corruption", "神圣", "神圣箱", "hallow", "hallowed" },
 				Is = (t, s, d) => (t == C1 && s >= 18 && s <= 27 && (s >= 23 || d)) || (t == C2 && (s == 12 || s == 13)) },
 		};
 
@@ -117,10 +119,36 @@ namespace AiTerra
 			if (q == "other" || q == "其他") return Other;
 			foreach (var k in Kinds) if (k.Key == q || k.Cn == q) return k;
 			foreach (var k in Kinds) if (k.Alias.Any(a => a.ToLowerInvariant() == q)) return k;
+			// 12-06 克 K14:后缀/空格写法不一样也认("猩红宝箱"、"crimson chest"、"ice_chest"):去掉箱子后缀和空格下划线再对一遍
+			string bare = q.Replace(" ", "").Replace("_", "");
+			foreach (string suf in new[] { "宝箱", "箱子", "chests", "chest", "箱" })
+				if (bare.Length > suf.Length && bare.EndsWith(suf)) { bare = bare.Substring(0, bare.Length - suf.Length); break; }
+			if (bare != q && bare.Length > 0)
+			{
+				foreach (var k in Kinds) if (k.Key.Replace("_", "") == bare || k.Cn == bare || k.Alias.Any(a => a.ToLowerInvariant().Replace("_", "") == bare)) return k;
+			}
 			return null;
 		}
 
-		static Kind ByKey(string key) => key == "other" ? Other : Kinds.FirstOrDefault(k => k.Key == key);
+		static Kind ByKey(string key) { key = BaseKey(key); return key == "other" ? Other : Kinds.FirstOrDefault(k => k.Key == key); }
+
+		// 12-08(12-06 克 K14 补):"猩红/腐化/神圣" 认成地牢生物群系箱后再按样式细分,写成 "biome:25" 传给服务器(请求包格式不变),
+		// 只列那一种箱子;不细分的写法("生物群系"、"钥匙箱")照旧列全部群系箱
+		internal static string BaseKey(string key) { int i = (key ?? "").IndexOf(':'); return i < 0 ? key : key.Substring(0, i); }
+		static string BiomeSub(string q)
+		{
+			string b = (q ?? "").Trim().ToLowerInvariant().Replace(" ", "").Replace("_", "");
+			foreach (string suf in new[] { "宝箱", "箱子", "chests", "chest", "箱" })
+				if (b.Length > suf.Length && b.EndsWith(suf)) { b = b.Substring(0, b.Length - suf.Length); break; }
+			return b switch
+			{
+				"腐化" or "corrupt" or "corruption" => "24",
+				"猩红" or "crimson" => "25",
+				"神圣" or "hallow" or "hallowed" => "26",
+				_ => null,
+			};
+		}
+		static bool BiomeSubMatch(HashSet<string> want, RawChest c) => c.T == C1 && want.Contains("biome:" + c.S);
 
 		// ======================= 锁和钥匙 =======================
 		// 照原版 Player.TileInteractionsUse(11-18 核对 IL):默认金钥匙 327;暗影锁箱(frameX 144~178)暗影钥匙 329;
@@ -348,7 +376,7 @@ namespace AiTerra
 			if (q.Item > 0)
 				raw.Holding = all.Where(a => a.c.Has && (q.MaxDist <= 0 || a.c.D <= q.MaxDist)).Select(a => a.c).OrderBy(c => c.D).Take(q.N).ToList();
 
-			var match = all.Where(a => want.Count == 0 ? q.Item <= 0 : want.Contains(a.k.Key) || (want.Contains("dungeon_locked") && a.c.T == C1 && a.c.S == 2)).Select(a => a.c).ToList();
+			var match = all.Where(a => want.Count == 0 ? q.Item <= 0 : want.Contains(a.k.Key) || (a.k.Key == "biome" && BiomeSubMatch(want, a.c)) || (want.Contains("dungeon_locked") && a.c.T == C1 && a.c.S == 2)).Select(a => a.c).ToList();
 			raw.Matched = match.Count;
 			raw.MatchedUnseen = match.Count(c => !c.Seen);
 			raw.Chests = match.Where(c => (q.MaxDist <= 0 || c.D <= q.MaxDist) && (!q.Unopened || !c.Seen) && (!q.Opened || (c.Seen && !c.Home)))
@@ -487,7 +515,8 @@ namespace AiTerra
 			{
 				var k = FindKind(part);
 				if (k == null) throw new ArgumentException($"不认识的箱子种类「{part}」。可选:{string.Join(" ", Kinds.Select(x => x.Key + "(" + x.Cn + ")"))} other any");
-				if (!outp.Contains(k.Key)) outp.Add(k.Key);
+				string key = k.Key == "biome" && BiomeSub(part) is string sub ? "biome:" + sub : k.Key;
+				if (!outp.Contains(key)) outp.Add(key);
 			}
 			return outp;
 		}
@@ -662,7 +691,7 @@ namespace AiTerra
 					? $"{itemName} 不在原版箱子的主战利品表里(表只收各种箱子的主战利品和代表性附加物;药水、锭、箭、钱这类次要物品哪种箱子都可能有)。是装备/武器的话多半要打怪、合成或买"
 					: $"{itemName} 原版出在:" + string.Join(";", sources.GroupBy(s => s.Note).Select(g => $"{string.Join("、", g.Select(s => ByKey(s.Kind)?.Cn ?? s.Kind))}({g.Key})"));
 			}
-			var loot = q.Kinds.Distinct().Where(k => item <= 0).Select(k => new { kind = k, name = (ByKey(k) ?? Other).Cn, where = (ByKey(k) ?? Other).Where, loot = ChestLoot.Brief(k) }).ToList();
+			var loot = q.Kinds.Distinct().Where(k => item <= 0).Select(k => new { kind = k, name = (ByKey(k) ?? Other).Cn, where = (ByKey(k) ?? Other).Where, loot = ChestLoot.Brief(BaseKey(k)) }).ToList();
 			return JsonSerializer.Serialize(new
 			{
 				ok = true, mode, from = raw.From,

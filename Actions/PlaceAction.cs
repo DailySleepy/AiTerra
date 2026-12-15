@@ -300,7 +300,10 @@ namespace AiTerra
 			if (SummonUse.IsMinionStaff(incoming)) return it => SummonUse.IsMinionStaff(it) ? it.damage : 0;
 			if (SummonUse.IsSentryStaff(incoming)) return it => SummonUse.IsSentryStaff(it) ? it.damage : 0;
 			if (!IsWeapon(incoming)) return null;
-			return it => IsWeapon(it) && !Special(it) && it.DamageType == incoming.DamageType ? it.damage : 0;
+			// 12-08:场地技能(磁球/雨云/彩虹…)不当主武器,不跟同职业武器比伤害顶掉谁
+			// (测试里磁球伤害高,把职业第一的泡泡枪挤回背包;12-07 #8 主播要的正是泡泡枪)
+			if (FieldSkills.Reserved(incoming.type)) return null;
+			return it => IsWeapon(it) && !Special(it) && !FieldSkills.Reserved(it.type) && it.DamageType == incoming.DamageType ? it.damage : 0;
 		}
 
 		static bool IsWeapon(Item it) =>

@@ -21,7 +21,7 @@ namespace AiTerra
 	{
 		enum Ph { Idle, Sell, Walk, Open, Work, Done }
 
-		const int MaxTrips = 12;
+		const int MaxTrips = 12, TakeSearchTrips = 24;
 		const int HotbarEnd = 10, InvEnd = 50, ChestSlots = 40;
 		// 走到比开箱距离再近两格才停,nav2 停稳后有偏差
 		const int ReachMargin = 2;
@@ -34,7 +34,7 @@ namespace AiTerra
 		static (int x, int y) _chest;
 		static string[] _keep = System.Array.Empty<string>();
 		static string _want = "";
-		static int _count, _stored, _taken, _used, _trips;
+		static int _count, _stored, _taken, _used, _trips, _tripCap = MaxTrips;
 		static readonly Dictionary<string, int> _moved = new();
 
 		public static string Outcome = "idle";
@@ -97,7 +97,9 @@ namespace AiTerra
 				_all = all;
 				_ph = Ph.Sell;
 				_sellTicks = 0;
-				DiagLog.Write("[stash] 存箱前先卖出售策略里的东西");
+				// 12-07 K1:开卖前就在回包 sell_first 里写要卖哪些(卖完再换成实际卖掉的)
+				_sellNote = "先卖中:" + SellJob.PlanText;
+				DiagLog.Write("[stash] 存箱前先卖出售策略里的东西:" + SellJob.PlanText);
 				return true;
 			}
 			if (sellFirst) _sellNote = "没先卖:" + sw;
@@ -131,7 +133,7 @@ namespace AiTerra
 			{
 				why = near.Count == 0
 					? (reachOnly ? "no_chest_nearby: 站着够得着的地方没有箱子" : $"no_chest_nearby: {radius} 格内没有能用的箱子(上锁的、陷阱箱不算),放大到 {System.Math.Max(radius, WidenMax)} 格也没找到家里有空位的箱子。{NearestChestText(p)}{FullReport(p)}")
-					: $"chests_full: 附近 {near.Count} 个箱子都满了,要放新箱子或先清箱子。{FullReport(p)}。{FullChestsText(near)}";
+					: $"chests_full: 附近 {near.Count} 个箱子都满了,要放新箱子或先清箱子。{FullReport(p)}。{ClearAdvice(p, near)}。{FullChestsText(near)}";
 				_ph = Ph.Done; Outcome = "failed"; Reason = why; return false;
 			}
 			DiagLog.Write($"[stash] 存箱 {ToStore(p).Count()} 格 附近箱子{_chests.Count}个");
@@ -193,6 +195,25 @@ namespace AiTerra
 			}
 			string wantKey = wt > 0 ? wt.ToString() : _want;
 			foreach (var c in Nearby(p, radius).Where(c => Has(c, wantKey))) _chests.Enqueue((c.x, c.y));
+			// 【12-07 #11:/stash_take 神圣钥匙先回 not_in_chests,随后又取到】联机客户端没打开过的箱子里是空的(内容要开箱时服务器才发),
+			// 钥匙那个箱子这一局还没开过,判"箱子里没有";之后 /home_stash 在家开箱/快速堆叠,服务器把附近箱子内容发过来,再取就有了。
+			// 现在联机下已知的箱子里都没有、账上也没有时,不当场报没有:把半径内"看着全空"(多半是没同步过)的箱子由近到远排上,挨个打开看(最多 MaxTrips 个)
+			if (_chests.Count == 0 && Main.netMode == NetmodeID.MultiplayerClient && StashLedger.Find(p, wantKey) == null)
+			{
+				// 12-08 实测:克这边 19 个箱子里有 13 个"有内容但不全"(别人快速堆叠时同步过一部分),只挑全空的漏掉了装磁球的两个。
+				// 改成附近的箱子都排上:看着全空的先开,其余的随后,由近到远;这种找法上限放到 TakeSearchTrips 个
+				var near = Nearby(p, radius);
+				var unknown = near.Where(c => Main.chest[c.idx].item.All(it => it == null || it.IsAir))
+					.Concat(near.Where(c => !Main.chest[c.idx].item.All(it => it == null || it.IsAir)))
+					.Take(TakeSearchTrips).ToList();
+				foreach (var c in unknown) _chests.Enqueue((c.x, c.y));
+				_tripCap = System.Math.Max(MaxTrips, unknown.Count);
+				if (unknown.Count > 0)
+				{
+					StartNote = (StartNote.Length > 0 ? StartNote + ";" : "") + $"联机:本机看到的箱子内容里没有 {_want}(没开过的箱子内容不同步),附近 {unknown.Count} 个箱子挨个打开找";
+					DiagLog.Write($"[stash] 取 {_want}:已知箱子里没有,联机去开 {unknown.Count} 个没同步过的箱子找");
+				}
+			}
 			if (_chests.Count == 0)
 			{
 				// 附近没有不代表没存过。账上远处的箱子有就说在哪,调用方加大 radius 再取
@@ -298,7 +319,7 @@ namespace AiTerra
 			_wantType = 0;
 			_chests.Clear();
 			_moved.Clear();
-			_stored = _taken = _used = _trips = 0;
+			_stored = _taken = _used = _trips = 0; _tripCap = MaxTrips;
 			_quickStacked = false; _idx = -1; _qsBefore = null; LastQuickStack = ""; LastTidy = "";
 			_tried.Clear(); _reachOnly = false; _widened = false; _widenedTo = 0; _reopen = 0;
 			_takeFull = false; _takeHave0 = 0; StartNote = ""; _navRetry = 0; _navHijack = ""; _navStarted = false;
@@ -328,6 +349,8 @@ namespace AiTerra
 				if (SellJob.IsRunning && ++_sellTicks < SellTimeoutTicks) return;
 				if (SellJob.IsRunning) { SellJob.Stop("stash_sell_timeout"); _sellNote = $"先卖超过 {SellTimeoutTicks / 60} 秒没卖完,跳过卖直接存"; }
 				else _sellNote = $"先卖了:{SellJob.Outcome} {SellJob.Reason}".TrimEnd();
+				// 12-07 K1:卖掉了什么、得多少钱写进回包
+				if (SellJob.SoldText.Length > 0) _sellNote += $";卖掉 {SellJob.SoldText},得 {Shop.Coins(SellJob.Gained)}";
 				DiagLog.Write($"[stash] {_sellNote},接着存箱");
 				if (!BeginStore(p, out string sw) && _ph == Ph.Sell) Finish("failed", sw);
 				return;
@@ -520,16 +543,17 @@ namespace AiTerra
 			// 【存满一个接着找下一个】(11-28 鱼8:tb_stash 回 "chests_full: 开了 1 个箱子都存满了,还剩 1 格没存",家里其实还有别的箱子)。
 			// 开头排的队只有当时看着有空位的;队列空了再找一遍这次没开过、看着有空位的箱子,先半径内,再往外找家里的(见 Refill)
 			if (!_taking && _chests.Count == 0 && _trips < MaxTrips) Refill(p);
-			if (_chests.Count == 0 || ++_trips > MaxTrips)
+			if (_chests.Count == 0 || ++_trips > _tripCap)
 			{
 				if (_taking) Finish(_taken > 0 ? (named && _count != int.MaxValue && _taken < _count ? "partial" : "done") : "failed", _taken > 0
 					? (named ? TakeLedger(p) + (_count != int.MaxValue && _taken < _count ? ";附近箱子里只有这么多" : "") : "")
 					: (_used > 0
-						? $"打开了 {_used} 个箱子但没取到 {_want}(箱子里那格变空了?背包空格 {ThrowItems.FreeSlots()}),再 /stash_list 看看"
+						? $"打开了 {_used} 个箱子但没取到 {_want}(箱子里没有,或那格变空了?背包空格 {ThrowItems.FreeSlots()}),再 /stash_list 看看;radius 给大能多找几个箱子"
 						: $"箱子走不到(背包空格 {ThrowItems.FreeSlots()}){(_navHijack.Length > 0 ? ";" + _navHijack : "")}"));
 				// 11-21 D2:分开说是箱子存满了还是一个都没打开(走不到/打不开)
 				else Finish(_stored > 0 ? "done" : "failed", _used > 0
-					? $"chests_full: 开了 {_used} 个箱子都存满了,还剩 {ToStore(p).Count()} 格没存。{FullReport(p)}"
+					? $"chests_full: 开了 {_used} 个箱子都存满了,还剩 {ToStore(p).Count()} 格没存。{FullReport(p)}。"
+						+ ClearAdvice(p, Nearby(p, System.Math.Max(_radius, _widenedTo)).Where(c => _tried.Contains((c.x, c.y))).ToList())
 					: $"chests_unreachable: 附近的箱子都走不到/打不开,还剩 {ToStore(p).Count()} 格没存。{(_navHijack.Length > 0 ? _navHijack + "。" : "")}{FullReport(p)}");
 				return;
 			}
@@ -627,6 +651,42 @@ namespace AiTerra
 				parts.Add($"({c.x},{c.y}) {items.Count}格 {kinds}种:{top}");
 			}
 			return parts.Count == 0 ? "" : "各箱子:" + string.Join(";", parts) + "。同种占好几格的先合并(/stash 会自动叠),或者把杂物卖掉/放进新箱子(/place_station {\"item\":\"箱子\"})";
+		}
+
+		// 【12-07 #3a:家里 19 个箱子全满报 chests_full,只说满了】现在把这些箱子里(客户端知道内容的)能腾地方的东西数出来:
+		// 出售策略能卖的(/chest_purge 拿出来卖)、普通土石方块(可以扔/卖)、同种分在几格没叠满的(/stash 叠一下能省几格)、占格最多的几种
+		static string ClearAdvice(Player p, List<(int x, int y, int idx)> near)
+		{
+			if (p == null || near.Count == 0) return "";
+			int sellSlots = 0, blockSlots = 0, known = 0;
+			var sellNames = new Dictionary<string, int>();
+			var blockNames = new Dictionary<string, int>();
+			var byType = new Dictionary<int, (int slots, long stack, int max)>();
+			foreach (var c in near)
+			{
+				var items = Main.chest[c.idx].item.Take(ChestSlots).Where(it => it != null && !it.IsAir).ToList();
+				if (items.Count > 0) known++;
+				foreach (var it in items)
+				{
+					var t = byType.GetValueOrDefault(it.type);
+					byType[it.type] = (t.slots + 1, t.stack + it.stack, System.Math.Max(1, it.maxStack));
+					if (SellPolicy.Sellable(p, it)) { sellSlots++; sellNames[it.Name] = sellNames.GetValueOrDefault(it.Name) + 1; }
+					else if (BagRoom.PlainBlock(it)) { blockSlots++; blockNames[it.Name] = blockNames.GetValueOrDefault(it.Name) + it.stack; }
+				}
+			}
+			if (known == 0) return Main.netMode == NetmodeID.MultiplayerClient ? "建议:这些箱子的内容客户端还不知道(没开过),先 /stash_chests 看一眼或走过去开一下再判断清哪些" : "";
+			// 同种叠满能省几格
+			int mergeable = byType.Values.Sum(v => System.Math.Max(0, v.slots - (int)System.Math.Ceiling(v.stack / (double)v.max)));
+			string Top(Dictionary<string, int> d, string unit) => string.Join("、", d.OrderByDescending(kv => kv.Value).Take(5).Select(kv => $"{kv.Key}{unit}{kv.Value}"));
+			var tips = new List<string>();
+			if (sellSlots > 0) tips.Add($"出售策略能卖的 {sellSlots} 格({Top(sellNames, "占")}),/chest_purge 拿出来卖给附近 NPC");
+			if (blockSlots > 0) tips.Add($"普通方块 {blockSlots} 格({Top(blockNames, "×")}),用不上就取出来 /drop(土块石块要加 allow_building:true)或卖掉");
+			if (mergeable > 0) tips.Add($"同种东西分在好几格没叠满,叠好能省 {mergeable} 格(到箱子边 /stash 会先快速堆叠)");
+			var big = byType.OrderByDescending(kv => kv.Value.slots).Take(4).Where(kv => kv.Value.slots >= 2)
+				.Select(kv => $"{Lang.GetItemNameValue(kv.Key)}占{kv.Value.slots}格").ToList();
+			if (big.Count > 0) tips.Add("占格最多的:" + string.Join("、", big));
+			tips.Add("实在没得清就放新箱子(/place_station {\"item\":\"箱子\"})");
+			return $"建议(按 {known}/{near.Count} 个看得到内容的箱子算):" + string.Join(";", tips);
 		}
 
 		static int Free((int x, int y, int idx) c) =>
@@ -805,6 +865,8 @@ namespace AiTerra
 				if (ForceSlots.Contains(i)) { if (!BodyOnly(it) && !WeaponStays(p, i)) yield return i; continue; }
 				// 【刚合成出来的不收】(11-18 鱼报:炼好的钛金锭回家就被收进箱子,做盔甲时找不到)
 				if (CraftCoordinator.RecentlyCrafted(it.type)) continue;
+				// 【刚开袋开出来的不收】(12-07 #13:鱼开完光女袋 6 秒,整包存宠物把翱翔徽章一起存走了,自己还以为没出)。2 分钟内,点名 only 才收
+				if (OpenBags.RecentlyFromBag(it.type)) continue;
 				// 【淘汰武器存走】(12-05 主播:角色身上带着很多以前淘汰的武器)。按武器优先表判,见 InvTidy.ObsoleteWeapon;
 				// 收藏的、在用的、场地技能/穿墙/举盾的不算。默认规则和 all 都按这条
 				if (InvTidy.ObsoleteWeapon(p, i)) { yield return i; continue; }

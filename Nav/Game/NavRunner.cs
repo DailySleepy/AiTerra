@@ -736,6 +736,7 @@ namespace AiTerra.Nav.Game
 
             if (!player.active || player.dead) { Finish("failed", "no_player"); return false; }
             if (FightPaused) return false;
+            if (StallWatch()) return false;
             // 空中目标:路上(走、跳、巡航、飞)身子擦过就算到,剩下的路不走了,松手自然落下
             if (_airTarget is { } airAt && !_airDone && _phase != Phase.AirPass && AirPass.Passed(player, airAt))
             {
@@ -1487,6 +1488,7 @@ namespace AiTerra.Nav.Game
             _waterSafeReached = false;
             _rejectedByLiveWater = false;
             _requested=go.Goal.Requested;
+            StallReset();
             _surfaceLegNeeded=go.Surface;
             _corridor = null;
             _ride = null;
@@ -3567,6 +3569,12 @@ namespace AiTerra.Nav.Game
             // 这几种边就是要离地或松手,落点模型核过。走路不算:走着悬空了是模型错了,正该拦
             if (_step?.Edge.Kind is EdgeKind.Fall or EdgeKind.Drop or EdgeKind.RopeGrab or EdgeKind.RopeExit or EdgeKind.RopeDown or EdgeKind.RopeUp or EdgeKind.Grapple)
                 FallGuard.Trust();
+            // 12-07 #12:走着被蛛网粘住,这条边没在用手就顺手用镐把粘着的那格网砍掉
+            if (keys.Place == null && keys.Mine == null && WebCutEnabled && StuckWeb(player) is TilePos web)
+            {
+                keys.Mine = web;
+                keys.MineWithAxe = false;
+            }
             UseHand(player, keys);
             Publish("running");
             return true;
@@ -3683,6 +3691,30 @@ namespace AiTerra.Nav.Game
         }
         // /nav_caps {"sand_swap":false} 可关
         public static bool SandSwapEnabled = true;
+
+        // 【走着被蛛网粘住就砍网】(12-07 直播 bug 汇总 #12 + 弹幕建议"被蛛网卡住时自动挥武器",鱼和克走地下常被粘)。
+        // 原版(Player.StickyMovement / Collision.StickyTiles,tML 1.4.4.9):身子碰着蛛网,横速压到 1px/帧以下、不能跳,
+        // 自己要乱动 20~100 帧才挣开一格。寻路的身子本来绕开网(NavSnapshot 的 Web 危险格),但走廊挖开的洞、跳跃擦边、
+        // 被怪打进网里都会粘上;以前只在"陷在网里规划不出来(bad_start)"时才砍(MineWebs)。
+        // 现在执行每条边时:原版这一帧判定粘住的那格是蛛网、这条边这一帧没在放/挖、够得着、不是禁挖区,就用镐挖它
+        // (蛛网一镐就断,走 UseHand 同一只手;战斗拿着手时不抢)。/nav_caps {"web_cut":false} 关
+        public static bool WebCutEnabled = true;
+        static uint _webCutLogAt;
+        static TilePos? StuckWeb(Player player)
+        {
+            var hit = Collision.StickyTiles(player.position, player.velocity, player.width, player.height);
+            int x = (int)hit.X, y = (int)hit.Y;
+            if (hit.X < 0f || hit.Y < 0f || !Predicates.InBounds(x, y)) return null;
+            var t = Main.tile[x, y];
+            if (!t.HasTile || t.TileType != Terraria.ID.TileID.Cobweb) return null;
+            if (Blueprints.ProtectsFromNav(x, y) || !Reach.CanMine(player, x, y) || ClearWay.PickSlot(player) < 0) return null;
+            if (Main.GameUpdateCount - _webCutLogAt > 120)
+            {
+                _webCutLogAt = Main.GameUpdateCount;
+                DiagLog.Write($"[nav2] #{_job?.Id} 走着被蛛网粘住({x},{y}),顺手用镐砍掉(2 秒最多记一行)");
+            }
+            return new TilePos(x, y);
+        }
 
         static int AxeSlot(Player player)
         {
@@ -4020,6 +4052,49 @@ namespace AiTerra.Nav.Game
             var p = Main.LocalPlayer;
             if (_slimeMounted && p != null && p.mount.Active && p.mount.Type == Terraria.ID.MountID.Slime) p.QuickMount();
             _slimeMounted = false;
+        }
+
+        // ---- 原地打转看门狗(12-07 K8)----
+        // 12-06 克回家在 (3127,945) 一带的小坑里转了 2 分钟:落点偏一两行→重规划→走半截→走廊重建换航点,
+        // 每种重试都有自己的上限,但各自在别处被清零(换段、重建、离航点近了),加起来永远到不了上限。
+        // 主播停了再发一遍就好了(重新比坐塔/传队友,直接传到鱼身边)。这里照着做:
+        // 实际在走的时间(打架挂起、让路不算)攒满 StallTicks,既没往原目标靠近 ReplanProgressCells 格、也没离开起算点 StallMoveCells 格,
+        // 赶路的(RecedingNav 发的)让它原样重发一遍;重发 RecedingNav.MaxStallRestarts 次还转就报 failed/stalled。别的模块发的只重规划
+        public static bool StallRestartEnabled = true;
+        const int StallTicks = 1200, StallMoveCells = 48, StallNearCells = 6;
+        static int _stallTicks, _stallLeft, _stallX, _stallY;
+
+        static int StallLeft() => Math.Abs(_col - _requested.X) + Math.Abs(_row - _requested.Y);
+        static void StallReset() { _stallTicks = 0; _stallLeft = StallLeft(); _stallX = _col; _stallY = _row; }
+
+        // true = 这一帧已经处理掉(重发、重规划或报失败),Update 别再往下走
+        static bool StallWatch()
+        {
+            if (!StallRestartEnabled || _job == null || _phase == Phase.Paused || _pause != null) return false;
+            int left = StallLeft();
+            // 12-08 实测:目标是床格(站不上去),人已经在 2 格外,还被当成打转、重发两次后报 stalled。
+            // 离目标这么近时收尾交给原来的到达/附近判断,不算打转
+            if (left <= StallNearCells || left <= _stallLeft - ReplanProgressCells || Math.Max(Math.Abs(_col - _stallX), Math.Abs(_row - _stallY)) >= StallMoveCells)
+            {
+                StallReset();
+                return false;
+            }
+            if (++_stallTicks < StallTicks) return false;
+            string why = $"走了 {StallTicks / 60} 秒没往目标 ({_requested.X},{_requested.Y}) 靠近(还差 {left} 格),一直在 ({_stallX},{_stallY}) 附近打转";
+            int id = _job.Id;
+            StallReset();
+            if (!RecedingNav.CanRestart(id))
+            {
+                // 重规划只能从走边时发(滑绳、巡航、规划中途各有自己的状态要收),别的阶段记一笔接着看
+                DiagLog.Write($"[nav2] #{id} 原地打转:{why}" + (_phase == Phase.Running ? ",从脚下重规划" : $"(阶段 {_phase},先不动)"));
+                if (_phase != Phase.Running) return false;
+                Replan(why);
+                return true;
+            }
+            DiagLog.Write($"[nav2] #{id} 原地打转:{why}");
+            if (RecedingNav.RestartStalled(why)) return true;
+            Finish("failed", "stalled", why + $";停了重发 {RecedingNav.MaxStallRestarts} 次还是这样");
+            return true;
         }
 
         static void Replan(string why)

@@ -16,7 +16,8 @@
 #     exist the mod creates a new classic character named after -AiNames (AITERRA_NEW_PLAYER).
 #   - Your window (-Human) has AiClient off. It uses -HumanPlayer (path to one of your .plr files) or creates -HumanName.
 #   - AI windows are muted (sound/music/ambient 0) unless -KeepSound.
-#   - Each client also gets its own AITERRA_BOT_PORT (the mod's low-level bridge defaults to 7777, the server's port).
+#   - The mod's old TCP bot bridge stays off (it only opens when AITERRA_BOT_PORT is set); pass -BotBase 7781 to open it
+#     on 7781, 7782, ... for each client.
 #   - The server creates the world if <Root>\Server\Worlds\<World>.wld is missing (size/difficulty/seed below), saves it
 #     every 10 minutes while someone is online, and on -Save / -Stop.
 param(
@@ -38,7 +39,7 @@ param(
 	[string]$HumanPlayer = "",           # full path of an existing .plr to play with (e.g. from <SourceDir>\Players)
 	[int]$ServerPort = 7777,
 	[int]$HttpBase = 17878,
-	[int]$BotBase = 7781,
+	[int]$BotBase = 0,                   # >0 = also open the old TCP bot bridge (AITERRA_BOT_PORT) on BotBase+k; 0 = off
 	[switch]$KeepSound,
 	[int]$JoinTimeout = 240              # seconds to wait for the AI clients to be in the world
 )
@@ -144,8 +145,10 @@ if ($HumanPlayer -and -not (Test-Path $HumanPlayer)) { throw "-HumanPlayer file 
 $running = @(MpProcs)
 if ($running.Count) { "already running under $Root (use -Stop first or -Status):"; $running | ForEach-Object { "  pid $($_.ProcessId)" }; return }
 $ports = @($ServerPort)
-for ($k = 1; $k -le $AiCount; $k++) { $ports += @(($HttpBase + $k - 1), ($BotBase + $k - 1)) }
-if ($Human) { $ports += @(($HttpBase + $AiCount), ($BotBase + $AiCount)) }
+function BotPort($i) { if ($BotBase -gt 0) { $BotBase + $i } else { 0 } }
+for ($k = 1; $k -le $AiCount; $k++) { $ports += @(($HttpBase + $k - 1), (BotPort ($k - 1))) }
+if ($Human) { $ports += @(($HttpBase + $AiCount), (BotPort $AiCount)) }
+$ports = @($ports | Where-Object { $_ -gt 0 })
 foreach ($p in $ports) { if (Listening $p) { throw "port $p is already in use (another game or program). Pick other ports: -ServerPort / -HttpBase / -BotBase" } }
 
 # mods: copy the enabled list and the local .tmod files (Workshop mods are found from any save folder)
@@ -210,7 +213,7 @@ if (-not $ok) { throw "the server did not open port $ServerPort (look at its con
 # 2. clients (environment variables are inherited by the started process)
 function StartClient($dir, $plr, $newName, $http, $bot) {
 	$env:AITERRA_HTTP_PORT = "$http"
-	$env:AITERRA_BOT_PORT = "$bot"
+	if ($bot -gt 0) { $env:AITERRA_BOT_PORT = "$bot" } else { Remove-Item Env:AITERRA_BOT_PORT -ErrorAction SilentlyContinue }
 	if ($newName) { $env:AITERRA_NEW_PLAYER = $newName } else { Remove-Item Env:AITERRA_NEW_PLAYER -ErrorAction SilentlyContinue }
 	$a = @("tModLoader.dll", $marker, "1", "-tmlsavedirectory", "`"$dir`"", "-join", "127.0.0.1", "-port", "$ServerPort", "-player", "`"$plr`"")
 	$p = Start-Process $dotnet -WorkingDirectory $TmlDir -PassThru -ArgumentList $a
@@ -224,9 +227,9 @@ for ($k = 1; $k -le $AiCount; $k++) {
 	$plr = Join-Path $dir "Players\ai$k.plr"
 	$name = $AiNames[$k - 1]
 	$http = $HttpBase + $k - 1
-	$p = StartClient $dir $plr $name $http ($BotBase + $k - 1)
+	$p = StartClient $dir $plr $name $http (BotPort ($k - 1))
 	"AI$k pid $($p.Id): character '$name' ($plr), HTTP http://127.0.0.1:$http"
-	$ai += [pscustomobject]@{ Dir = "AI$k"; Name = $name; Http = $http; Bot = $BotBase + $k - 1; Player = $plr }
+	$ai += [pscustomobject]@{ Dir = "AI$k"; Name = $name; Http = $http; Bot = (BotPort ($k - 1)); Player = $plr }
 	Start-Sleep -Seconds 5
 }
 if ($Human) {
@@ -234,7 +237,7 @@ if ($Human) {
 	PrepareDir $dir $false $false
 	$plr = if ($HumanPlayer) { [IO.Path]::GetFullPath($HumanPlayer) } else { Join-Path $dir "Players\human.plr" }
 	$newName = if ($HumanPlayer) { "" } else { $HumanName }
-	$p = StartClient $dir $plr $newName ($HttpBase + $AiCount) ($BotBase + $AiCount)
+	$p = StartClient $dir $plr $newName ($HttpBase + $AiCount) (BotPort $AiCount)
 	"your window pid $($p.Id): character $plr (AI is off in this window)"
 }
 $o = [ordered]@{ World = $World; ServerPort = $ServerPort; Ai = $ai; Human = [bool]$Human }

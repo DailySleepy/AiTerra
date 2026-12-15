@@ -19,6 +19,10 @@ namespace AiTerra
 		public static bool RetreatOn = false;
 		public static float RetreatHp = 0.4f, ResumeHp = 0.7f;
 		public static int RetreatCrowd = 6, RetreatSeconds = 30;
+		// 【血多不因怪多撤】(12-06 克 K4:满血也因为视野里 6 只怪撤 30 秒,地牢刷灵气老被打断)。
+		// 血 ≥ RetreatCrowdHp 时怪再多也不撤(0 = 不看血,和以前一样);/hunt {"retreat_crowd_hp":0.8}
+		public static float RetreatCrowdHp = 0.8f;
+		static bool _retreatByHp;
 		const int RetreatMaxSeconds = 180;
 		const int ViewX = 50, ViewY = 30, CloseCells = 12;
 		const int RtCrumbTicks = 60, RtCrumbKeep = 90, RtCrumbMinAge = 5 * 60;
@@ -71,7 +75,7 @@ namespace AiTerra
 			float hpFrac = p.statLife / (float)System.Math.Max(1, p.statLifeMax2);
 			bool lowHp = RetreatHp > 0f && hpFrac < RetreatHp && now - _retreatEnd >= HpCooldownTicks;
 			int crowd = RetreatCrowd > 0 ? CrowdCount(p) : 0;
-			bool mob = RetreatCrowd > 0 && crowd >= RetreatCrowd && now - _retreatEnd >= CrowdCooldownTicks;
+			bool mob = RetreatCrowd > 0 && crowd >= RetreatCrowd && now - _retreatEnd >= CrowdCooldownTicks && !(RetreatCrowdHp > 0f && hpFrac >= RetreatCrowdHp);
 			if (!lowHp && !mob) return false;
 			// agent 自己的任务在跑:不抢导航(它要撤自己会停)
 			if (NavYield.AgentBusy() != null) return false;
@@ -88,7 +92,8 @@ namespace AiTerra
 			_retreatFallbackTried = false;
 			_statRetreats++;
 			if (lowHp) _statRetreatHp++; else _statRetreatCrowd++;
-			_retreatWhy = lowHp ? $"血只剩 {(int)(hpFrac * 100)}%(< {(int)(RetreatHp * 100)}%)" : $"视野里 {crowd} 只敌怪(≥ {RetreatCrowd})";
+			_retreatByHp = lowHp;
+			_retreatWhy = lowHp ? $"血只剩 {(int)(hpFrac * 100)}%(< {(int)(RetreatHp * 100)}%)" : $"视野里 {crowd} 只敌怪(≥ {RetreatCrowd}),血 {(int)(hpFrac * 100)}%";
 			string how = PickRetreat(p, false, out _retreatGoal);
 			GoRetreat(p);
 			_retreatLast = $"{_retreatWhy},{how}";
@@ -187,6 +192,30 @@ namespace AiTerra
 			DiagLog.Write($"[hunt] 脱战结束:{why},接着狩猎");
 		}
 
+		// 【改了脱战参数,正在撤的按新参数再判一次】(12-06 克 K4:发 {"retreat_crowd":10} 后回包是 10,状态还挂着
+		// "retreating (视野里 6 只敌怪(≥ 6))" —— 撤退一开始就要撤满 30 秒,新阈值要等下一次才用上)。
+		// /hunt 改了 retreat_* 后调:按新参数这次根本不会撤的,马上结束;返回说明(没结束返回 null)
+		public static string RetreatRecheck()
+		{
+			var p = Main.LocalPlayer;
+			if (!_retreating || p == null || !p.active || p.dead) return null;
+			float hpFrac = p.statLife / (float)System.Math.Max(1, p.statLifeMax2);
+			string why = null;
+			if (!RetreatOn) why = "脱战关了";
+			else if (_retreatByHp && RetreatHp <= 0f) why = "retreat_hp 改成 0(不按血撤)";
+			else if (!_retreatByHp)
+			{
+				int crowd = CrowdCount(p);
+				if (RetreatCrowd <= 0) why = "retreat_crowd 改成 0(不按怪多撤)";
+				else if (crowd < RetreatCrowd) why = $"现在视野里 {crowd} 只 < 新阈值 {RetreatCrowd}";
+				else if (RetreatCrowdHp > 0f && hpFrac >= RetreatCrowdHp) why = $"血 {(int)(hpFrac * 100)}% ≥ retreat_crowd_hp {(int)(RetreatCrowdHp * 100)}%(血多不因怪多撤)";
+			}
+			if (why == null) return null;
+			EndRetreat(p, "按新参数不该撤:" + why);
+			Last = "retreat ended: " + why;
+			return "正在撤的那次按新参数不该撤(" + why + "),已结束,接着狩猎";
+		}
+
 		// 狩猎关掉/重开时清
 		static void RetreatReset()
 		{
@@ -203,7 +232,7 @@ namespace AiTerra
 			int crowd = p != null && p.active && !p.dead ? CrowdCount(p) : 0;
 			string esc(string s) => HttpServerSystem.JsonEscPublic(s ?? "");
 			string inv(float f) => f.ToString("0.##", System.Globalization.CultureInfo.InvariantCulture);
-			return "{\"on\":" + (RetreatOn ? "true" : "false") + ",\"retreat_hp\":" + inv(RetreatHp) + ",\"retreat_crowd\":" + RetreatCrowd
+			return "{\"on\":" + (RetreatOn ? "true" : "false") + ",\"retreat_hp\":" + inv(RetreatHp) + ",\"retreat_crowd\":" + RetreatCrowd + ",\"retreat_crowd_hp\":" + inv(RetreatCrowdHp)
 				+ ",\"retreat_seconds\":" + RetreatSeconds + ",\"resume_hp\":" + inv(ResumeHp)
 				+ ",\"count\":" + _statRetreats + ",\"by_hp\":" + _statRetreatHp + ",\"by_crowd\":" + _statRetreatCrowd
 				+ ",\"retreating\":" + (_retreating ? "true" : "false")

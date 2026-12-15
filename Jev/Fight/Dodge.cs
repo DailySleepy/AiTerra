@@ -2069,7 +2069,8 @@ namespace AiTerra
 			for (int slot = 0; slot < Main.maxNPCs; slot++)
 			{
 				NPC n = Main.npc[slot];
-				if (n is not { active: true, friendly: false } || !IsBossLike(n)) continue;
+				// 12-07:石巨人的头和拳头也算(第一阶段本体打不动,伤害全在它们身上;以前这里只看本体,boss 输出一直是 0)
+				if (n is not { active: true, friendly: false } || !IsBossLike(n) && !DamageMeter.GolemPart(n.type)) continue;
 				bool ownLife = n.realLife < 0 || n.realLife == slot;
 				if (ownLife) total += n.life;
 			}

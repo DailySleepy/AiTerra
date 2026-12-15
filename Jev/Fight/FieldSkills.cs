@@ -47,6 +47,9 @@ namespace AiTerra
 				How = "目标脚下立一道咒火墙(按横速提前 12 帧);目标还在旧火墙里、离地 >15 格、脚下 30 格没地面、视线断了不放" },
 			new Kind { Id = "rainbow", Zh = "彩虹", Items = new int[] { ItemID.RainbowGun }, Try = DebuffWeapon.TryRainbow, WeaponWhenOff = true,
 				How = "逐帧推彩虹弹道、扫 ±60° 挑画得到目标的角度;旧彩虹还罩着它/前头还在画/推不出角度不放" },
+			// 12-07 #8:磁球当主武器连按,新球把旧球废掉,只剩人身边那个在打(见 DebuffWeapon.TryMagnet)
+			new Kind { Id = "magnet", Zh = "磁球", Items = new int[] { ItemID.MagnetSphere }, Try = DebuffWeapon.TryMagnet,
+				How = "朝目标放一个磁球(原版活 15 秒、300px 内每 9 帧放一道电);自己的球还够得着目标不放;横+竖 27 格外、被挡不放" },
 		};
 
 		public sealed class Entry

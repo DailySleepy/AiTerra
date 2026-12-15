@@ -217,7 +217,7 @@ namespace AiTerra
 		}
 
 		// quote = 只看看:能刷哪些、最好的是哪些、一次多少钱,不走不刷
-		public static bool Start(string spec, int slot, string target, long budget, int maxTries, bool quote, out string why, out string json, string accept = null)
+		public static bool Start(string spec, int slot, string target, long budget, int maxTries, bool quote, out string why, out string json, string accept = null, bool force = false)
 		{
 			why = ""; json = "";
 			var p = Main.LocalPlayer;
@@ -275,6 +275,16 @@ namespace AiTerra
 				: "";
 			if (shimmerTip.Length > 0) json += ",\"shimmer_reroll\":\"" + J(shimmerTip) + "\"";
 			if (quote) return true;
+			// 【12-07 #5:能微光免费刷的,开工前就拦】克对天界徽章 /reforge,预算花完(约 2 铂)才在失败原因里看到"能进微光免费刷"。
+			// 现在开工前按同一个判断(CanShimmerReroll,和 /shimmer_reroll recraft 模式的检查一致)能刷就不开工,回包直接给 /shimmer_reroll 的写法;
+			// 真要花钱重铸(比如附近没微光、赶时间)加 "force":true
+			if (shimmerTip.Length > 0 && !force)
+			{
+				why = "use_shimmer_reroll";
+				json += ",\"hint\":\"" + J(shimmerTip + "。没开工、没花钱;真要在哥布林那花钱重铸加 \"force\":true") + "\",\"next\":\"/shimmer_reroll\"";
+				DiagLog.Write($"[reforge] 不开工:{ItemNames.Full(item)} 能在微光里免费刷,提示改用 /shimmer_reroll(force:true 才照样重铸)");
+				return false;
+			}
 
 			if (targets.Contains(item.prefix)) { why = "already_target"; return false; }
 			int who = FindGoblin(p);

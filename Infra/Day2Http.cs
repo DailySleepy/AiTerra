@@ -108,9 +108,25 @@ namespace AiTerra
                             return Ok(new { cleared = true, result = CursorItem.Clear(cp, "/drop cursor") });
                         });
                     int? slot = Number(obj, "slot"), count = Number(obj, "count");
-                    InventoryDrop.AllowNearShimmer = Flag(obj, "near_shimmer");
+                    bool nearShimmer = Flag(obj, "near_shimmer");
+                    InventoryDrop.AllowNearShimmer = nearShimmer;
                     bool allow = Flag(obj, "allow_favorited");
                     bool allowBuild = Flag(obj, "allow_building");   // 土和石头默认不让丢
+                    // 12-07 K2:{"items":["泥块",{"item":"木箭","count":50},1323]} 一次排好几样,按顺序每秒丢一个
+                    if (obj.TryGetProperty("items", out var itemsV) && itemsV.ValueKind == JsonValueKind.Array)
+                    {
+                        var list = new System.Collections.Generic.List<(string, int?)>();
+                        foreach (var e in itemsV.EnumerateArray())
+                        {
+                            if (e.ValueKind == JsonValueKind.String) list.Add((e.GetString(), null));
+                            else if (e.ValueKind == JsonValueKind.Number) list.Add((e.GetRawText(), null));
+                            else if (e.ValueKind == JsonValueKind.Object && e.TryGetProperty("item", out var ei))
+                                list.Add((ei.ValueKind == JsonValueKind.Number ? ei.GetRawText() : ei.GetString(), e.TryGetProperty("count", out var ec) && ec.ValueKind == JsonValueKind.Number ? ec.GetInt32() : null));
+                        }
+                        if (list.Count == 0) return Fail("bad_params", 400, "items 要是数组:[\"名字\", id, {\"item\":\"名字\",\"count\":N}]");
+                        _lastDropInventory = true;
+                        return Game(() => InventoryDrop.DropMany(list, allow, allowBuild, nearShimmer));
+                    }
                     // 按名字丢:{"item":"岩浆石"} 或 {"item":"MagmaStone"} 或 {"item":1323}。
                     // slot 是背包真实格号,不是 /state 里列表的下标,1104 照下标丢错过黑曜石玫瑰和岩浆石
                     string item = obj.TryGetProperty("item", out var iv)
@@ -128,14 +144,15 @@ namespace AiTerra
                             // 12-02 通用 C:收藏的报 favorited(以前说背包里没有),每个短码带一句人话
                             if (s < 0) { string why = InventoryDrop.MissingWhy(dp, item, allow); return Fail(why, 409, new { item, why = InventoryDrop.Explain(why) }); }
                             // 11-19 克 bug 13:给了 count 就跨格丢够数(一种东西常分在好几格);不给 count 照旧只丢找到的那一格
-                            return count.HasValue ? InventoryDrop.DropByName(item, count, allow, allowBuild) : InventoryDrop.Drop(s, count, allow, allowBuild);
+                            // 12-07 K2:离上一次丢不到 1 秒或前面有排队的,就排队(回包 queued/position),不再连发只丢最后一个
+                            return InventoryDrop.DropOrQueue(item, s, count, allow, allowBuild, nearShimmer, byName: true);
                         });
                     }
                     if (slot.HasValue || path == "/drop_item" || obj.TryGetProperty("count", out _))
                     {
-                        if (!slot.HasValue || count is <= 0) return Fail("bad_params", 400, "POST /drop {\"item\":\"名字或id\",\"count\":N} 推荐;或 {\"slot\":背包格号 0~57,\"count\":N}(count 可省、要 ≥1)。{} 是从平台跳下去,{\"cursor\":true} 清鼠标");
+                        if (!slot.HasValue || count is <= 0) return Fail("bad_params", 400, "POST /drop {\"item\":\"名字或id\",\"count\":N} 推荐;或 {\"slot\":背包格号 0~57,\"count\":N}(count 可省、要 ≥1);一次丢好几样 {\"items\":[\"泥块\",{\"item\":\"木箭\",\"count\":50}]}。{} 是从平台跳下去,{\"cursor\":true} 清鼠标");
                         _lastDropInventory = true;
-                        return Game(() => InventoryDrop.Drop(slot.Value, count, allow, allowBuild));
+                        return Game(() => InventoryDrop.DropOrQueue(null, slot.Value, count, allow, allowBuild, nearShimmer, byName: false));
                     }
                     _lastDropInventory = false;
                     return Game(() => DropDown.Start(out string why) ? Ok(new { accepted = true, action = "drop_through_platform", note = "poll /drop_status" }) : Fail(why, 409));
