@@ -37,11 +37,16 @@ namespace AiTerra
 		public static bool IsRunning => _ph is Ph.Use or Ph.Gap;
 		public static bool HoldsHand => _ph == Ph.Use;
 
+		public static bool BlockedByHorrified(Player p) =>
+			p != null && (p.HasBuff(BuffID.Horrified)
+				|| p.ZoneUnderworldHeight && NPC.AnyNPCs(NPCID.WallofFlesh));
+
 		public static bool Start(int tries, out string why, bool halt = true)
 		{
 			var p = Main.LocalPlayer;
 			why = p == null || !p.active || p.dead ? "no_player" : "";
 			if (why.Length > 0) return false;
+			if (BlockedByHorrified(p)) { why = "horrified: 肉山惊恐状态下回城会触发原版机制秒杀"; return false; }
 			if (FindTool(p) < 0) { why = "no_recall_item"; return false; }
 
 			// 回城就是不干手上的活了。战斗不停,Halt 本来也不碰它
@@ -91,6 +96,8 @@ namespace AiTerra
 		{
 			if (!IsRunning) return;
 			if (p == null || !p.active || p.dead) { Finish("failed", "player_dead"); return; }
+			// 还没举起来(等上一击挥完或重试间隙)时挂上惊恐:停掉后续尝试和重试,不再按魔镜/回忆药水
+			if ((_ph == Ph.Gap || !_swung) && BlockedByHorrified(p)) { Finish("failed", "horrified"); return; }
 
 			// 传走了。镜子、药水都走原版 Spawn,人一帧之内换位置
 			bool jumped = Vector2.Distance(p.Center, _last) > TeleportPx;

@@ -224,6 +224,20 @@ namespace AiTerra
 				return;
 			}
 			if (!Recall.HasTool(p) && !NearNurse(p)) return;
+			// 肉山战(惊恐状态)回城会直接触发原版机制秒杀:不回城,留在场上喝药扛(护士就在旁边 60 格内不走回城的除外)
+			if (!NearNurse(p) && (boss2?.type == NPCID.WallofFlesh || Recall.BlockedByHorrified(p)))
+			{
+				_doneAt = Main.GameUpdateCount;
+				if (p.potionDelay == 0 && p.statLife < p.statLifeMax2) PotionLog.By("残血但不回城(肉山战禁止回城)", () => p.QuickHeal());
+				if (Main.GameUpdateCount - _lastNoMate > 600)
+				{
+					_lastNoMate = Main.GameUpdateCount;
+					string stayWof = "肉山战(惊恐状态)回城会触发原版机制秒杀";
+					Log($"血 {p.statLife}/{p.statLifeMax2} 但{stayWof} → 留在场上喝药扛");
+					Emit("stay", stayWof);
+				}
+				return;
+			}
 			// 12-02 K3:重生点离护士太远,回城也够不着 → 不回城,原地喝药扛
 			if (!NearNurse(p) && NurseFromSpawn(p, out string far) is false)
 			{
@@ -274,6 +288,15 @@ namespace AiTerra
 				Log(what + " → 护士就在附近,直接过去治疗");
 				Emit("nurse", what);
 				return true;
+			}
+			// 肉山战(惊恐状态)禁止回城(手动 go 同样拦截,避免触发原版机制秒杀)
+			if (boss?.type == NPCID.WallofFlesh || Recall.BlockedByHorrified(p))
+			{
+				string wofWhy = "肉山战(惊恐状态)回城会触发原版机制秒杀,不回城";
+				Log(what + " → " + wofWhy);
+				_doneAt = Main.GameUpdateCount;
+				Emit("skipped", wofWhy);
+				return false;
 			}
 			// 12-02 K3:手动 go 也一样,回城够不着护士就不回(自动的在 Tick 里已经挡过)
 			if (!NurseFromSpawn(p, out string far)) { Log(what + " → " + far + ",不回城"); _doneAt = Main.GameUpdateCount; Emit("skipped", far); return false; }
