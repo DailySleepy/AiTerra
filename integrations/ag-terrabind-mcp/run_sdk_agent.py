@@ -396,6 +396,74 @@ def extract_tool_name(call: Any) -> str:
     return name
 
 
+CHAT_INTERRUPT_MARKER = "（被公屏聊天打断"
+
+
+def extract_tool_result_text(result: Any) -> str:
+    if result is None:
+        return ""
+    if isinstance(result, str):
+        return result
+    if isinstance(result, dict):
+        if isinstance(result.get("text"), str):
+            return result["text"]
+        if isinstance(result.get("content"), list):
+            return "\n".join(extract_tool_result_text(item) for item in result["content"])
+        return json.dumps(result, ensure_ascii=False)
+    if isinstance(result, list):
+        return "\n".join(extract_tool_result_text(item) for item in result)
+    text_attr = getattr(result, "text", None)
+    if isinstance(text_attr, str):
+        return text_attr
+    return str(result)
+
+
+def apply_repeat_guard_pre(
+    repeat_streak: dict[str, Any],
+    tname: str,
+    repeat_max: int,
+) -> str | None:
+    if not tname:
+        return None
+    if repeat_streak["name"] == tname:
+        if tname in REPEAT_GUARDED_TOOLS and repeat_max > 0 and repeat_streak["n"] >= repeat_max:
+            extra_tip = "boss 战里用 tb_wait types=boss_end 一次等到打完。" if tname == "tb_wait" else ""
+            return (
+                f"{tname} 已经连着调了 {repeat_streak['n']} 次（换参数也算同一个），这次不执行。"
+                f"先换一个不同的动作：tb_grid 看周围、tb_nav 换位置、tb_call path=/chat 在游戏里说句话，或者结束这一轮说一句现状；"
+                f"调过别的工具后 {tname} 就放行。{extra_tip}"
+            )
+        repeat_streak["n"] += 1
+    else:
+        repeat_streak["name"] = tname
+        repeat_streak["n"] = 1
+        repeat_streak["chat_exempt"] = 0
+    return None
+
+
+def apply_repeat_guard_post(
+    repeat_streak: dict[str, Any],
+    tname: str,
+    result_text: str,
+    repeat_max: int,
+    has_error: bool = False,
+) -> bool:
+    """Refund repeat streak when tb_wait was interrupted purely by public player_chat, up to repeat_max * 3."""
+    if has_error or tname != "tb_wait" or repeat_max <= 0:
+        return False
+    if repeat_streak.get("name") != "tb_wait":
+        return False
+    if CHAT_INTERRUPT_MARKER not in (result_text or ""):
+        return False
+    max_exempt = repeat_max * 3
+    if repeat_streak.get("chat_exempt", 0) >= max_exempt:
+        return False
+    repeat_streak["chat_exempt"] = repeat_streak.get("chat_exempt", 0) + 1
+    if repeat_streak.get("n", 0) > 0:
+        repeat_streak["n"] -= 1
+    return True
+
+
 async def start_bridge_server(
     token: str,
     get_busy: Any,
@@ -540,8 +608,9 @@ async def run_agent(args: argparse.Namespace) -> None:
     my_ai_index = port_to_ai_index(port)
     ai_index_map: dict[int, str] = build_ai_index_map(port, resolved_name)
     state = {"busy": False, "last_active": time.monotonic(), "last_map_refresh": time.monotonic()}
-    repeat_streak = {"name": "", "n": 0}
-    repeat_max = int(os.environ.get("TB_REPEAT_MAX", "3") or "3")
+    repeat_streak: dict[str, Any] = {"name": "", "n": 0, "chat_exempt": 0}
+    raw_repeat_max = os.environ.get("TB_REPEAT_MAX")
+    repeat_max = int(raw_repeat_max) if raw_repeat_max not in (None, "") else 3
     stop_event = asyncio.Event()
     log_path = save_dir / f"{raw_session}.log.md"
 
@@ -635,23 +704,17 @@ async def run_agent(args: argparse.Namespace) -> None:
 
         # Global repeatGuard (mirrors DSH ctx.tools.guard): any other tool resets the streak.
         tname = extract_tool_name(call)
-        if tname:
-            if repeat_streak["name"] == tname:
-                if tname in REPEAT_GUARDED_TOOLS and repeat_max > 0 and repeat_streak["n"] >= repeat_max:
-                    extra_tip = "boss 战里用 tb_wait types=boss_end 一次等到打完。" if tname == "tb_wait" else ""
-                    return HookResult(
-                        allow=False,
-                        message=(
-                            f"{tname} 已经连着调了 {repeat_streak['n']} 次（换参数也算同一个），这次不执行。"
-                            f"先换一个不同的动作：tb_grid 看周围、tb_nav 换位置、tb_call path=/chat 在游戏里说句话，或者结束这一轮说一句现状；"
-                            f"调过别的工具后 {tname} 就放行。{extra_tip}"
-                        ),
-                    )
-                repeat_streak["n"] += 1
-            else:
-                repeat_streak["name"] = tname
-                repeat_streak["n"] = 1
+        blocked_msg = apply_repeat_guard_pre(repeat_streak, tname, repeat_max)
+        if blocked_msg:
+            return HookResult(allow=False, message=blocked_msg)
         return HookResult(allow=True)
+
+    @hooks.post_tool_call
+    def refund_chat_wait_streak(tool_result: Any) -> None:
+        tname = extract_tool_name(tool_result)
+        has_error = bool(getattr(tool_result, "error", None) or getattr(tool_result, "exception", None))
+        result_text = extract_tool_result_text(getattr(tool_result, "result", None))
+        apply_repeat_guard_post(repeat_streak, tname, result_text, repeat_max, has_error=has_error)
 
     capabilities = CapabilitiesConfig(
         enable_subagents=False,
@@ -670,7 +733,7 @@ async def run_agent(args: argparse.Namespace) -> None:
             persona_file=args.persona_file,
         ),
         "capabilities": capabilities,
-        "hooks": [restrict_file_access],
+        "hooks": [restrict_file_access, refund_chat_wait_streak],
         "mcp_servers": [terrabind_mcp],
         "workspaces": [str(PLAY_DIR)],
         "save_dir": str(save_dir),
@@ -719,6 +782,7 @@ async def run_agent(args: argparse.Namespace) -> None:
             if source == "user":
                 repeat_streak["name"] = ""
                 repeat_streak["n"] = 0
+                repeat_streak["chat_exempt"] = 0
             if overheard_chats:
                 notes = "\n".join(f"- {item}" for item in overheard_chats)
                 overheard_chats.clear()

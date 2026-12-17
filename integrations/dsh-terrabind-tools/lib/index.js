@@ -192,7 +192,7 @@ function sandboxGuard(exec) {
   } catch { /* 守卫自身出错不拦 */ }
   return undefined;
 }
-const repeatStreaks = new Map();   // 会话 id → {name, n}
+const repeatStreaks = new Map();   // 会话 id → {name, n, chatExempt}
 function repeatGuard(exec) {
   try {
     const name = exec && exec.name;
@@ -204,9 +204,22 @@ function repeatGuard(exec) {
         return `${name} 已经连着调了 ${st.n} 次（换参数也算同一个），这次不执行。先换一个不同的动作：tb_grid 看周围、tb_nav 换位置、tb_call path=/chat 在游戏里说句话，或者结束这一轮说一句现状；调过别的工具后 ${name} 就放行。${name === 'tb_wait' ? 'boss 战里用 tb_wait types=boss_end 一次等到打完。' : ''}`;
       }
       st.n++;
-    } else repeatStreaks.set(id, { name, n: 1 });
+    } else repeatStreaks.set(id, { name, n: 1, chatExempt: 0 });
   } catch { /* 守卫自己出错不拦 */ }
   return undefined;
+}
+function exemptChatWait(agentId) {
+  try {
+    if (REPEAT_MAX <= 0) return false;
+    const id = agentId || 'default';
+    const st = repeatStreaks.get(id);
+    if (!st || st.name !== 'tb_wait') return false;
+    const maxExempt = REPEAT_MAX * 3;
+    if ((st.chatExempt || 0) >= maxExempt) return false;
+    st.chatExempt = (st.chatExempt || 0) + 1;
+    if (st.n > 0) st.n--;
+    return true;
+  } catch { return false; }
 }
 
 // 宿主 list() 里每个会话带 running:true 在跑、false 空着。问不到（老版本没有、超时）返回 null，按老办法直接推
@@ -1634,6 +1647,12 @@ ${await whereW()}`);
             collected.push(...list);
             const got = list.find(hit);
             if (got) {
+              const pureChatInterrupt = got.type === 'player_chat'
+                && !want.has('player_chat')
+                && !list.some((e) => e !== got && hit(e) && e.type !== 'player_chat');
+              const chatNote = pureChatInterrupt
+                ? (exemptChatWait(agentId) ? '（被公屏聊天打断，本次不计入连等次数）\n' : '（被公屏聊天打断）\n')
+                : '';
               const early = want.size && STEER_TYPES.has(got.type) && !want.has(got.type) ? '**等的那个还没到，先被这件事打断了：**\n' : '';
               // 自己发的任务结束了:第一行就说清是哪件、结果怎样(做完了就接着做下一步,别再原地等)
               const gd = got.data || {};
@@ -1642,7 +1661,7 @@ ${await whereW()}`);
                 : got._pend && got.type === 'nav_done'
                   ? `**你发的导航结束了：${gd.done ? '到了' : `没到（${gd.result || gd.reason || '?'}）`}**\n` : '';
               const bossDone = bossEnd && got.type === 'boss_fight_end' ? '**这场 boss 战结束了**\n' : '';
-              return TEXT(`${bossHead()}${bossDone}${own}${early}${evText()}\n${await whereW()}`);
+              return TEXT(`${bossHead()}${bossDone}${own}${early}${chatNote}${evText()}\n${await whereW()}`);
             }
             // 寻路规划这类重活一帧能卡 1~4 秒,主线程停一会儿不等于暂停,误报「游戏没在跑」会让模型白白停下。
             // 要主线程停 ≥5 秒,并且隔 1.5 秒再问一次还停着,才算真暂停
