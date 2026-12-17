@@ -2,6 +2,7 @@ bin/
 obj/
 *.user
 .vs/
+.vscode/
 .idea/
 *.DS_Store
 .claude/
@@ -17,3 +18,6 @@ PROJECT_STATE.md
 # 离线工程分开输出的目录(-p:BaseOutputPath=bin_xx/ -p:BaseIntermediateOutputPath=obj_xx/)
 bin_*/
 obj_*/
+
+# 独立游玩工作区（供 Antigravity APP / DSH 游玩隔离源码）
+play/
