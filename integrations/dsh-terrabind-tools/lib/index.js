@@ -340,7 +340,7 @@ const URGENT_TYPES = new Set(['died', 'respawned', 'boss_spawned', 'boss_gone', 
   // 和模组 EventBus.Urgent 对齐:期间事件字数超了也先留这些
   'hunt_stuck', 'bound_npc_seen', 'hellevator_wait_water',
   'teammate_bag_full', 'trade_bag_full', 'sleep_woken',
-  'wof_platform']);
+  'wof_platform', 'coins_high']);
 const COMBAT_KIND = { start: '开打', end: '收手', dodge_on: '走位', dodge_off: '走位放手', target: '换目标', nav_pause: '让路', recall: '回城' };
 const EVENTS_BUDGET = 2000;          // 一段期间事件最多这么多字
 const KEY_ROOM_MIN = 700;            // 噪音行再多也给关键事件留这么多
@@ -709,6 +709,7 @@ function fmtEvent(e, inside = null) {
     case 'npc_moved_in': return `${t} NPC 入住：${d.name}`;
     case 'inventory_low': return `${t} 背包只剩 ${d.free} 格`;
     case 'inventory_full': return `${t} 背包满了`;
+    case 'coins_high': return `${t} 身上钱较多（${d.pocket || '?'}，达到${d.stage || ''}大额线 ${d.threshold || '?'}）${d.hint ? `：${d.hint}` : ''}`;
     case 'picked_up': return `${t} 捡到 ${itemsText(d.items)}`;
     case 'dusk_soon': return `${t} 快天黑了（约 ${d.seconds_real} 秒）${d.surface ? '，人在地表' : ''}`;
     case 'hp_low': return `${t} 血低于 35%：${d.hp}/${d.max_hp}`;

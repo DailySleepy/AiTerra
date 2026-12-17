@@ -5,6 +5,7 @@ using System.Text;
 using Microsoft.Xna.Framework;
 using Terraria;
 using Terraria.Audio;
+using Terraria.DataStructures;
 using Terraria.ID;
 using Terraria.ModLoader;
 
@@ -31,7 +32,7 @@ namespace AiTerra
 		// 这段时间里一格一格地存/取,东西少就开满 5 秒再关,东西多就摊开、10 秒内做完
 		const int MinOpenTicks = 60 * 5, MaxOpenTicks = 60 * 10, MinStepTicks = 6, MaxStepTicks = 30;
 
-		enum Ph { Idle, WaitIdle, Opening, Working, Done }
+		enum Ph { Idle, WaitIdle, Spawning, Opening, Working, Done }
 		static Ph _ph = Ph.Idle;
 		static string _op = "", _want = "", _keep = "";
 		static int _count, _ticks, _openTicks, _stepTicks, _step;
@@ -40,6 +41,9 @@ namespace AiTerra
 		static string _workWhy = "";
 		static Projectile _pet;
 		static bool _modded;
+		static bool _tileMode;
+		static int _tileX, _tileY;
+		const int SpawnWaitTicks = 8;
 
 		public static string Last = "";
 		public static string Outcome = "idle";
@@ -47,7 +51,7 @@ namespace AiTerra
 		public static int LastMoved;
 		// withdraw 放进了背包哪几格
 		public static readonly List<int> LastSlots = new();
-		public static bool IsRunning => _ph is Ph.WaitIdle or Ph.Opening or Ph.Working;
+		public static bool IsRunning => _ph is Ph.WaitIdle or Ph.Spawning or Ph.Opening or Ph.Working;
 		// 这一趟是 agent 发的(/pet_bank),TaskWatcher 只报这种(自动存钱、腾格子这类自己用的不推 task_done)
 		public static bool ByAgent;
 
@@ -66,30 +70,92 @@ namespace AiTerra
 		}
 
 		// 身边能打开存钱罐的宠物。modded = 是 deepseek 模组那种要抱起来的
-		public static Projectile FindPet(Player p, out bool modded) => FindPet(p, out modded, NearPx);
+		public static Projectile FindPet(Player p, out bool modded) => FindPet(p, out modded, NearPx, allowOthersVanilla: true);
 
-		// 召唤着能存东西的宠物,不管多远(刚用完魔镜,宠物还在原地,过几帧才瞬移跟上)
-		public static bool HasPet(Player p) => FindPet(p, out _, float.MaxValue) != null;
+		// 召唤着能存东西的宠物,不管多远(刚用完魔镜,宠物还在原地,过几帧才瞬移跟上)。只算自己的宠物
+		public static bool HasPet(Player p) => FindPet(p, out _, float.MaxValue, allowOthersVanilla: false) != null;
 
-		static Projectile FindPet(Player p, out bool modded, float maxPx)
+		static Projectile FindPet(Player p, out bool modded, float maxPx, bool allowOthersVanilla)
 		{
 			modded = false;
 			Projectile best = null;
+			bool bestMine = false;
 			float bestD = float.MaxValue;
 			for (int i = 0; i < Main.maxProjectiles; i++)
 			{
 				var pr = Main.projectile[i];
-				if (pr == null || !pr.active || pr.owner != p.whoAmI) continue;
+				if (pr == null || !pr.active) continue;
+				bool mine = pr.owner == p.whoAmI;
 				bool vanilla = pr.TryGetContainerIndex(out int idx) && idx == -2;
-				bool ds = !vanilla && IsDeepSeekPet(pr);
+				bool ds = !vanilla && mine && IsDeepSeekPet(pr);
 				if (!vanilla && !ds) continue;
+				if (vanilla && !mine && !allowOthersVanilla) continue;
+				// 原版飞猪/切斯特打开后由 Player.HandleBeingInChestRange 判定交互距离,超出原版交互范围会下一帧立刻被关掉
+				if (vanilla && maxPx < float.MaxValue
+					&& !p.IsInTileInteractionRange((int)(pr.Center.X / 16f), (int)(pr.Center.Y / 16f), TileReachCheckSettings.Simple))
+					continue;
 				float d = Vector2.Distance(p.Center, pr.Center);
-				if (d < bestD) { bestD = d; best = pr; modded = ds; }
+				if (d > maxPx) continue;
+				// 优先用自己的宠物,同等归属取最近的
+				if (best == null || (mine && !bestMine) || (mine == bestMine && d < bestD))
+				{
+					best = pr; bestMine = mine; bestD = d; modded = ds;
+				}
 			}
-			return best != null && bestD <= maxPx ? best : null;
+			return best;
 		}
 
 		public static Projectile FindPet(Player p) => FindPet(p, out _);
+
+		// 背包 0~49 格里是否有飞猪存钱罐(钱币槽 MoneyTrough)
+		public static Item FindMoneyTrough(Player p)
+		{
+			if (p?.inventory == null) return null;
+			for (int i = 0; i < InvEnd && i < p.inventory.Length; i++)
+			{
+				var it = p.inventory[i];
+				if (it != null && !it.IsAir && it.type == ItemID.MoneyTrough) return it;
+			}
+			return null;
+		}
+
+		public static bool HasMoneyTrough(Player p) => FindMoneyTrough(p) != null;
+
+		// 检查以 (cx, cy) 为中心、rx*ry 范围内是否存在已放置的小猪存钱罐家具(TileID.PiggyBank),返回最近的一格
+		public static bool FindPiggyBankAround(int cx, int cy, int rx, int ry, out int tx, out int ty)
+		{
+			tx = -1; ty = -1;
+			int bestD2 = int.MaxValue;
+			int minX = System.Math.Max(1, cx - rx), maxX = System.Math.Min(Main.maxTilesX - 2, cx + rx);
+			int minY = System.Math.Max(1, cy - ry), maxY = System.Math.Min(Main.maxTilesY - 2, cy + ry);
+			bool mp = Main.netMode == NetmodeID.MultiplayerClient;
+			for (int x = minX; x <= maxX; x++)
+			{
+				for (int y = minY; y <= maxY; y++)
+				{
+					if (mp && !Main.sectionManager.SectionLoaded(Netplay.GetSectionX(x), Netplay.GetSectionY(y))) continue;
+					var t = Main.tile[x, y];
+					if (!t.HasTile || t.TileType != TileID.PiggyBank) continue;
+					int dx = x - cx, dy = y - cy;
+					int d2 = dx * dx + dy * dy;
+					if (d2 < bestD2) { bestD2 = d2; tx = x; ty = y; }
+				}
+			}
+			return tx >= 0;
+		}
+
+		// 玩家交互范围内是否有放置的小猪存钱罐家具
+		public static bool FindNearbyPiggyBank(Player p, out int tx, out int ty)
+		{
+			tx = -1; ty = -1;
+			if (p == null || !p.active) return false;
+			int px = (int)(p.Center.X / 16f), py = (int)(p.Center.Y / 16f);
+			return FindPiggyBankAround(px, py, Player.tileRangeX, Player.tileRangeY, out tx, out ty);
+		}
+
+		// 存钱罐是否能放下身上至少一格金币/铂金币
+		public static bool CanFitCoins(Player p) =>
+			p != null && p.active && InvSlotsOf(p, Coins).Any(sl => Fits(p, p.inventory[sl]));
 
 		// deepseek 模组的 DeepSeekPet(以及继承它的橙色那只)。不引用那个模组,按类型名认
 		internal static bool IsDeepSeekPet(Projectile pr)
@@ -152,7 +218,8 @@ namespace AiTerra
 		// 开始一次存/取/打开。原版宠物当场做完;deepseek 的要等它抱起来、存钱罐打开,见 Tick
 		// onlySlot >= 0:deposit 只存背包这一格(11-18 背包满捡不起 boss 宝藏袋,BossLoot 腾一格用)
 		// slots(11-21):deposit 只存背包这几格(BagRoom 用)
-		public static bool Start(string op, string want, int count, string keep, out string why, int onlyType = 0, int onlySlot = -1, IEnumerable<int> slots = null, bool agent = false)
+		// allowSpawnTrough:身边没召出宠物但背包有钱币槽(MoneyTrough)时,自动在身前放出飞猪再打开
+		public static bool Start(string op, string want, int count, string keep, out string why, int onlyType = 0, int onlySlot = -1, IEnumerable<int> slots = null, bool agent = false, bool allowSpawnTrough = true)
 		{
 			why = "";
 			if (!IsRunning) ByAgent = agent;
@@ -161,7 +228,8 @@ namespace AiTerra
 			if (IsRunning) { why = "busy"; return false; }
 			if (op is not ("open" or "deposit" or "withdraw")) { why = "bad_op"; return false; }
 			_pet = FindPet(p, out _modded);
-			if (_pet == null) { why = "no_storage_pet"; Outcome = "failed"; Reason = why; return false; }
+			Item trough = _pet == null && allowSpawnTrough ? FindMoneyTrough(p) : null;
+			if (_pet == null && trough == null) { why = "no_storage_pet"; Outcome = "failed"; Reason = why; return false; }
 			_onlySlots.Clear();
 			if (op == "deposit")
 			{
@@ -194,10 +262,29 @@ namespace AiTerra
 				Outcome = "failed"; Reason = why; return false;
 			}
 			_op = op; _want = want ?? ""; _keep = keep ?? ""; _count = count; _ticks = 0; _onlyType = onlyType; _pickTries = 0;
+			_tileMode = false;
 			LastSlots.Clear(); LastMoved = 0;
 			Outcome = "running"; Reason = "";
 			// 背包原来开没开先记下:deepseek 的宠物存钱罐由它自己开背包,不经过下面的 Open
 			InventoryUi.Hold();
+			if (_pet == null && trough != null)
+			{
+				if (p.chest != -1) { p.chest = -1; InventoryUi.Close(); }
+				// 清掉留在远处的旧飞猪弹幕,再在身前召一只新的(和玩家手动再点钱币槽一致)
+				for (int i = 0; i < Main.maxProjectiles; i++)
+				{
+					var old = Main.projectile[i];
+					if (old != null && old.active && old.owner == p.whoAmI && old.type == ProjectileID.FlyingPiggyBank) old.Kill();
+				}
+				int idx = Projectile.NewProjectile(p.GetSource_ItemUse(trough), p.Center + new Vector2(p.direction * 20f, -16f), Vector2.Zero, ProjectileID.FlyingPiggyBank, 0, 0f, p.whoAmI);
+				_pet = idx >= 0 && idx < Main.maxProjectiles ? Main.projectile[idx] : null;
+				if (_pet == null || !_pet.active) { why = "spawn_trough_failed"; Outcome = "failed"; Reason = why; return false; }
+				_modded = false;
+				SoundEngine.PlaySound(SoundID.Item59, p.Center);
+				_ph = Ph.Spawning;
+				DiagLog.Write($"[petbank] 自动召唤飞猪存钱罐(钱币槽),准备{_op}");
+				return true;
+			}
 			if (p.chest == -2 && ReferenceEquals(TrackedPet(p), _pet)) { BeginWork(p); return true; }
 			if (p.chest != -1) { p.chest = -1; InventoryUi.Close(); }
 			if (!_modded)
@@ -209,6 +296,48 @@ namespace AiTerra
 			// 小鲸鱼还被抱着/在放下:这时候点它是"放下",得等它落地(ai[2] 是抱的帧数,0 = 没抱)
 			if (_pet.ai[2] != 0f) { _ph = Ph.WaitIdle; DiagLog.Write("[petbank] 小鲸鱼还没落地,等它落地再抱"); return true; }
 			return Pick(p, out why);
+		}
+
+		// 直接打开交互范围内放置的小猪存钱罐家具(TileID.PiggyBank),复用现有的逐格存入流程
+		public static bool StartTile(int tx, int ty, out string why, int onlyType = Coins)
+		{
+			why = "";
+			var p = Main.LocalPlayer;
+			if (p == null || !p.active || p.dead) { why = "no_player"; return false; }
+			if (IsRunning) { why = "busy"; return false; }
+			if (!Predicates.InBounds(tx, ty) || !Main.tile[tx, ty].HasTile || Main.tile[tx, ty].TileType != TileID.PiggyBank)
+			{
+				why = "no_piggy_tile"; Outcome = "failed"; Reason = why; return false;
+			}
+			int px = (int)(p.Center.X / 16f), py = (int)(p.Center.Y / 16f);
+			if (System.Math.Abs(tx - px) > Player.tileRangeX || System.Math.Abs(ty - py) > Player.tileRangeY)
+			{
+				why = "piggy_too_far"; Outcome = "failed"; Reason = why; return false;
+			}
+			var cand = InvSlotsOf(p, onlyType).ToList();
+			if (cand.Count == 0) { why = "nothing_to_store"; Outcome = "failed"; Reason = why; return false; }
+			if (!cand.Any(sl => Fits(p, p.inventory[sl])))
+			{
+				why = "pet_full"; Outcome = "failed"; Reason = why; return false;
+			}
+			ByAgent = false;
+			_onlySlots.Clear();
+			_op = "deposit"; _want = ""; _keep = ""; _count = 0; _ticks = 0; _onlyType = onlyType; _pickTries = 0;
+			_pet = null; _modded = false; _tileMode = true; _tileX = tx; _tileY = ty;
+			LastSlots.Clear(); LastMoved = 0;
+			Outcome = "running"; Reason = "";
+			InventoryUi.Hold();
+			if (p.chest != -1) { p.chest = -1; InventoryUi.Close(); }
+			p.SetTalkNPC(-1);
+			Main.SetNPCShopIndex(0);
+			p.OpenChest(tx, ty, -2);
+			p.piggyBankProjTracker.Clear();
+			InventoryUi.Open();
+			SoundEngine.PlaySound(SoundID.MenuOpen);
+			Recipe.FindRecipes();
+			if (p.chest != -2) { _tileMode = false; why = "open_tile_failed"; Outcome = "failed"; Reason = why; return false; }
+			BeginWork(p);
+			return true;
 		}
 
 		// 【自动战斗挥武器时抱不起来】(11-13 联机直播:家门口打史莱姆,withdraw 报"手上在挥东西,抱不起来"/"存钱罐没打开",
@@ -238,7 +367,15 @@ namespace AiTerra
 			if (!IsRunning) return;
 			var p = Main.LocalPlayer;
 			if (p == null || !p.active || p.dead) { Finish("failed", "player_dead"); return; }
-			if (!_pet.active) { Finish("failed", "宠物没了"); return; }
+			if (!_tileMode && (_pet == null || !_pet.active)) { Finish("failed", "宠物没了"); return; }
+			if (_tileMode && (!Predicates.InBounds(_tileX, _tileY) || !Main.tile[_tileX, _tileY].HasTile || Main.tile[_tileX, _tileY].TileType != TileID.PiggyBank)) { Finish("failed", "小猪存钱罐没了"); return; }
+			if (_ph == Ph.Spawning)
+			{
+				if (++_ticks < SpawnWaitTicks) return;
+				OpenVanilla(p, _pet);
+				BeginWork(p);
+				return;
+			}
 			if (_ph == Ph.WaitIdle)
 			{
 				if (p.chest == -2 && ReferenceEquals(TrackedPet(p), _pet)) { BeginWork(p); return; }
@@ -393,7 +530,7 @@ namespace AiTerra
 
 		static void EndWork(Player p, string why)
 		{
-			string verb = _op == "deposit" ? "存进宠物" : "从宠物取出";
+			string verb = _op == "deposit" ? (_tileMode ? "存进小猪存钱罐" : "存进宠物") : "从宠物取出";
 			Last = $"{verb} {LastMoved}{(_op == "deposit" ? " 格" : " 个")}:" + string.Join("、", _names.Select(kv => $"{kv.Key}x{kv.Value}")) + $"(开了 {_openTicks / 60f:0.#} 秒)";
 			if (LastMoved == 0 && why.Length == 0)
 				why = _op == "deposit" ? (FreeSlots(p) == 0 ? "pet_full" : "nothing_to_store") : string.IsNullOrWhiteSpace(_want) ? "pet_empty" : "not_in_pet";
@@ -424,7 +561,7 @@ namespace AiTerra
 
 		static void Finish(string outcome, string reason)
 		{
-			Outcome = outcome; Reason = reason; _ph = Ph.Done;
+			Outcome = outcome; Reason = reason; _ph = Ph.Done; _tileMode = false;
 			DiagLog.Write($"[petbank] {_op} {outcome} {reason} {Last}");
 		}
 

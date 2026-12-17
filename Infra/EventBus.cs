@@ -172,6 +172,8 @@ namespace AiTerra
 			"boss_spawned", "boss_gone", "boss_defeated", "boss_fight_end", "boss_loot_dropped",
 			// 11-18 联机第四天:背包满捡不起宝藏袋(BossLoot.RoomForBag)
 			"inventory_full_boss_bag",
+			// 无便携宠物时身上金币达到分阶段大额线(AutoCoinBank)
+			"coins_high",
 			"died", "respawned", "teammate_died", "player_chat",
 			// 11-24:床边重生点失效(SpawnWatch)
 			"spawn_invalid",

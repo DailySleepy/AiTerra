@@ -590,10 +590,11 @@ namespace AiTerra
                                 if (!PetBank.Start(op, item, count, keep, out why, agent: true)) return Day2Http.Fail(why, 409);
                                 break;
                             case "close": PetBank.Close(p); break;
-                            // 身上超过多少就自动存钱:{"op":"auto_coins","on":true,"gold":10},不带 on/gold 只看状态
+                            // 身上超过多少就自动存钱:{"op":"auto_coins","on":true,"gold":10,"large_gold":30},不带 on/gold 只看状态
                             case "auto_coins":
                                 if (obj.TryGetProperty("on", out var onv) && onv.ValueKind is JsonValueKind.True or JsonValueKind.False) AutoCoinBank.Enabled = onv.GetBoolean();
                                 if (Number(obj, "gold") is long g && g > 0) AutoCoinBank.ThresholdCopper = g * 10000;
+                                if (Number(obj, "large_gold") is long lg && lg > 0) AutoCoinBank.LargeThresholdCopper = lg * 10000;
                                 return (200, AutoCoinBank.StatusJson());
                             case "list": break;
                             default: return Day2Http.Fail("bad_op", 400, op);

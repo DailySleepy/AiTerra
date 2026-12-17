@@ -183,6 +183,7 @@ prompt: 读 <工作区>/aitrra-任务清单-<角色名>.md，按第 0 节规则�
 | 症状 | 办法 |
 |---|---|
 | 背包快满 / 满了 | `tb_stash`：默认用魔镜回家，存进家里的箱子；要留的写 `keep`。人已经在箱子旁用 `here=true` |
+| 收到 `coins_high`（身上钱达到大额线） | 身边无存钱罐宠物时，适时调 `tb_stash` 回家存箱并顺带把金币存进家里的小猪存钱罐 |
 | 想把东西全存掉 | `tb_stash all=true`（热键栏、收藏的、虚空袋、钱以外全存） |
 | 找不到东西存在哪 | `tb_stash_chests name=物品名`，再 `tb_stash_take` |
 | 要放制作站 | `tb_call /place_station {"item":"名字"}`，附近已经有会告诉你在哪 |

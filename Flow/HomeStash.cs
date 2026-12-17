@@ -17,8 +17,11 @@ namespace AiTerra
 	// mirror 参数:auto(默认,上面这套)/ on(照旧一律魔镜)/ off(一律寻路)。home_x/home_y(或 home:[x,y])可以直接指定家
 	public static class HomeStash
 	{
-		enum Ph { Idle, Recall, Walk, Stash, Unload, Done }
+		enum Ph { Idle, Recall, Walk, Stash, Unload, BankCoins, Done }
 		static Ph _ph = Ph.Idle;
+		static bool _coinBankTried, _coinDepositing;
+		static int _piggyX = -1, _piggyY = -1;
+		static string _pendingReason = "";
 		static string _keep = "";
 		static bool _all;   // 全存(11-12):不按"留在身上"的规则
 		// 【只存点名的】(11-19 联机第五天 鱼 bug 3:想把快捷栏里的近战武器存回家,/stash 不动快捷栏回 nothing_to_store)。
@@ -39,7 +42,7 @@ namespace AiTerra
 
 		public static string Outcome = "idle";
 		public static string Reason = "";
-		public static bool IsRunning => _ph is Ph.Recall or Ph.Walk or Ph.Stash or Ph.Unload;
+		public static bool IsRunning => _ph is Ph.Recall or Ph.Walk or Ph.Stash or Ph.Unload or Ph.BankCoins;
 		// 12-02 鱼12:StashGuard 409 / /team doing 报阶段用(Recall/Walk/Stash/Unload)
 		public static string PhaseName => _ph.ToString();
 
@@ -75,6 +78,7 @@ namespace AiTerra
 			_sell = sell;
 			if (_only.Length > 0) DiagLog.Write($"[homestash] 只存点名的:{string.Join("|", Stash.SplitKeep(_only))}");
 			_rounds = 0; _fromPet = 0; _storedRounds = 0; _petWait = 0; _walkTries = 0; _travel = ""; _petNote = "";
+			_coinBankTried = false; _coinDepositing = false; _piggyX = -1; _piggyY = -1; _pendingReason = "";
 			Outcome = "running"; Reason = "";
 			if (_keep.Length > 0) DiagLog.Write($"[homestash] keep 名单:{string.Join("|", Stash.SplitKeep(_keep))}");
 
@@ -120,10 +124,37 @@ namespace AiTerra
 		public static void Stop(string why = "外部叫停")
 		{
 			if (!IsRunning) return;
-			if (_ph == Ph.Walk) RecedingNav.Stop();
+			if (_ph is Ph.Walk or Ph.BankCoins) RecedingNav.Stop();
 			Recall.Stop(why); Stash.Stop(why);
 			Stash.ForceSlots.Clear();
 			Finish("stopped", why);
+		}
+
+		// 到家存箱收尾前:若身上有金币/铂金币、且家里有小猪存钱罐家具,顺路走过去存进去(不影响原本存箱结果)
+		static bool TryBankCoinsAtHome(Player p, string doneReason)
+		{
+			if (_coinBankTried || _only.Length > 0 || !AutoCoinBank.Enabled || !AtHome(p)) return false;
+			if (!PetBank.CanFitCoins(p)) return false;
+			if (!PetBank.FindPiggyBankAround(_homeX, _homeY, TownCols, TownRows, out int tx, out int ty)) return false;
+			_coinBankTried = true;
+			_piggyX = tx; _piggyY = ty; _pendingReason = doneReason ?? ""; _coinDepositing = false;
+			int px = (int)(p.Center.X / 16f), py = (int)(p.Center.Y / 16f);
+			if (System.Math.Abs(tx - px) <= Player.tileRangeX && System.Math.Abs(ty - py) <= Player.tileRangeY)
+			{
+				if (PetBank.StartTile(tx, ty, out string why, PetBank.Coins))
+				{
+					_coinDepositing = true;
+					_ph = Ph.BankCoins;
+					DiagLog.Write($"[homestash] 顺带把身上金币存进家里小猪存钱罐 ({tx},{ty})");
+					return true;
+				}
+				DiagLog.Write($"[homestash] 顺带存钱没打开小猪存钱罐:{why}");
+				return false;
+			}
+			RecedingNav.Start(tx, ty, RecedingNav.Mode.Near, resumable: true);
+			_ph = Ph.BankCoins;
+			DiagLog.Write($"[homestash] 存箱收尾,顺路走到家里小猪存钱罐 ({tx},{ty}) 存钱");
+			return true;
 		}
 
 		static void Finish(string outcome, string reason)
@@ -274,6 +305,37 @@ namespace AiTerra
 				}
 				return;
 			}
+			if (_ph == Ph.BankCoins)
+			{
+				if (_coinDepositing)
+				{
+					if (PetBank.IsRunning) return;
+					DiagLog.Write($"[homestash] 顺带存钱结束:{PetBank.Outcome} {PetBank.Last} {PetBank.Reason}".Trim());
+					Finish("done", _pendingReason);
+					return;
+				}
+				if (RecedingNav.Active)
+				{
+					if (RecedingNav.RequestedWx != _piggyX || RecedingNav.RequestedWy != _piggyY)
+					{
+						Finish("done", _pendingReason);
+						return;
+					}
+					int px = (int)(p.Center.X / 16f), py = (int)(p.Center.Y / 16f);
+					if (System.Math.Abs(_piggyX - px) <= Player.tileRangeX && System.Math.Abs(_piggyY - py) <= Player.tileRangeY)
+					{
+						RecedingNav.Stop();
+						if (PetBank.StartTile(_piggyX, _piggyY, out string cw, PetBank.Coins)) { _coinDepositing = true; return; }
+						DiagLog.Write($"[homestash] 走到小猪存钱罐旁但没存成:{cw}");
+						Finish("done", _pendingReason);
+					}
+					return;
+				}
+				if (PetBank.StartTile(_piggyX, _piggyY, out string w2, PetBank.Coins)) { _coinDepositing = true; return; }
+				DiagLog.Write($"[homestash] 走近小猪存钱罐失败或超出交互距离:{w2}");
+				Finish("done", _pendingReason);
+				return;
+			}
 			if (_ph == Ph.Unload)
 			{
 				// 等宠物那边取完(小鲸鱼要先抱起来、存钱罐开了才取)
@@ -290,7 +352,12 @@ namespace AiTerra
 			// 11-19:魂、钥匙、boss 召唤物从宠物取出来也留身上(克 bug 9),见 Stash.StaysOnBody
 			var keepList = Stash.SplitKeep(_keep);
 			Stash.ForceSlots.RemoveWhere(s => p.inventory[s] == null || p.inventory[s].IsAir || Stash.StaysOnBody(p, p.inventory[s], keepList) || Stash.WeaponStays(p, s));
-			if (Stash.ForceSlots.Count > 0) { Finish("done", $"家里的箱子放不下了,从宠物取出的还有 {Stash.ForceSlots.Count} 格在背包里,要多放箱子。{Stash.Reason}"); return; }
+			if (Stash.ForceSlots.Count > 0)
+			{
+				string r = $"家里的箱子放不下了,从宠物取出的还有 {Stash.ForceSlots.Count} 格在背包里,要多放箱子。{Stash.Reason}";
+				if (!TryBankCoinsAtHome(p, r)) Finish("done", r);
+				return;
+			}
 			Stash.ForceSlots.Clear();
 			// 点名只存几样:存完就收工,宠物里的不动
 			if (_only.Length > 0)
@@ -299,25 +366,31 @@ namespace AiTerra
 				else Finish("failed", $"存箱子:{Stash.Outcome} {Stash.Reason}".TrimEnd());
 				return;
 			}
-			if (PetBank.ItemCount(p) == 0) { Finish("done", ""); return; }
+			if (PetBank.ItemCount(p) == 0) { if (!TryBankCoinsAtHome(p, "")) Finish("done", ""); return; }
 			if (PetBank.FindPet(p) == null)
 			{
 				// 刚回城宠物还在原地,等它瞬移跟过来
 				if (PetBank.HasPet(p) && ++_petWait <= PetWaitTicks) return;
-				Finish("done", PetBank.HasPet(p) ? "宠物一直没跟过来,宠物里的东西没取" : "没带宠物,宠物里的东西没取");
+				string r = PetBank.HasPet(p) ? "宠物一直没跟过来,宠物里的东西没取" : "没带宠物,宠物里的东西没取";
+				if (!TryBankCoinsAtHome(p, r)) Finish("done", r);
 				return;
 			}
 			_petWait = 0;
-			if (++_rounds > MaxRounds) { Finish("done", $"取了 {MaxRounds} 轮还没取完"); return; }
+			if (++_rounds > MaxRounds) { string r = $"取了 {MaxRounds} 轮还没取完"; if (!TryBankCoinsAtHome(p, r)) Finish("done", r); return; }
 			// 11-28 克6:骑着坐骑时小鲸鱼一抱就放下,先下坐骑(站地上/离地不高才下)
 			if (p.mount.Active && OpenBags.TryDismount(p, out string dn)) DiagLog.Write("[homestash] " + dn);
 			// 【先估家里箱子放不放得下】(11-28 单人实测返工:家里 17 个箱子全满,还从宠物倒出 69 件,存不进去全留在背包里)。
 			// 按箱子剩的空格挑要取的种类(一种占宠物几格就算几格),放不下的那几种留在宠物里,结果里说清楚
 			var plan = PlanWithdraw(p, keepList, out string planNote);
 			if (planNote.Length > 0) _petNote = planNote;
-			if (plan == null) { Finish("done", planNote); return; }
+			if (plan == null) { if (!TryBankCoinsAtHome(p, planNote)) Finish("done", planNote); return; }
 			string want = plan.Count == 0 ? "" : string.Join(",", plan);
-			if (!PetBank.Start("withdraw", want, 0, "", out string why)) { Finish("done", "宠物里的东西取不出来:" + why + (planNote.Length > 0 ? ";" + planNote : "")); return; }
+			if (!PetBank.Start("withdraw", want, 0, "", out string why))
+			{
+				string r = "宠物里的东西取不出来:" + why + (planNote.Length > 0 ? ";" + planNote : "");
+				if (!TryBankCoinsAtHome(p, r)) Finish("done", r);
+				return;
+			}
 			_ph = Ph.Unload;
 		}
 
