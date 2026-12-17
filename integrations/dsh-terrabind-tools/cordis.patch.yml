@@ -9,6 +9,10 @@
 #   humanNames: ''       真人玩家角色名（正则，例如 '^(Alice|Bob)$'）。写了的话 boss 战等待只被这些人说话打断；
 #                        不写时任何人在游戏里说话都会打断。也可以设 TB_HUMAN_NAMES。
 #   repeatMax: 3         只读/等待类工具连着调几次后拒绝（0 = 不限）。
+#   sandbox: false       开启文件读写沙箱（仅允许读写任务清单与参考文档，禁止翻源码/日志）。也可设 AITERRA_SANDBOX=1。
+#   persona: ''          可选角色人设文本，注入系统提示词最前。
+#   personaFile: ''      可选角色人设文件路径（也可设 AITERRA_PERSONA_FILE）。
+#   expectedName: ''     预期登录的角色名（多开防连错端口校验，也可设 AITERRA_EXPECTED_NAME）。
 #   mpScript: ''         一键联机脚本 start-mp.ps1 的完整路径。插件放在 AiTerra 仓库里时自动找到，不用写。
 #   mpRoot: ''           联机存档总目录，默认 文档\My Games\Terraria\AiTerra-MP。
 - insert:

@@ -8,7 +8,7 @@
 // 模型只调这些工具，不直接碰 HTTP。
 import crypto from 'node:crypto';
 import { spawn } from 'node:child_process';
-import { existsSync, readFileSync } from 'node:fs';
+import { existsSync, mkdirSync, readFileSync, writeFileSync } from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
@@ -159,7 +159,39 @@ function onInbox(agentId, payload) {
 // 连着十来次 tb_wait 之后输出容易退化（每轮只回一个字）。这里用 ctx.tools.guard 看所有工具调用：
 // 只读/等待类工具连着调 REPEAT_MAX 次后，下一次直接拒，换参数也算同一个；中间调过任何别的工具、或用户发了新消息，就清零
 const REPEAT_GUARDED = new Set(['tb_wait', 'tb_grid', 'tb_observe', 'tb_events', 'tb_nav_status', 'tb_situation', 'tb_loadout', 'tb_combat_log', 'tb_watch']);
-let REPEAT_MAX = Number(process.env.TB_REPEAT_MAX) || 3;
+const _envRepeatMax = process.env.TB_REPEAT_MAX;
+let REPEAT_MAX = (_envRepeatMax !== undefined && _envRepeatMax !== '' && Number.isFinite(Number(_envRepeatMax)))
+  ? Number(_envRepeatMax)
+  : 3;
+let EXPECTED_NAME = (process.env.AITERRA_EXPECTED_NAME || '').trim();
+const SANDBOX_WRITE_TOOLS = new Set(['write_file', 'edit_file', 'create_file', 'file_write', 'file_edit', 'replace_file_content', 'multi_replace_file_content']);
+const SANDBOX_READ_TOOLS = new Set(['read_file', 'view_file', 'file_read']);
+const SANDBOX_ALLOWED_DOCS = new Set(['capabilities.md', 'skill.md', 'manual.md']);
+const SANDBOX_CHECKLIST_RE = /^(?:aitr?ra|aiterra)-.+\.md$/i;
+
+function sandboxGuard(exec) {
+  try {
+    const name = exec && exec.name;
+    if (!name || (!SANDBOX_WRITE_TOOLS.has(name) && !SANDBOX_READ_TOOLS.has(name))) return undefined;
+    const args = (exec && (exec.args || exec.arguments || exec.input)) || {};
+    const rawPath = String(args.file_path || args.path || args.Path || args.TargetFile || '').trim();
+    if (!rawPath) return undefined;
+    const norm = rawPath.replace(/\\/g, '/').toLowerCase();
+    const fname = path.basename(rawPath);
+    const inSessions = norm.includes('/sessions/') || norm.endsWith('.log.md');
+    if (SANDBOX_WRITE_TOOLS.has(name)) {
+      if (!inSessions && SANDBOX_CHECKLIST_RE.test(fname)) return undefined;
+      return `安全策略拒绝修改非清单文件：${rawPath}（仅允许创建/编辑 aitrra-*.md 或 aiterra-*.md）。`;
+    }
+    if (SANDBOX_READ_TOOLS.has(name)) {
+      if (!inSessions && (SANDBOX_CHECKLIST_RE.test(fname) || SANDBOX_ALLOWED_DOCS.has(fname.toLowerCase()) || (norm.includes('/mcp/') && (norm.endsWith('.json') || norm.endsWith('.md'))))) {
+        return undefined;
+      }
+      return `安全策略拒绝读取项目源码或日志文件：${rawPath}（仅允许读取任务清单、CAPABILITIES.md/MANUAL.md/SKILL.md 及 MCP schema，请直接使用 tb_* 工具游玩）。`;
+    }
+  } catch { /* 守卫自身出错不拦 */ }
+  return undefined;
+}
 const repeatStreaks = new Map();   // 会话 id → {name, n}
 function repeatGuard(exec) {
   try {
@@ -793,8 +825,10 @@ async function pusher() {
         await whereNow(),
         '（这是游戏事件通知，不是人说的话。按内容决定下一步并直接行动；没什么要做就一句话说明现状。）',
       ].filter(Boolean).join('\n');
+      const payload = { sessionId: ev.sessionId, requestId: crypto.randomUUID(), mode: running === true ? 'steer' : 'queue', content: [{ type: 'text', text }] };
+      if (ev.controller && ev.controller.supportsMeta) payload._events = list;
       await ev.controller.prompt(
-        { sessionId: ev.sessionId, requestId: crypto.randomUUID(), mode: running === true ? 'steer' : 'queue', content: [{ type: 'text', text }] },
+        payload,
         AbortSignal.timeout(10000),
       );
       if (all.next > ev.cursor) ev.cursor = all.next;
@@ -1257,6 +1291,62 @@ async function switchBase(base) {
   lastLoadout = null;
   return probeBase();
 }
+function resolvePlayDir() {
+  try {
+    const here = path.dirname(fileURLToPath(import.meta.url));
+    const repoRoot = path.resolve(here, '..', '..', '..');
+    if (existsSync(path.join(repoRoot, 'AiTerra.csproj')) || existsSync(path.join(repoRoot, 'play'))) {
+      return path.join(repoRoot, 'play');
+    }
+  } catch {}
+  return process.cwd();
+}
+
+function ensurePlayerFilesExist(charName) {
+  const created = [];
+  try {
+    const clean = String(charName || '').trim();
+    if (!clean || clean === '?') return created;
+    const safeName = clean.replace(/[\\/:*?"<>|]/g, '_');
+    const playDir = resolvePlayDir();
+    mkdirSync(playDir, { recursive: true });
+
+    const checklistPath = path.join(playDir, `aitrra-任务清单-${safeName}.md`);
+    if (!existsSync(checklistPath)) {
+      const checklistContent = [
+        `# AiTerra 任务清单（${clean}）`,
+        '',
+        '## 任务列表',
+        '| 顺位 | 任务 | 状态 | 备注/进度 |',
+        '|---|---|---|---|',
+        '| 1 | 盘点当前装备与世界进度，规划下一步目标 | 待办 | 启动自动生成，请按 tb_situation 更新 |',
+        '',
+      ].join('\n');
+      writeFileSync(checklistPath, checklistContent, 'utf8');
+      created.push(checklistPath);
+    }
+
+    const diaryPath = path.join(playDir, `aitrra-日记-${safeName}.md`);
+    if (!existsSync(diaryPath)) {
+      const diaryContent = [
+        `# AiTerra 冒险日记（${clean}）`,
+        '',
+        '## 队友印象 & 口头约定',
+        '- （记录队友性格、习惯与定下的口头约定，随相处自然补充或更新）',
+        '',
+        '## 冒险日记',
+        '- （按日期或事件用第一人称追加记录趣事、惊险瞬间与重要节点；只追加，不删改旧记录）',
+        '',
+      ].join('\n');
+      writeFileSync(diaryPath, diaryContent, 'utf8');
+      created.push(diaryPath);
+    }
+  } catch {
+    // 自动初始化失败不阻断连接
+  }
+  return created;
+}
+
 async function probeBase() {
   try {
     const t = await tb('/team', null, 3000);
@@ -1264,7 +1354,12 @@ async function probeBase() {
     const f = Array.isArray(me.feet) ? me.feet : null;
     const inWorld = f && f[0] > 10 && f[1] > 10;
     const mates = Array.isArray(t && t.teammates) ? t.teammates.length : 0;
-    return `${BASE}：${inWorld ? `连上了，角色「${me.name || '?'}」在 (${f[0]}, ${f[1]})` : '模组在线，但角色还没进世界（在主菜单或正在加入）'}${mates ? `，世界里还有 ${mates} 个队友` : ''}`;
+    const isMismatch = Boolean(inWorld && EXPECTED_NAME && me.name && me.name.toLowerCase() !== EXPECTED_NAME.toLowerCase());
+    const createdFiles = inWorld && !isMismatch ? ensurePlayerFilesExist(me.name) : [];
+    const mismatch = isMismatch
+      ? ` ⚠️ 注意：当前端口角色「${me.name}」与预期「${EXPECTED_NAME}」不一致，请检查端口或用 tb_connect 切换`
+      : '';
+    return `${BASE}：${inWorld ? `连上了，角色「${me.name || '?'}」在 (${f[0]}, ${f[1]})` : '模组在线，但角色还没进世界（在主菜单或正在加入）'}${mates ? `，世界里还有 ${mates} 个队友` : ''}${createdFiles.length ? `；已自动初始化：${createdFiles.join('、')}` : ''}${mismatch}`;
   } catch (e) {
     return `${BASE}：连不上（${String((e && e.message) || e).slice(0, 120)}）。游戏没开、没进世界，或者这个端口不是开了「AI 客户端」的那个窗口`;
   }
@@ -1279,7 +1374,17 @@ export function apply(ctx, config = {}) {
   if (Number.isFinite(Number(config.repeatMax)) && config.repeatMax !== undefined && config.repeatMax !== null) REPEAT_MAX = Number(config.repeatMax);
   if (typeof config.mpScript === 'string' && config.mpScript.trim()) mp.script = config.mpScript.trim();
   if (typeof config.mpRoot === 'string' && config.mpRoot.trim()) mp.root = config.mpRoot.trim();
-  ev.log(`连 ${BASE}${ev.watch ? '，自动推送开' : ''}`);
+  if (typeof config.expectedName === 'string' && config.expectedName.trim()) EXPECTED_NAME = config.expectedName.trim();
+  if (typeof config.defaultSessionId === 'string' && config.defaultSessionId.trim() && !ev.sessionId) ev.sessionId = config.defaultSessionId.trim();
+  const sandboxOn = config.sandbox === true || /^(1|true|on|yes)$/i.test(String(process.env.AITERRA_SANDBOX || ''));
+  const personaParts = [];
+  const pFile = (typeof config.personaFile === 'string' && config.personaFile.trim()) || (process.env.AITERRA_PERSONA_FILE || '').trim();
+  if (pFile) {
+    try { personaParts.push(readFileSync(pFile, 'utf8').trim()); } catch (e) { ev.log(`读不到人设文件 ${pFile}：` + (e && e.message)); }
+  }
+  if (typeof config.persona === 'string' && config.persona.trim()) personaParts.push(config.persona.trim());
+  const personaText = personaParts.filter(Boolean).length ? `## 角色性格与人设\n\n${personaParts.filter(Boolean).join('\n\n')}` : '';
+  ev.log(`连 ${BASE}${ev.watch ? '，自动推送开' : ''}${sandboxOn ? '，沙箱开' : ''}`);
 
   // 会话控制器:有它才能把事件推进收件箱。没有也行,事件照样附在工具结果里、tb_wait 照样能等
   try {
@@ -1300,6 +1405,9 @@ export function apply(ctx, config = {}) {
   try {
     ctx.inject(['agents', 'systemPrompt'], (actx) => {
       const mount = (agent) => {
+        if (personaText) {
+          try { agent.ctx.systemPrompt.section({ name: 'terrablind-persona', order: LOOP_RULES_ORDER - 1, text: personaText }); } catch { /* 已挂过 */ }
+        }
         try {
           agent.ctx.systemPrompt.section({ name: 'terrablind-event-loop', order: LOOP_RULES_ORDER, text: LOOP_RULES });
         } catch { /* 已挂过 */ }
@@ -1323,6 +1431,9 @@ export function apply(ctx, config = {}) {
 
   ctx.inject(['tools'], (tctx) => {
     try { tctx.tools.guard(repeatGuard); } catch (e) { ev.log('重复调用守卫挂不上：' + (e && e.message)); }
+    if (sandboxOn) {
+      try { tctx.tools.guard(sandboxGuard); } catch (e) { ev.log('沙箱守卫挂不上：' + (e && e.message)); }
+    }
     // ---- 事件循环三件:等、看、开关 ----
     // 等点名的宏任务时,隔一阵读一次它的 /<任务>_status:超时返回带一行进度(心跳),
     // 两次心跳数字没动就说可能卡了;状态接口说已经结束、却没收到 task_done(事件被挤掉)就直接返回。
@@ -3126,3 +3237,5 @@ ${await whereNow()}`);
     }));
   });
 }
+
+export { WAKE_ALWAYS, STEER_TYPES, RESUME_WAKE_MS, LOOP_RULES, REPEAT_GUARDED, fmtEvents, fmtEvent };
