@@ -98,6 +98,11 @@ async function main() {
   }
 
   let failStreak = 0;
+  const overheard = [];
+  const isOtherMention = typeof upstream.isOtherMentionChat === 'function'
+    ? (e) => upstream.isOtherMentionChat(e, { myName: opts.name })
+    : () => false;
+
   while (Date.now() < deadline) {
     const remain = deadline - Date.now();
     const waitMs = Math.min(25000, Math.max(1000, remain));
@@ -110,22 +115,35 @@ async function main() {
         if (typeof e.seq === 'number' && e.seq > cursor) cursor = e.seq;
       }
 
-      const hits = list.filter((e) => {
-        if (!opts.types.has(e.type)) return false;
+      const hits = [];
+      for (const e of list) {
+        if (!opts.types.has(e.type)) continue;
         if (e.type === 'game_resumed') {
-          return ((e.data && e.data.paused_ms) || 0) >= RESUME_WAKE_MS;
+          if (((e.data && e.data.paused_ms) || 0) >= RESUME_WAKE_MS) hits.push(e);
+          continue;
         }
-        if (e.type === 'player_chat' && humanRe) {
-          return humanRe.test(String((e.data && e.data.from) || ''));
+        if (e.type === 'player_chat') {
+          if (isOtherMention(e)) {
+            const d = e.data || {};
+            const t = e.t ? new Date(e.t).toTimeString().slice(0, 8) : '';
+            overheard.push(`· ${t} 队友「${d.from || '?'}」：${String(d.text || '').slice(0, 240)}`);
+            if (overheard.length > 15) overheard.splice(0, overheard.length - 15);
+            continue;
+          }
+          if (humanRe && !humanRe.test(String((e.data && e.data.from) || ''))) continue;
         }
-        return true;
-      });
+        hits.push(e);
+      }
 
       if (hits.length > 0) {
         console.log(`[AiTerra 事件哨兵触发] (${base}) 收到 ${hits.length} 条重要事件：`);
         const formatted = typeof upstream.fmtEvents === 'function' ? upstream.fmtEvents(hits) : '';
         if (formatted) console.log(formatted);
         else for (const h of hits) console.log(JSON.stringify(h));
+        if (overheard.length > 0) {
+          console.log('\n期间公屏旁听（@了别人，供了解队友动态；无需逐条回复）：');
+          for (const line of overheard) console.log(line);
+        }
         process.exit(0);
       }
     } catch (err) {

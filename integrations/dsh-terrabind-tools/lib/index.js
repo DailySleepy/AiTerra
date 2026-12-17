@@ -127,11 +127,83 @@ const ev = {
   navPending: false,  // 模型用 noWait 发出的导航还没结束
   lastPushAt: 0,
   disposed: false,
+  myName: (process.env.AITERRA_EXPECTED_NAME || '').trim(),
+  overheard: [],      // 旁听暂存队列（@了别人的公屏消息，下次自然任务/事件触发时附带读取并清空）
+  overheardSeqs: new Set(),
   log: (m) => { try { console.log('[terrabind-tools] ' + m); } catch {} },
 };
 
+const OVERHEARD_MAX = 15;
+const MENTION_ALL_ALIASES = new Set(['all', '所有人', '大家', '全体']);
+const MENTION_FALLBACK_RE = /(?:^|[^A-Za-z0-9_])[@＠]([^\s@＠:：,，。!！?？]+)/g;
+function parseEnvBool(v) {
+  if (v === undefined || v === null || String(v).trim() === '') return null;
+  const s = String(v).trim().toLowerCase();
+  if (s === '1' || s === 'true' || s === 'yes' || s === 'on') return true;
+  if (s === '0' || s === 'false' || s === 'no' || s === 'off') return false;
+  return null;
+}
+const MENTION_ROUTING_ENV = parseEnvBool(process.env.TB_MENTION_ROUTING);
+
+// 判断一条 player_chat 是否在「点名路由开启」且「仅 @ 了别人（没 @ 自己或全体）」。
+// 优先级：环境变量 TB_MENTION_ROUTING（显式 0/1 覆写）> 模组 ServerConfig 随事件下发的 mention_routing。
+function isOtherMentionChat(e, opts = {}) {
+  if (!e || e.type !== 'player_chat') return false;
+  const d = e.data || {};
+  const routing = opts.forceRouting !== undefined
+    ? Boolean(opts.forceRouting)
+    : (MENTION_ROUTING_ENV !== null ? MENTION_ROUTING_ENV : Boolean(d.mention_routing));
+  if (!routing) return false;
+  if (typeof d.addressed_to_me === 'boolean') return !d.addressed_to_me;
+  // 兜底：兼容未重编的老版模组（无 addressed_to_me 字段时按角色名解析）
+  const myName = String(opts.myName || ev.myName || '').trim().toLowerCase();
+  if (!myName) return false;
+  const text = String(d.text || '');
+  const mentions = [];
+  MENTION_FALLBACK_RE.lastIndex = 0;
+  let m;
+  while ((m = MENTION_FALLBACK_RE.exec(text)) !== null) {
+    if (m[1]) mentions.push(m[1].toLowerCase());
+  }
+  if (!mentions.length) return false;
+  for (const hit of mentions) {
+    if (MENTION_ALL_ALIASES.has(hit) || hit === myName) return false;
+  }
+  return true;
+}
+
+function recordOverheard(e) {
+  if (!e || e.type !== 'player_chat') return;
+  if (typeof e.seq === 'number') {
+    if (ev.overheardSeqs.has(e.seq)) return;
+    ev.overheardSeqs.add(e.seq);
+    if (ev.overheardSeqs.size > 500) {
+      let drop = ev.overheardSeqs.size - 300;
+      for (const k of ev.overheardSeqs) { if (drop-- <= 0) break; ev.overheardSeqs.delete(k); }
+    }
+  }
+  const d = e.data || {};
+  ev.overheard.push({
+    seq: e.seq,
+    t: e.t || Date.now(),
+    from: d.from || '?',
+    text: String(d.text || ''),
+  });
+  if (ev.overheard.length > OVERHEARD_MAX) {
+    ev.overheard.splice(0, ev.overheard.length - OVERHEARD_MAX);
+  }
+}
+
+function consumeOverheardSection() {
+  if (!ev.overheard.length) return '';
+  const items = ev.overheard.splice(0, ev.overheard.length);
+  const lines = items.map((x) => `· ${hhmmss(x.t)} 队友「${x.from}」：${x.text.slice(0, 240)}`);
+  return `期间公屏旁听（@了别人，供了解队友动态；无需逐条回复，有需要或想接梗时可顺口搭一句）：\n${lines.join('\n')}`;
+}
+
 function isWake(e) {
   const d = e.data || {};
+  if (e.type === 'player_chat' && isOtherMentionChat(e)) return false;
   if (e.type === 'task_done') return ev.pending.has(d.task);
   // 宏任务里的每段寻路（annotate 判成 inner）不算模型自己发的那趟导航
   if (e.type === 'nav_done') return ev.navPending && e._kind !== 'inner';
@@ -290,6 +362,7 @@ function resetEventState() {
   ev.pending.clear(); ev.pendingAt.clear();
   ev.navPending = false; ev.navSeen = false; ev.navGoal = null; ev.navT0 = 0;
   ev.running.clear(); ev.seen.clear(); ended.clear();
+  ev.overheard.length = 0; ev.overheardSeqs.clear();
   ev.claim = null; ev.lastOwnDone = null;
 }
 
@@ -557,6 +630,10 @@ function fmtEvents(list, budget = EVENTS_BUDGET, opts = {}) {
           continue;
         }
     }
+    if (e.type === 'player_chat' && isOtherMentionChat(e)) {
+      recordOverheard(e);
+      continue;
+    }
     let text = e.type === '_gap' ? `${hhmmss(t)} ${d.text}` : fmtEvent(e);
     if (e.type === 'player_chat' && !chatHinted) { chatHinted = true; text += CHAT_HINT; }
     key.push({ t, seq: e.seq, type: e.type, prio: URGENT_TYPES.has(e.type) ? 1 : 3, text });
@@ -785,7 +862,9 @@ function tool(opts) {
       try {
         const evs = await drainEvents(exec && exec.signal);
         const evText = evs.length ? fmtEvents(evs) : '';
-        if (evText && out && typeof out.text === 'string') out = { ...out, text: `${out.text}\n\n期间事件：\n${evText}` };
+        const overheardText = consumeOverheardSection();
+        const extra = [evText ? `期间事件：\n${evText}` : '', overheardText].filter(Boolean).join('\n\n');
+        if (extra && out && typeof out.text === 'string') out = { ...out, text: `${out.text}\n\n${extra}` };
       } catch { /* 事件读不到不影响结果 */ }
       return out;
     },
@@ -812,7 +891,11 @@ async function pusher() {
       const next = typeof r.next === 'number' ? r.next : since;
       if (!fresh.length) { peek = Math.max(next, since); continue; }
       if (ev.inflight > 0) { peek = next; continue; }
-      if (!fresh.some(wakes)) { peek = next; continue; }
+      if (!fresh.some(wakes)) {
+        for (const e of fresh) if (isOtherMentionChat(e)) recordOverheard(e);
+        peek = next;
+        continue;
+      }
       await sleep(PUSH_COALESCE_MS);
       const gap = Date.now() - ev.lastPushAt;
       if (gap < PUSH_MIN_GAP_MS) await sleep(PUSH_MIN_GAP_MS - gap);
@@ -820,9 +903,13 @@ async function pusher() {
       const all = await fetchAll(ev.cursor);
       const list = annotate(all.events);
       // 合并窗口里可能有工具跑过、把触发那条事件连同游标一起带走了。剩下的要是没一条值得叫醒,就别推
-      if (!list.length || !list.some(wakes)) { peek = all.next; continue; }
+      if (!list.length || !list.some(wakes)) {
+        for (const e of list) if (isOtherMentionChat(e)) recordOverheard(e);
+        peek = all.next;
+        continue;
+      }
       const running = await sessionRunning();
-      const urgent = list.some((e) => STEER_TYPES.has(e.type));
+      const urgent = list.some((e) => STEER_TYPES.has(e.type) && !isOtherMentionChat(e));
       if (running === true && !urgent) {
         if (!heldSince) heldSince = Date.now();
         if (Date.now() - heldSince < PUSH_HOLD_MAX_MS) {
@@ -833,9 +920,12 @@ async function pusher() {
         }
       }
       // 攒多了不按条数砍(关键的也可能被砍掉),fmtEvents 自己按重要性和字数预算挑
+      const bodyEvents = fmtEvents(list);
+      const overheardText = consumeOverheardSection();
       const text = [
         `[AiTerra 事件 · 自动推送 ${hhmmss(Date.now())}]${running === true ? '（你正在忙，这是插话）' : ''}`,
-        fmtEvents(list),
+        bodyEvents,
+        overheardText,
         await whereNow(),
         '（这是游戏事件通知，不是人说的话。按内容决定下一步并直接行动；没什么要做就一句话说明现状。）',
       ].filter(Boolean).join('\n');
@@ -959,6 +1049,7 @@ let lastMateSig = '';
 async function mateLine() {
   let team;
   try { team = await tb('/team', null, 3000); } catch { return ''; }
+  if (team && team.me && team.me.name) ev.myName = String(team.me.name).trim();
   const mates = (team && Array.isArray(team.teammates)) ? team.teammates : [];
   if (!mates.length) return '';
   // 队友行每次都附会很占地方。远近只分 50/200 两道线;血只分「低于 30%」和「不低」两档(boss 战里血每几秒一个样);
@@ -1532,6 +1623,7 @@ export function apply(ctx, config = {}) {
           lastSample = Date.now();
           try {
             const t = await tb('/team', null, 3000);
+            if (t && t.me && t.me.name) ev.myName = String(t.me.name).trim();
             const d = String((t && t.me && t.me.doing) || '');
             for (const s of normDoing(d)) { seenDoing.delete(s); seenDoing.set(s, Date.now()); }
             return d;
@@ -1580,11 +1672,15 @@ ${await whereW()}`);
             if (e.type === 'boss_fight_end') return true;
             if ((e.type === 'boss_defeated' || (e.type === 'boss_gone' && !d.others_left)) && !bossGrace) bossGrace = Date.now() + 6000;
             if (e.type === 'died' || e.type === 'boss_dawn_risk') return true;
-            if (e.type === 'player_chat') return HUMAN_RE ? HUMAN_RE.test(String(d.from || '')) : true;
+            if (e.type === 'player_chat') {
+              if (isOtherMentionChat(e)) return false;
+              return HUMAN_RE ? HUMAN_RE.test(String(d.from || '')) : true;
+            }
             if ((e.type === 'task_done' || e.type === 'nav_done') && e._pend && !e._kind?.startsWith('inner')) return true;
             if (e.type === 'task_done' && want.has(String(d.task || ''))) return true;
             return want.has(e.type) && !STEER_TYPES.has(e.type);
           }
+          if (e.type === 'player_chat' && isOtherMentionChat(e)) return false;
           if (STEER_TYPES.has(e.type)) return true;
           if (e.type === 'task_done' && want.has(String(d.task || ''))) return true;
           // 自己发出的任务结束、自己发的导航到没到,
@@ -1595,7 +1691,11 @@ ${await whereW()}`);
           return want.has(e.type);
         };
         // (collected 挪到前面声明了,whereW 要用)
-        const evText = () => (collected.length ? fmtEvents(collected, EVENTS_BUDGET, { full: fullEv }) : '');
+        const evText = () => {
+          const main = collected.length ? fmtEvents(collected, EVENTS_BUDGET, { full: fullEv }) : '';
+          const over = consumeOverheardSection();
+          return [main, over].filter(Boolean).join('\n\n');
+        };
         const bossHead = () => (bossEnd ? `（boss_end：${bossSeen ? '' : '开始时和期间都没看到 boss 在场；'}等了 ${Math.round((Date.now() - (deadline - total)) / 1000)} 秒）\n` : '');
         // 点了名的宏任务(arena_build、gem_farm…),加上自己发出、还没结束的宏任务:隔 30 秒查一次状态接口。
         // 结束事件丢了、或老版本模组不推时,状态接口说停了就马上返回,不干等满
@@ -1688,7 +1788,8 @@ ${await whereW()}`);
           if (p && !p.running) { ev.pending.delete(task); return TEXT(`**没收到 ${task} 的结束事件，但${p.text.slice(task.length + 1)}**（事件可能被挤掉了，按状态接口为准）\n${evText()}\n${await whereW()}`); }
           if (p) beats.push(`进度：${p.text}`);
         }
-        return TEXT(`${bossHead()}${Math.round(total / 1000)} 秒内没有${bossEnd ? ' boss 战结束' : want.size ? '等的那类' : '值得处理的'}事件。${beats.length ? '\n' + beats.join('\n') : ''}${collected.length ? '\n期间其它事件：\n' + evText() : ''}\n${await whereW()}`);
+        const evBlock = evText();
+        return TEXT(`${bossHead()}${Math.round(total / 1000)} 秒内没有${bossEnd ? ' boss 战结束' : want.size ? '等的那类' : '值得处理的'}事件。${beats.length ? '\n' + beats.join('\n') : ''}${evBlock ? '\n期间其它事件：\n' + evBlock : ''}\n${await whereW()}`);
       },
     }));
 
@@ -3258,4 +3359,4 @@ ${await whereNow()}`);
   });
 }
 
-export { WAKE_ALWAYS, STEER_TYPES, RESUME_WAKE_MS, LOOP_RULES, REPEAT_GUARDED, fmtEvents, fmtEvent };
+export { WAKE_ALWAYS, STEER_TYPES, RESUME_WAKE_MS, LOOP_RULES, REPEAT_GUARDED, fmtEvents, fmtEvent, isOtherMentionChat };

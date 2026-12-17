@@ -221,6 +221,20 @@ namespace AiTerra
 		}
 	}
 
+	// 全房间同步的服务端配置(影响房间内所有 AI 客户端和人类玩家)
+	public class ServerConfig : ModConfig
+	{
+		public static ServerConfig I => ModContent.GetInstance<ServerConfig>();
+
+		public override ConfigScope Mode => ConfigScope.ServerSide;
+
+		// 默认关闭:开启后全房间启用 @点名 路由(人类玩家支持 @1/@2 快捷展开,AI 收到 @别人 时不打断等待并暂存旁听)
+		[Header("Multiplayer"), DefaultValue(false)]
+		public bool MentionRouting = false;
+
+		public static bool MentionRoutingEnabled => I?.MentionRouting ?? false;
+	}
+
 	// 背板必须等到 PostSetupContent 才铺:ContentSamples 在 SetupContent 之后才初始化(ModContent.cs:513),
 	// 而 ModConfig.OnLoaded 比 Mod.Load 还早,那时 boss 列表是空的
 	public class BossPlaybookSeeder : ModSystem

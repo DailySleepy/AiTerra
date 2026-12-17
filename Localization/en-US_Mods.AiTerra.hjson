@@ -161,6 +161,22 @@ Configs: {
 		}
 	}
 
+	ServerConfig: {
+		DisplayName: Ai terra Multiplayer (Server)
+		Headers.Multiplayer: Multiplayer
+
+		MentionRouting: {
+			Label: Public Chat @Mention Routing
+			Tooltip:
+				'''
+				Off by default; syncs to all players and AI in the server:
+				- Typing @1/@2 expands to @PlayerName (/at to list)
+				- @mentioning others won't interrupt unmentioned AI
+				- Buffered as overheard context for their next turn
+				'''
+		}
+	}
+
 	BossOverride: {
 		Tooltip: ""
 

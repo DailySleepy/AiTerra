@@ -161,6 +161,22 @@ Configs: {
 		}
 	}
 
+	ServerConfig: {
+		DisplayName: Ai terra 联机设置（服务端）
+		Headers.Multiplayer: 联机协作
+
+		MentionRouting: {
+			Label: 联机公屏 @点名路由
+			Tooltip:
+				'''
+				默认关闭，开启后同步至房间内所有玩家与 AI：
+				· 输入 @1/@2 自动展开为 @角色名（/at 查表）
+				· 公屏 @别人 时不打断其他 AI 的任务与等待
+				· 暂存为旁听消息，下次自然任务触发时一并读取
+				'''
+		}
+	}
+
 	BossOverride: {
 		// Tooltip: ""
 

@@ -1,6 +1,9 @@
 using System;
 using System.Collections.Generic;
+using System.IO;
+using System.Text;
 using System.Text.Json;
+using System.Text.RegularExpressions;
 using Microsoft.Xna.Framework;
 using Terraria;
 using Terraria.Chat;
@@ -61,12 +64,250 @@ public class TeamChat : ModSystem
 	{
 		if (Main.dedServ) return;
 		On_ChatHelper.DisplayMessage += OnDisplay;
+		On_ChatHelper.SendChatMessageFromClient += OnSendChat;
 	}
 
 	public override void Unload()
 	{
 		if (Main.dedServ) return;
 		On_ChatHelper.DisplayMessage -= OnDisplay;
+		On_ChatHelper.SendChatMessageFromClient -= OnSendChat;
+	}
+
+	// ---- @编号 自动展开为 @角色名（输入框实时展开 + 发送前兜底，受 ServerConfig.MentionRouting 控制）----
+	// 输入框中：数字后跟任意非数字/非英文字母（空格、标点、中文）即展开，避免打 @10 时提前展开 @1
+	// 发送前：数字后只要不是数字/英文字母（含行尾、中文、空格、标点）即展开，同时跳过邮箱等前面紧贴字母数字的情况
+	static readonly Regex InlineMentionRe = new(@"(?<![A-Za-z0-9_])[@＠]([1-9]\d*)([^\dA-Za-z_])", RegexOptions.Compiled);
+	static readonly Regex SendMentionRe = new(@"(?<![A-Za-z0-9_])[@＠]([1-9]\d*)(?![0-9A-Za-z_])", RegexOptions.Compiled);
+	static readonly string[] AllMentionAliases = { "all", "所有人", "大家", "全体" };
+	static readonly string MpLastPath = Path.Combine(
+		Environment.GetFolderPath(Environment.SpecialFolder.MyDocuments),
+		"My Games", "Terraria", "AiTerra-MP", "mp-last.json");
+	static Dictionary<int, string> _mpAliasCache = new();
+	static DateTime _mpAliasMtime = DateTime.MinValue;
+	static long _mpAliasCheckedMs;
+
+	static List<string> GetOnlinePlayerNames(bool includeSelf)
+	{
+		var list = new List<string>();
+		var seen = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+		for (int i = 0; i < Main.maxPlayers; i++)
+		{
+			if (!includeSelf && i == Main.myPlayer) continue;
+			var pl = Main.player[i];
+			if (pl != null && pl.active && !string.IsNullOrWhiteSpace(pl.name))
+			{
+				string nm = pl.name.Trim();
+				if (seen.Add(nm)) list.Add(nm);
+			}
+		}
+		return list;
+	}
+
+	internal static Dictionary<int, string> GetMentionMap(bool forceRefresh = false)
+	{
+		// 单人模式没有联机队友，不展开也不显示旧 mp-last.json
+		if (Main.netMode != NetmodeID.MultiplayerClient)
+			return new Dictionary<int, string>();
+
+		// 实时收集当前房间内所有在线玩家（含自己，保证全房间 @1/@2 编号一致）
+		var onlineList = GetOnlinePlayerNames(includeSelf: true);
+		if (onlineList.Count == 0) return new Dictionary<int, string>();
+		var onlineSet = new HashSet<string>(onlineList, StringComparer.OrdinalIgnoreCase);
+
+		long now = EventBus.NowMs();
+		if (forceRefresh || now - _mpAliasCheckedMs >= 2000)
+		{
+			_mpAliasCheckedMs = now;
+			try
+			{
+				if (File.Exists(MpLastPath))
+				{
+					var mtime = File.GetLastWriteTimeUtc(MpLastPath);
+					if (forceRefresh || mtime != _mpAliasMtime)
+					{
+						var map = new Dictionary<int, string>();
+						using var doc = JsonDocument.Parse(File.ReadAllText(MpLastPath));
+						if (doc.RootElement.TryGetProperty("Ai", out var aiEl) && aiEl.ValueKind == JsonValueKind.Array)
+						{
+							int idx = 1;
+							foreach (var item in aiEl.EnumerateArray())
+							{
+								if (item.TryGetProperty("Name", out var nameEl) && nameEl.ValueKind == JsonValueKind.String)
+								{
+									string nm = (nameEl.GetString() ?? "").Trim();
+									if (nm.Length > 0) map[idx] = nm;
+								}
+								idx++;
+							}
+						}
+						_mpAliasCache = map;
+						_mpAliasMtime = mtime;
+					}
+				}
+				else if (_mpAliasCache.Count > 0)
+				{
+					_mpAliasCache = new();
+					_mpAliasMtime = DateTime.MinValue;
+				}
+			}
+			catch { /* 忽略读取失败，走在线玩家顺序兜底 */ }
+		}
+
+		// 以当前在线玩家为准：优先沿用 mp-last.json 的固定编号，仅保留真正已在线的；其余在线玩家顺延编号
+		var result = new Dictionary<int, string>();
+		var assigned = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+		int maxIdx = 0;
+		foreach (var kv in _mpAliasCache)
+		{
+			if (onlineSet.Contains(kv.Value))
+			{
+				result[kv.Key] = kv.Value;
+				assigned.Add(kv.Value);
+				if (kv.Key > maxIdx) maxIdx = kv.Key;
+			}
+		}
+		int nextIdx = maxIdx + 1;
+		foreach (var nm in onlineList)
+		{
+			if (assigned.Contains(nm)) continue;
+			while (result.ContainsKey(nextIdx)) nextIdx++;
+			result[nextIdx++] = nm;
+		}
+		return result;
+	}
+
+	static string ExpandMentions(string text, Regex re)
+	{
+		if (string.IsNullOrEmpty(text) || text[0] == '/' || (text.IndexOf('@') < 0 && text.IndexOf('＠') < 0)) return text;
+		var map = GetMentionMap();
+		if (map.Count == 0) return text;
+		return re.Replace(text, m =>
+		{
+			if (int.TryParse(m.Groups[1].Value, out int idx) && map.TryGetValue(idx, out string name) && !string.IsNullOrEmpty(name))
+				return "@" + name + (m.Groups.Count > 2 ? m.Groups[2].Value : "");
+			return m.Value;
+		});
+	}
+
+	static bool IsAsciiWordChar(char c) => (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') || c == '_';
+
+	static bool IsMentionBoundary(string text, int endIdx, string matched)
+	{
+		if (endIdx >= text.Length) return true;
+		if (matched.Length > 0 && IsAsciiWordChar(matched[matched.Length - 1]))
+			return !IsAsciiWordChar(text[endIdx]);
+		return true;
+	}
+
+	static bool IsMentionStopChar(char c) => char.IsWhiteSpace(c) || c is '@' or '＠' or ':' or '：' or ',' or '，' or '。' or '!' or '！' or '?' or '？';
+
+	internal static void AnalyzeMentions(string msg, string myName, out List<string> mentions, out bool addressedToMe)
+	{
+		mentions = new List<string>();
+		addressedToMe = true;
+		if (string.IsNullOrEmpty(msg) || (msg.IndexOf('@') < 0 && msg.IndexOf('＠') < 0)) return;
+
+		var onlineNames = GetOnlinePlayerNames(includeSelf: true);
+		onlineNames.Sort((a, b) => b.Length.CompareTo(a.Length));
+		var seen = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+
+		for (int i = 0; i < msg.Length; i++)
+		{
+			if (msg[i] != '@' && msg[i] != '＠') continue;
+			if (i > 0 && IsAsciiWordChar(msg[i - 1])) continue;   // 跳过邮箱等非点名
+			int start = i + 1;
+			if (start >= msg.Length || IsMentionStopChar(msg[start])) continue;
+
+			string hit = null;
+			foreach (string alias in AllMentionAliases)
+			{
+				if (start + alias.Length <= msg.Length
+					&& string.Compare(msg, start, alias, 0, alias.Length, StringComparison.OrdinalIgnoreCase) == 0
+					&& IsMentionBoundary(msg, start + alias.Length, alias))
+				{
+					hit = alias;
+					break;
+				}
+			}
+			if (hit == null)
+			{
+				foreach (string nm in onlineNames)
+				{
+					if (start + nm.Length <= msg.Length
+						&& string.Compare(msg, start, nm, 0, nm.Length, StringComparison.OrdinalIgnoreCase) == 0
+						&& IsMentionBoundary(msg, start + nm.Length, nm))
+					{
+						hit = nm;
+						break;
+					}
+				}
+			}
+			if (hit == null)
+			{
+				int end = start;
+				while (end < msg.Length && !IsMentionStopChar(msg[end])) end++;
+				if (end > start) hit = msg.Substring(start, end - start);
+			}
+			if (!string.IsNullOrEmpty(hit) && seen.Add(hit))
+				mentions.Add(hit);
+		}
+
+		if (mentions.Count == 0)
+		{
+			addressedToMe = true;
+			return;
+		}
+		string me = (myName ?? "").Trim();
+		foreach (string m in mentions)
+		{
+			foreach (string alias in AllMentionAliases)
+			{
+				if (string.Equals(m, alias, StringComparison.OrdinalIgnoreCase))
+				{
+					addressedToMe = true;
+					return;
+				}
+			}
+			if (me.Length > 0 && string.Equals(m, me, StringComparison.OrdinalIgnoreCase))
+			{
+				addressedToMe = true;
+				return;
+			}
+		}
+		addressedToMe = false;
+	}
+
+	static string JsonStringArray(List<string> items)
+	{
+		if (items == null || items.Count == 0) return "[]";
+		var sb = new StringBuilder("[");
+		for (int i = 0; i < items.Count; i++)
+		{
+			if (i > 0) sb.Append(',');
+			sb.Append('"').Append(HttpServerSystem.JsonEscPublic(items[i])).Append('"');
+		}
+		sb.Append(']');
+		return sb.ToString();
+	}
+
+	public override void PostUpdateInput()
+	{
+		if (Main.dedServ || !ServerConfig.MentionRoutingEnabled || !Main.drawingPlayerChat || string.IsNullOrEmpty(Main.chatText)) return;
+		string expanded = ExpandMentions(Main.chatText, InlineMentionRe);
+		if (!string.Equals(expanded, Main.chatText, StringComparison.Ordinal))
+			Main.chatText = expanded;
+	}
+
+	static void OnSendChat(On_ChatHelper.orig_SendChatMessageFromClient orig, ChatMessage message)
+	{
+		if (ServerConfig.MentionRoutingEnabled && message != null && !string.IsNullOrEmpty(message.Text) && message.Text[0] != '/')
+		{
+			string expanded = ExpandMentions(message.Text, SendMentionRe);
+			if (!string.Equals(expanded, message.Text, StringComparison.Ordinal))
+				message = new ChatMessage(expanded);
+		}
+		orig(message);
 	}
 
 	static void OnDisplay(On_ChatHelper.orig_DisplayMessage orig, NetworkText text, Color color, byte author)
@@ -79,10 +320,17 @@ public class TeamChat : ModSystem
 			string msg = text?.ToString();
 			if (string.IsNullOrWhiteSpace(msg)) return;
 			string from = Main.player[author]?.name ?? "";
+			string myName = Main.LocalPlayer?.name ?? "";
+			bool routing = ServerConfig.MentionRoutingEnabled;
+			AnalyzeMentions(msg, myName, out var mentions, out bool addressedToMe);
 			EventBus.Emit("player_chat", "{\"from\":\"" + HttpServerSystem.JsonEscPublic(from) + "\",\"who\":" + author
-				+ ",\"text\":\"" + HttpServerSystem.JsonEscPublic(msg) + "\"}");
+				+ ",\"text\":\"" + HttpServerSystem.JsonEscPublic(msg) + "\""
+				+ ",\"mentions\":" + JsonStringArray(mentions)
+				+ ",\"addressed_to_me\":" + (addressedToMe ? "true" : "false")
+				+ ",\"mention_routing\":" + (routing ? "true" : "false") + "}");
 			DiagLog.Write($"[chat] <{from}> {msg}");
-			IdleWatcher.OnChat(from, msg);   // 主播说「待命」「自由活动」(11-24)
+			if (!routing || addressedToMe)
+				IdleWatcher.OnChat(from, msg);   // 主播说「待命」「自由活动」(11-24)；点名路由开启且 @别人 时不误触发自己
 		}
 		catch (Exception e) { DiagLog.Write("[chat] event failed: " + e.Message); }
 	}
@@ -146,5 +394,35 @@ public class TeamChat : ModSystem
 		string voice = ChatVoice.Speak(sendText, say, pname, mp);
 		DiagLog.Write($"[chat] sent(语音 {voice}): {sendText}");
 		return Day2Http.Ok(new { ok = true, text = sendText, multiplayer = mp, voice });
+	}
+}
+
+public class AtMentionCommand : ModCommand
+{
+	public override string Command => "at";
+	public override CommandType Type => CommandType.Chat;
+	public override string Description { get; } = "查看当前 @编号 与角色名对照表（输入 @1/@2 会自动展开）";
+
+	public override void Action(CommandCaller caller, string input, string[] args)
+	{
+		if (Main.netMode != NetmodeID.MultiplayerClient)
+		{
+			caller.Reply("当前为单人模式，无联机队友。");
+			return;
+		}
+		var map = TeamChat.GetMentionMap(forceRefresh: true);
+		if (map.Count == 0)
+		{
+			caller.Reply("当前房间内暂无其他在线玩家。");
+			return;
+		}
+		var keys = new List<int>(map.Keys);
+		keys.Sort();
+		var parts = new List<string>();
+		foreach (int k in keys) parts.Add($"@{k}=@{map[k]}");
+		string state = ServerConfig.MentionRoutingEnabled
+			? "（服务端 @点名路由：已开启）"
+			: "（服务端 @点名路由：未开启，可在 模组配置 → Ai terra 联机设置（服务端） 中开启）";
+		caller.Reply("当前在线 @编号 快捷点名：" + string.Join("  ", parts) + " " + state);
 	}
 }

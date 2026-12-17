@@ -95,7 +95,6 @@ def load_manual_for_sdk() -> str:
 
 def build_system_instructions(
     name: str,
-    mention_routing: bool = False,
     persona: str = "",
     persona_file: str = "",
 ) -> str:
@@ -114,13 +113,6 @@ def build_system_instructions(
         "\n\n---\n## Antigravity Python SDK 运行环境补充",
         "- 你当前运行在 Antigravity Python SDK 宿主循环中，宿主会自动监听 `/events`（含 `player_chat`、`task_done`/`nav_done` 与紧急事件）以及定时心跳并唤醒你，无需自己创建 `schedule` 或后台哨兵脚本。",
     ]
-    if mention_routing:
-        extra.extend([
-            "- **联机公屏规范**：",
-            "  1. 找特定队友（AI 或真人）办事/提问时，在公屏必须用 `@角色名` 点名（例如 `@阿强 能送10个铁锭吗`）；全体通知不加 `@`。",
-            "  2. 看到公屏消息明显 `@了别人`（没提你）或只是旁听记录时，了解队友动态即可，无需为了礼貌逐条回复；只有确实能帮上忙或想顺口接个梗时才自然搭一句。",
-            "  3. 禁止无意义礼貌接龙：看到纯状态播报、或对方已回复“好的/收到”后，不要再回“谢谢/不客气/加油”。",
-        ])
     if name:
         extra.append(
             f"- 你的角色/Agent 标识为 `{name}`，请使用工作区根目录的独立清单文件 `aitrra-任务清单-{name}.md` 与独立日记文件 `aitrra-日记-{name}.md`"
@@ -131,60 +123,6 @@ def build_system_instructions(
     if persona_blocks:
         head = "## 角色性格与人设\n\n" + "\n\n".join(persona_blocks) + "\n\n---\n\n"
     return head + manual + "\n".join(extra)
-
-
-MENTION_RE = re.compile(r"@([^\s@:：,，。!！?？]+)")
-NUMERIC_MENTION_RE = re.compile(r"@(?:ai)?([1-9]\d*)(?=[\s:：,，。!！?？]|$)", re.IGNORECASE)
-
-
-def port_to_ai_index(port: int) -> int | None:
-    if 17878 <= port <= 17885:
-        return port - 17877
-    return None
-
-
-def build_ai_index_map(self_port: int = 0, self_name: str = "") -> dict[int, str]:
-    mapping: dict[int, str] = {}
-    for p, n in scan_online_ports():
-        idx = port_to_ai_index(p)
-        if idx is not None and n:
-            mapping[idx] = n
-    self_idx = port_to_ai_index(self_port)
-    if self_idx is not None and self_name:
-        mapping[self_idx] = self_name
-    return mapping
-
-
-def expand_numeric_mentions(text: str, id_to_name: dict[int, str]) -> str:
-    """Replace @1 / @ai1 with @<角色名> using the port->name mapping."""
-    if not text or not id_to_name:
-        return text
-
-    def _repl(m: re.Match[str]) -> str:
-        idx = int(m.group(1))
-        name = id_to_name.get(idx)
-        return f"@{name}" if name else m.group(0)
-
-    return NUMERIC_MENTION_RE.sub(_repl, text)
-
-
-def is_addressed_to_other(text: str, my_name: str, my_index: int | None = None) -> bool:
-    """Return True if the chat text @mentions someone else and does not @mention me, my index, or @all."""
-    if not my_name and my_index is None:
-        return False
-    mentions = MENTION_RE.findall(text)
-    if not mentions:
-        return False
-    me = my_name.lower()
-    my_aliases = {me} if me else set()
-    if my_index is not None:
-        my_aliases.add(str(my_index))
-        my_aliases.add(f"ai{my_index}")
-    for m in mentions:
-        ml = m.lower()
-        if ml in {"all", "所有人", "大家", "全体"} or ml in my_aliases:
-            return False
-    return True
 
 
 def fetch_team_sync(base: str, timeout: float = 2.0) -> dict[str, Any] | None:
@@ -377,13 +315,6 @@ class SessionLock:
             fp.close()
         except OSError:
             pass
-
-
-def format_chat_overheard(e: dict[str, Any], id_to_name: dict[int, str] | None = None) -> str:
-    data = e.get("data") or {}
-    raw_text = str(data.get("text", ""))
-    text = expand_numeric_mentions(raw_text, id_to_name) if id_to_name else raw_text
-    return f"[player_chat] 玩家「{data.get('from', '?')}」在游戏聊天里说：{text}"
 
 
 def extract_tool_name(call: Any) -> str:
@@ -604,10 +535,7 @@ async def run_agent(args: argparse.Namespace) -> None:
         sys.exit(3)
 
     prompt_queue: asyncio.Queue[tuple[str, str]] = asyncio.Queue()
-    overheard_chats: list[str] = []
-    my_ai_index = port_to_ai_index(port)
-    ai_index_map: dict[int, str] = build_ai_index_map(port, resolved_name)
-    state = {"busy": False, "last_active": time.monotonic(), "last_map_refresh": time.monotonic()}
+    state = {"busy": False, "last_active": time.monotonic()}
     repeat_streak: dict[str, Any] = {"name": "", "n": 0, "chat_exempt": 0}
     raw_repeat_max = os.environ.get("TB_REPEAT_MAX")
     repeat_max = int(raw_repeat_max) if raw_repeat_max not in (None, "") else 3
@@ -616,41 +544,8 @@ async def run_agent(args: argparse.Namespace) -> None:
 
     async def on_bridge_prompt(payload: dict[str, Any]) -> dict[str, Any]:
         text = str(payload.get("text") or "").strip()
-        events = payload.get("events") or []
         if not text:
             return {"ok": True, "ignored": True}
-
-        if isinstance(events, list) and events:
-            has_numeric = any(
-                e.get("type") == "player_chat"
-                and NUMERIC_MENTION_RE.search(str((e.get("data") or {}).get("text", "")))
-                for e in events
-                if isinstance(e, dict)
-            )
-            if has_numeric and (time.monotonic() - state["last_map_refresh"] > 60):
-                ai_index_map.update(await asyncio.to_thread(build_ai_index_map, port, resolved_name))
-                state["last_map_refresh"] = time.monotonic()
-
-            if args.mention_routing:
-                chat_events = [e for e in events if isinstance(e, dict) and e.get("type") == "player_chat"]
-                other_events = [e for e in events if isinstance(e, dict) and e.get("type") != "player_chat"]
-                addressed_to_me = []
-                for ce in chat_events:
-                    raw_chat = str((ce.get("data") or {}).get("text", "")).strip()
-                    expanded = expand_numeric_mentions(raw_chat, ai_index_map)
-                    if is_addressed_to_other(expanded, resolved_name, my_ai_index):
-                        ts_short = time.strftime("%H:%M:%S")
-                        overheard_chats.append(f"[{ts_short}] {format_chat_overheard(ce, ai_index_map)}")
-                        if len(overheard_chats) > 10:
-                            del overheard_chats[:-10]
-                    else:
-                        addressed_to_me.append(ce)
-                if chat_events and not addressed_to_me and not other_events:
-                    return {"ok": True, "filtered": True}
-
-        if ai_index_map and NUMERIC_MENTION_RE.search(text):
-            text = expand_numeric_mentions(text, ai_index_map)
-
         await prompt_queue.put(("event", text))
         return {"ok": True}
 
@@ -728,7 +623,6 @@ async def run_agent(args: argparse.Namespace) -> None:
     cfg_kwargs: dict[str, Any] = {
         "system_instructions": build_system_instructions(
             resolved_name,
-            mention_routing=args.mention_routing,
             persona=args.persona,
             persona_file=args.persona_file,
         ),
@@ -783,10 +677,6 @@ async def run_agent(args: argparse.Namespace) -> None:
                 repeat_streak["name"] = ""
                 repeat_streak["n"] = 0
                 repeat_streak["chat_exempt"] = 0
-            if overheard_chats:
-                notes = "\n".join(f"- {item}" for item in overheard_chats)
-                overheard_chats.clear()
-                text = f"{text}\n\n（期间公屏旁听，供了解队友动态；无需逐条回复，有需要或想接梗时可顺口搭一句：\n{notes}）"
             state["busy"] = True
             state["last_active"] = time.monotonic()
             ts = time.strftime("%Y-%m-%d %H:%M:%S")
@@ -870,7 +760,7 @@ async def run_agent(args: argparse.Namespace) -> None:
     print(
         f"[AiTerra SDK] 启动中... 端口={base}，清单={checklist_name}，日记={diary_name}，"
         f"会话={session_id}，存档目录={save_dir}，心跳={args.heartbeat}s，"
-        f"压缩阈值={compact_desc}，点名路由={'开' if args.mention_routing else '关'}",
+        f"压缩阈值={compact_desc}",
         flush=True,
     )
     print("[AiTerra SDK] 提示：随时可在终端直接输入指令回车发送，输入 exit 退出。", flush=True)
@@ -920,7 +810,6 @@ def parse_args() -> argparse.Namespace:
     p.add_argument("--vertex", action="store_true", help="启用 Vertex AI Express Mode")
     p.add_argument("--heartbeat", type=int, default=300, help="空闲心跳间隔（秒），0 表示关闭，默认 300")
     p.add_argument("--human-names", type=str, default=os.environ.get("TB_HUMAN_NAMES", ""), help="真人玩家名正则（透传给 MCP 供 Boss 战过滤聊天）")
-    p.add_argument("--mention-routing", action="store_true", help="启用 @点名 路由与旁听暂存（需配合 --name 使用，默认关闭）")
     p.add_argument("--no-push", action="store_true", help="关闭 /events 主动推送，仅保留开局、终端输入和心跳")
     p.add_argument("--no-init", action="store_true", help="启动时不自动发送开局指令，等待你输入或游戏事件触发")
     p.add_argument("--persona", type=str, default="", help="额外角色性格/系统提示词文本（拼在手册最前）")
