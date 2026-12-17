@@ -52,8 +52,8 @@ namespace AiTerra
 		// 【打 boss 的战斗/走位也算】:漏了就不清 UI 拦截,而 delayUseItem 只有松开左键才会被原版清掉
 		static bool TbAutoActive()
 		{
-			if (AutoLighting.OwnsControls || AnyWork()) return true;
 			if (Manual.On) return false;
+			if (AutoLighting.OwnsControls || AnyWork()) return true;
 			if (Combat.Enabled || Dodge.Enabled) return true;
 			return LiquidLighting.Enabled && AutoLighting.Enabled && LiquidLighting.InLiquid(Main.LocalPlayer);
 		}
@@ -106,11 +106,12 @@ namespace AiTerra
 			bool local = Player == Main.LocalPlayer;
 			// SetControlsCore 清 UI 拦截时会把 mouseInterface 抹掉,先记下光标是不是压在界面上(给 MirrorGuard)
 			bool cursorOnUi = Player.mouseInterface || Player.delayUseItem;
-			if (local && AgentNetwork.CanAutomate) LiquidLighting.BeforeWork(Player);
+			bool auto = local && AgentNetwork.CanAutomate && !Manual.On;
+			if (auto) LiquidLighting.BeforeWork(Player);
 			SetControlsCore();
-			LiquidLighting.AfterWork(Player);
+			if (auto) LiquidLighting.AfterWork(Player);
 			// 被打下竖井、自由落体时碰到绳就按上抓住。放最后,别的模块改不掉;只在我们干活时管
-			if (local && AgentNetwork.CanAutomate && TbAutoActive()) RopeCatch.Tick(Player);
+			if (auto && TbAutoActive()) RopeCatch.Tick(Player);
 			// MirrorGuard 在 PreItemCheck(原版处理"使用"之前)拦魔镜,要知道这一帧光标在不在界面上
 			if (local) MirrorGuard.OverUi = cursorOnUi;
 		}
@@ -123,7 +124,7 @@ namespace AiTerra
 			bool local = Player == Main.LocalPlayer;
 			if (local) FallWatch.Tick(Player);
 			if (local && !AgentNetwork.CanAutomate && GodMode.On) { GodMode.Tick(Player); return; }   // 真人客户端开了 /god:只跑战斗(Infra/GodMode.cs)
-			if (!local || !AgentNetwork.CanAutomate) return;
+			if (!local || !AgentNetwork.CanAutomate || Manual.On) return;
 
 			if (TbAutoActive()) LiftUiBlock();
 			// 打肉山的方向键和左键必须走 SetControls 这条线,而且【要在清拦截之后】:delayUseItem 会自锁,

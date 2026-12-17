@@ -77,6 +77,16 @@ namespace AiTerra.Bot
 
         public static bool Active => State == "surfacing" || State == "emergency";
 
+        public static void Reset()
+        {
+            State = "ok";
+            _tbRescue = _slime = _weMounted = _reopenInv = false;
+            _col = -1;
+            _wantX = -1;
+            _digging = new Point(-1, -1);
+            _frames = 0;
+        }
+
         // PostUpdate：判状态
         public static void Sense(Player p)
         {

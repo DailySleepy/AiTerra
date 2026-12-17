@@ -53,8 +53,8 @@ namespace AiTerra.Bot
             if (Player.whoAmI != Main.myPlayer)
                 return;
             // 11-30 主播:真人窗口(联机且 AiClient=false,比如主播的 Nek)不要任何 AI 介入:
-            // 憋气接管、低血自动回血、Bot 桥指令都不做(和 HTTP 接口同一个开关)
-            if (!AgentNetwork.CanAutomate)
+            // 憋气接管、低血自动回血、Bot 桥指令都不做(和 HTTP 接口同一个开关);人工模式(Manual.On)同理收口
+            if (!AgentNetwork.CanAutomate || Manual.On)
                 return;
 
             // 憋气反射优先于一切：它接管时，下面的移动/挖矿/放置这一帧都不做
@@ -156,6 +156,8 @@ namespace AiTerra.Bot
         // 兜底：开始挥武器前直接转向瞄准点，鼠标覆盖万一没生效，近战也朝敌人挥
         public override bool CanUseItem(Item item)
         {
+            if (Manual.On)
+                return true;
             if (hasAim && Player.whoAmI == Main.myPlayer)
                 Player.ChangeDir(aimX >= Player.Center.X ? 1 : -1);
             return true;
@@ -172,21 +174,30 @@ namespace AiTerra.Bot
                 return;
             }
 
-            // 消费所有指令（input/select/inv/craft/mine/place/heal）
-            while (BotBridge.Inbox.TryDequeue(out var line))
+            if (Manual.On)
             {
-                try { HandleCommand(line); }
-                catch { /* 坏消息不影响游戏 */ }
+                // 人工模式:丢掉 Bot 桥控制指令、不感知憋气也不自动按 H 喝药,仅保留状态上报
+                while (BotBridge.Inbox.TryDequeue(out _)) { }
+                quickHealRequest = false;
             }
-
-            if (!Player.dead)
-                Oxygen.Sense(Player);
-
-            // 死亡不再自动重生：真实流程需要玩家点“重生”按钮
-            // 低血喝药：只发“按 H”的输入，不直接回血
-            if (!Player.dead && Player.statLife < Player.statLifeMax2 * 0.35f && frameCounter % 30 == 0)
+            else
             {
-                quickHealRequest = true;
+                // 消费所有指令（input/select/inv/craft/mine/place/heal）
+                while (BotBridge.Inbox.TryDequeue(out var line))
+                {
+                    try { HandleCommand(line); }
+                    catch { /* 坏消息不影响游戏 */ }
+                }
+
+                if (!Player.dead)
+                    Oxygen.Sense(Player);
+
+                // 死亡不再自动重生：真实流程需要玩家点“重生”按钮
+                // 低血喝药：只发“按 H”的输入，不直接回血
+                if (!Player.dead && Player.statLife < Player.statLifeMax2 * 0.35f && frameCounter % 30 == 0)
+                {
+                    quickHealRequest = true;
+                }
             }
 
             if (++frameCounter % 3 != 0)   // 约 20 Hz

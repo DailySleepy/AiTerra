@@ -780,7 +780,7 @@ namespace AiTerra
 	{
 		public override void SetControls()
 		{
-			if (Player.whoAmI != Main.myPlayer || Main.dedServ) return;
+			if (Player.whoAmI != Main.myPlayer || Main.dedServ || !AgentNetwork.CanAutomate || Manual.On) return;
 			try { SkySide.Tick(); }
 			catch (System.Exception e) { DiagLog.Write("[skyside] tick: " + e); }
 		}

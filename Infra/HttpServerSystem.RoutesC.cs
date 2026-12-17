@@ -723,12 +723,15 @@ namespace AiTerra
 				return SegKit.Ok;
 			}
 
-			// 外部"转人工":Manual.On 时 Combat.Tick / Dodge.Tick 第一行就 return。键盘注入对 Terraria 无效(Raw Input),只能开 HTTP 口切
+			// 外部"转人工":操控层入口统一按 Manual.On 收口。键盘注入对 Terraria 无效(Raw Input),只能开 HTTP 口切
 			internal static string ManualSwitch(string payload)
 			{
 				bool on = Rx.IsMatch(payload, "\"on\"\\s*:\\s*true");
-				Manual.On = on;
-				DiagLog.Write($"[manual] http -> {(on ? "人工" : "自动")}");
+				if (!OnMain(() => { Manual.Set(on, "http"); return true; }, out _))
+				{
+					Manual.On = on;
+					DiagLog.Write($"[manual] http -> {(on ? "人工" : "自动")} (fallback)");
+				}
 				return SegKit.Obj("\"ok\":true", SegKit.Bool("manual", Manual.On));
 			}
 
