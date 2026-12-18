@@ -161,7 +161,7 @@ namespace AiTerra
 		public static float TilesBetween(Vector2 a, Vector2 b) => Vector2.Distance(a, b) / 16f;
 
 		// 原版这两个是 private:HowManyNPCsDoesPylonNeed 就是"万能 0 个,其余 2 个";数 NPC 用公开的 DoesPositionHaveEnoughNPCs
-		public static int NpcsNeeded(TeleportPylonInfo p) => p.TypeOfPylon == TeleportPylonType.Victory ? 0 : 2;
+		public static int NpcsNeeded(TeleportPylonInfo p) => ImproveBags.PylonNoNPC() || p.TypeOfPylon == TeleportPylonType.Victory ? 0 : 2;
 		public static bool NpcsOk(TeleportPylonInfo p) => TeleportPylonsSystem.DoesPositionHaveEnoughNPCs(NpcsNeeded(p), p.PositionInTiles);
 
 		public static int ItemOf(TeleportPylonType t)
@@ -287,13 +287,13 @@ namespace AiTerra
 			return sb.ToString();
 		}
 
-		public static bool AnyDanger() => NPC.AnyDanger(false, true);
+		public static bool AnyDanger() => !ImproveBags.PylonNoDanger() && NPC.AnyDanger(false, true);
 
 		// 一座塔现在能不能用(做目标或者出发点);不能用就说为什么
 		public static bool Usable(TeleportPylonInfo p, out string why)
 		{
 			if (!NpcsOk(p)) { why = $"附近有家的 NPC 不够（要 {NpcsNeeded(p)} 个，有 {NpcsAround(p)} 个）"; return false; }
-			if (!BiomeOk(p.TypeOfPylon, p.PositionInTiles, out why)) return false;
+			if (!ImproveBags.PylonNoBiome() && !BiomeOk(p.TypeOfPylon, p.PositionInTiles, out why)) return false;
 			if (!NPC.downedPlantBoss && p.PositionInTiles.Y > Main.worldSurface
 				&& Framing.GetTileSafely(p.PositionInTiles.X, p.PositionInTiles.Y).WallType == WallID.LihzahrdBrickUnsafe)
 			{ why = "打世纪之花之前不能传进神庙"; return false; }
@@ -426,15 +426,21 @@ namespace AiTerra
 		// 明显省(少一半以上、省 150 格以上;11-28 起按 PylonRoute 的等效格比,不按直线)才提醒;只看 NPC 够不够,环境没扫(扫一遍要几毫秒,寻路这里不等)
 		public static string Hint(Player pl, int gx, int gy)
 		{
-			if (pl == null || All.Count < 2) return null;
+			bool noNear = ImproveBags.PylonNoNear();
+			if (pl == null || All.Count < (noNear ? 1 : 2) || AnyDanger()) return null;
 			var goal = new Vector2(gx * 16 + 8, gy * 16 + 8);
 			float direct = TilesBetween(pl.Center, goal);
 			if (direct < 250) return null;
-			var from = Nearest(pl.Center);
-			if (from is not { } a) return null;
-			var to = Nearest(goal, a);
-			if (to is not { } b) return null;
-			float walkA = Math.Max(0, TilesBetween(pl.Center, World(a)) - 55);
+			TeleportPylonInfo? from = null;
+			if (!noNear)
+			{
+				from = NearestUsable(pl.Center);
+				if (from is not { } f || !Usable(f, out _)) return null;
+			}
+			var to = NearestUsable(goal, from);
+			if (to is not { } b || !Usable(b, out _)) return null;
+			if (InReach(pl, b)) return null;
+			float walkA = from is { } a ? Math.Max(0, TilesBetween(pl.Center, World(a)) - 55) : 0f;
 			float walkB = TilesBetween(World(b), goal);
 			// 【按路况估,不按直线】(11-28 G3 二次,11-27 克去附魔剑冢:提示"传到丛林晶塔,再走 543 格;直接走要 1694 格",
 			// 丛林晶塔 (5344,660) 在地下、克在地表会飞,照提示坐过去要在地下挖着走,反而慢)。
@@ -442,13 +448,15 @@ namespace AiTerra
 			// 提示里报的格数也是等效格,另附直线格数
 			float mul = PylonRoute.BeginEstimate(pl);
 			float costDirect = PylonRoute.EstimateLeg(pl.Center, goal, mul);
-			float costA = walkA > 0 ? PylonRoute.EstimateLeg(pl.Center, World(a), mul) : 0f;
+			float costA = from is { } a0 && walkA > 0 ? PylonRoute.EstimateLeg(pl.Center, World(a0), mul) : 0f;
 			float costB = PylonRoute.EstimateLeg(World(b), goal, mul);
 			float via = costA + costB;
 			if (via > costDirect * 0.5f || costDirect - via < 150) return null;
-			if (!NpcsOk(a) || !NpcsOk(b)) return null;
 			int depthB = PylonRoute.DepthOf(World(b));
-			return $"可以坐晶塔：{(walkA > 0 ? $"先走 {(int)walkA} 格到{Name(a.TypeOfPylon)}，" : $"人就在{Name(a.TypeOfPylon)}旁边，")}传到{Name(b.TypeOfPylon)}{(depthB > 0 ? $"(在地下 {depthB} 行)" : "")}，再走 {(int)walkB} 格；"
+			string prefix = from is { } a1
+				? (walkA > 0 ? $"先走 {(int)walkA} 格到{Name(a1.TypeOfPylon)}，" : $"人就在{Name(a1.TypeOfPylon)}旁边，")
+				: "可直接原地";
+			return $"可以坐晶塔：{prefix}传到{Name(b.TypeOfPylon)}{(depthB > 0 ? $"(在地下 {depthB} 行)" : "")}，再走 {(int)walkB} 格；"
 				+ $"按路况估坐塔约 {(int)via}、直接走约 {(int)costDirect}(直线 {(int)direct} 格)。用 /pylon_go {{\"to\":\"{Name(b.TypeOfPylon)}\"}}";
 		}
 	}

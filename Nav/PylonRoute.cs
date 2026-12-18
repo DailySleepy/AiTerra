@@ -84,12 +84,18 @@ namespace AiTerra
 			else viaHome = Leg(Recall.HomeWorld(p), goal) + MirrorOverheadTiles;
 
 			TeleportPylonInfo? from = null, to = null;
+			bool noNear = ImproveBags.PylonNoNear();
 			if (bossUp) pylonWhy = "boss 在场,不坐塔";
-			else if (Pylons.All.Count < 2) pylonWhy = "塔不到两座";
+			else if (Pylons.All.Count < (noNear ? 1 : 2)) pylonWhy = noNear ? "没有晶塔" : "塔不到两座";
 			else if (Pylons.AnyDanger()) pylonWhy = "身边有怪";
 			// 11-20 长距离寻路分析 ③:以前把"为什么不能用"丢了,日志里只看到这一句,查不出是 NPC 不够还是别的
-			else if (Pylons.Nearest(goal) is not { } t) pylonWhy = "目标附近没有塔";
+			else if (Pylons.NearestUsable(goal) is not { } t) pylonWhy = "目标附近没有塔";
 			else if (!Pylons.Usable(t, out string tWhy)) pylonWhy = $"目标附近的塔不能用({tWhy})";
+			else if (noNear)
+			{
+				if (Pylons.InReach(p, t)) pylonWhy = "人已经在目标塔旁边";
+				else { to = t; viaPylon = Leg(Pylons.World(t), goal) + PylonOverheadTiles; }
+			}
 			else if (Pylons.NearestUsable(p.Center, t) is not { } f || !Pylons.Usable(f, out _)) pylonWhy = "身边没有能用的塔";
 			else if (f.Equals(t)) pylonWhy = "两头是同一座塔";
 			else { from = f; to = t; viaPylon = Leg(p.Center, Pylons.World(f)) + Leg(Pylons.World(t), goal) + PylonOverheadTiles; }
@@ -103,7 +109,7 @@ namespace AiTerra
 			// 选了坐塔,结果人从洞里一路走回家。回城 + 从家门口的塔坐过去只要 30+几格+104。
 			// 回城以后 Restart 不 bypass,从家出发会再比一次,自然选坐塔(_mirroredFor 挡住了再回城)
 			float viaHomePylon = float.MaxValue;
-			if (viaHome != float.MaxValue && Pylons.All.Count >= 2 && Pylons.Nearest(goal) is { } tg && Pylons.Usable(tg, out _)
+			if (!noNear && viaHome != float.MaxValue && Pylons.All.Count >= 2 && Pylons.NearestUsable(goal) is { } tg && Pylons.Usable(tg, out _)
 				&& Pylons.NearestUsable(Recall.HomeWorld(p), tg) is { } hf && Pylons.Usable(hf, out _) && !hf.Equals(tg))
 				viaHomePylon = MirrorOverheadTiles + Leg(Recall.HomeWorld(p), Pylons.World(hf)) + Leg(Pylons.World(tg), goal) + PylonOverheadTiles;
 
@@ -167,7 +173,7 @@ namespace AiTerra
 				return false;
 			}
 			Remember();
-			Last = $"{Pylons.Name(from.Value.TypeOfPylon)}→{Pylons.Name(to.Value.TypeOfPylon)}";
+			Last = from is { } f0 ? $"{Pylons.Name(f0.TypeOfPylon)}→{Pylons.Name(to.Value.TypeOfPylon)}" : $"原地→{Pylons.Name(to.Value.TypeOfPylon)}";
 			DiagLog.Write($"[pylon-route] 坐塔 {Last} 目标({gx},{gy}):{table}");
 			return true;
 		}

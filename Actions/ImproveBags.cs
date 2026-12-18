@@ -70,6 +70,12 @@ namespace AiTerra
 
 		// 无条件队内传送(NoConditionTP,默认开):不用虫洞药水,带了也不扣
 		public static bool NoConditionTP() => Loaded && (Cfg("NoConditionTP") is not bool b || b);
+		// 晶塔放宽项(默认关,只有服务器配置显式开启才为真)
+		public static bool PylonPlaceNoRestriction() => Loaded && Cfg("PylonPlaceNoRestriction") is bool b && b;
+		public static bool PylonNoNear() => Loaded && Cfg("PylonTeleNoNear") is bool b && b;
+		public static bool PylonNoNPC() => Loaded && Cfg("PylonTeleNoNPC") is bool b && b;
+		public static bool PylonNoDanger() => Loaded && Cfg("PylonTeleNoDanger") is bool b && b;
+		public static bool PylonNoBiome() => Loaded && Cfg("PylonTeleNoBiome") is bool b && b;
 
 		// 【无尽 buff 共享诊断】(11-23 主播:直播档里 Nek 身上的蛋糕块、向日葵没共享;MasterTest 两个 AI 端之间、中途重进都复现不出来)。
 		// 「更好的体验」的共享(1.8.2 反编译):每个人本机从背包+存钱罐等收集增益物品(PlayerBuffItems),变了就发 InfiniteBuffPacket,

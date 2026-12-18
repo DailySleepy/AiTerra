@@ -947,12 +947,13 @@ namespace AiTerra
                         var type = Pylons.ParseType(item);
                         if (type == null) return Day2Http.Fail("not_a_pylon", 400, item);
                         string name = Pylons.Name(type.Value);
-                        if (Pylons.Existing(type.Value) is { } have)
+                        if (!ImproveBags.PylonPlaceNoRestriction() && Pylons.Existing(type.Value) is { } have)
                             return (200, $"{{\"ok\":false,\"error\":\"pylon_exists\",\"note\":\"{name}每个世界只能有一座\",\"at\":[{have.PositionInTiles.X},{have.PositionInTiles.Y}]}}");
                         // 放之前看看这里:环境对不对、附近有家的 NPC 够不够(不够也能放,只是传不过来)
                         var at = px > 0 && py > 0 ? new Terraria.DataStructures.Point16(px, py) : new Terraria.DataStructures.Point16((int)(p.Center.X / 16), (int)(p.Center.Y / 16));
-                        bool biomeOk = Pylons.BiomeOk(type.Value, at, out string biomeWhy);
-                        bool npcOk = Terraria.GameContent.TeleportPylonsSystem.DoesPositionHaveEnoughNPCs(type.Value == Terraria.GameContent.TeleportPylonType.Victory ? 0 : 2, at);
+                        string biomeWhy = "";
+                        bool biomeOk = ImproveBags.PylonNoBiome() || Pylons.BiomeOk(type.Value, at, out biomeWhy);
+                        bool npcOk = ImproveBags.PylonNoNPC() || Terraria.GameContent.TeleportPylonsSystem.DoesPositionHaveEnoughNPCs(type.Value == Terraria.GameContent.TeleportPylonType.Victory ? 0 : 2, at);
                         string here = $"\"here\":{{\"biome_ok\":{(biomeOk ? "true" : "false")},\"biome_why\":\"{HttpServerSystem.JsonEscPublic(biomeWhy)}\",\"npcs_ok\":{(npcOk ? "true" : "false")}}}";
                         string itemName = Lang.GetItemNameValue(Pylons.ItemOf(type.Value));
                         if (px > 0 && py > 0)

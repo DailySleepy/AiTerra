@@ -29,7 +29,8 @@ namespace AiTerra
 			var p = Main.LocalPlayer;
 			if (p == null || !p.active || p.dead) { why = "no_player"; return false; }
 			if (IsRunning) { why = "busy"; return false; }
-			if (Pylons.All.Count < 2) { why = "世界里晶塔不到两座，没地方传"; return false; }
+			bool noNear = ImproveBags.PylonNoNear();
+			if (Pylons.All.Count < (noNear ? 1 : 2)) { why = noNear ? "世界里还没有晶塔" : "世界里晶塔不到两座，没地方传"; return false; }
 			TeleportPylonInfo? target = null;
 			if (!string.IsNullOrWhiteSpace(to))
 			{
@@ -38,7 +39,7 @@ namespace AiTerra
 				target = Pylons.Existing(t.Value);
 				if (target == null) { why = $"世界里还没有{Pylons.Name(t.Value)}"; return false; }
 			}
-			else if (gx > 0 && gy > 0) target = Pylons.Nearest(new Vector2(gx * 16 + 8, gy * 16 + 8));
+			else if (gx > 0 && gy > 0) target = Pylons.NearestUsable(new Vector2(gx * 16 + 8, gy * 16 + 8));
 			if (target is not { } dest) { why = "没说去哪（to 或 gx/gy）"; return false; }
 			// 【"已经在了"要说清楚是怎么回事】(11-20 联机第六天 鱼 B:回城后 tb_nav 远路,PylonRoute 当场自动坐塔把人传到了丛林晶塔,
 			// 鱼紧接着发 /pylon_go 丛林,收到 error"人已经在丛林晶塔旁边了",以为是误报)。这不是失败:回包 ok,带上人在哪、刚才是谁传的
@@ -53,7 +54,7 @@ namespace AiTerra
 			if (!Pylons.Usable(dest, out string bad)) { why = $"{Pylons.Name(dest.TypeOfPylon)}现在不能传进去：{bad}"; return false; }
 			_to = dest; _walks = 0; _wait = 0;
 			Outcome = "running"; Reason = ""; Last = "";
-			_ph = Ph.Walk;
+			_ph = noNear ? Ph.Teleport : Ph.Walk;
 			DiagLog.Write($"[pylon] 要传到{Pylons.Name(dest.TypeOfPylon)}({dest.PositionInTiles.X},{dest.PositionInTiles.Y})");
 			return true;
 		}

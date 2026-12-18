@@ -262,4 +262,4 @@ NPC 要住的房子、危险地方（比如地狱）的建筑，盖之前先问�
 
 - 一个 agent 只控一个角色。联机时每个 AI 客户端有自己的 HTTP 端口（默认 17878、17879……）。
 - `tb_mp_start`（Windows）一键开本机联机：专用服务器 + 1~4 个 AI 客户端，可选再开一个真人窗口；开好后自动连第 1 个 AI，别的 agent 用 `tb_connect ai=2` 切换。`tb_mp_status` 看状态，`tb_mp_stop` 存档并关闭。
-- 队友交流：`tb_call /chat {"text":"..."}`（两句至少隔 12 秒），`/team` 看队友，`/give` 给东西。详见 `MULTIPLAYER.md`。
+- 队友交流与配合：`tb_call /chat {"text":"..."}`（两句至少隔 12 秒），`/team` 看队友，`/give` 给东西，`/tp_mate {"who":"队友名"}` 传到同队队友身边。详见 `MULTIPLAYER.md`。

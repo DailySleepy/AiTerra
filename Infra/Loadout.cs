@@ -53,6 +53,16 @@ namespace AiTerra
 			bool noSpread = ImproveBags.Cfg("NoBiomeSpread") is bool ns ? ns : !WorldGen.AllowedToSpreadInfections;
 			if (noSpread) parts.Add("腐化/猩红/神圣不会蔓延(禁止邪恶群系蔓延开着),不用挖隔离带、不用担心家和场地被传染");
 			if (ImproveBags.Cfg("BanTombstone") is bool bt && bt) parts.Add("死了不掉墓碑");
+			if (Main.netMode == NetmodeID.MultiplayerClient && ImproveBags.NoConditionTP())
+				parts.Add("无条件队内传送开着,直接 POST /tp_mate {\"who\":\"队友名\"} 就能免费传到同队队友身边,不需要虫洞药水(带了也不扣)");
+			var pylonPerks = new List<string>();
+			if (ImproveBags.PylonNoNear()) pylonPerks.Add("无需靠近出发塔(原地直传)");
+			if (ImproveBags.PylonNoNPC()) pylonPerks.Add("无需NPC");
+			if (ImproveBags.PylonNoBiome()) pylonPerks.Add("无视群系环境");
+			if (ImproveBags.PylonNoDanger()) pylonPerks.Add("无视危险");
+			if (ImproveBags.PylonPlaceNoRestriction()) pylonPerks.Add("无限制放置");
+			if (pylonPerks.Count > 0)
+				parts.Add("晶塔限制已放宽(" + string.Join("、", pylonPerks) + "),可直接用 /pylon_go 传送");
 			if (parts.Count == 0) return "";
 			return "【更好的体验】(服务器配置现读,都已经开着,不用跟主播确认或提醒)" + string.Join(";", parts) + "\n";
 		}
