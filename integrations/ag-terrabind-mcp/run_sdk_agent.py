@@ -649,9 +649,17 @@ async def run_agent(args: argparse.Namespace) -> None:
     if args.thinking:
         model_options = GeminiModelOptions(thinking_level=ThinkingLevel(args.thinking))
 
-    if args.model and (args.api_base or model_options is not None):
+    if args.model and (args.api_base or model_options is not None or (args.vertex and (args.project or args.location))):
         endpoint_cls = VertexEndpoint if args.vertex else GeminiAPIEndpoint
         ep_kwargs: dict[str, Any] = {"api_key": args.api_key or None}
+        if args.vertex and (args.project or args.location):
+            if args.project:
+                ep_kwargs["project"] = args.project
+            if args.location:
+                ep_kwargs["location"] = args.location
+            if args.api_key and not args.api_base:
+                # VertexEndpoint 校验禁止同时传 api_key 与 project/location，除非显式提供 base_url
+                ep_kwargs["base_url"] = "https://aiplatform.googleapis.com"
         if args.api_base:
             ep_kwargs["base_url"] = args.api_base
         if model_options is not None:
@@ -811,7 +819,9 @@ def parse_args() -> argparse.Namespace:
     p.add_argument("--api-base", type=str, default="", help="自定义 API 网关地址（Vertex 模式一般无需填写）")
     p.add_argument("--model", type=str, default="", help="模型名，例如 gemini-4-hydrogen")
     p.add_argument("--thinking", type=str, default="", choices=["", "minimal", "low", "medium", "high", "xhigh"], help="思考等级：minimal/low/medium/high/xhigh")
-    p.add_argument("--vertex", action="store_true", help="启用 Vertex AI Express Mode")
+    p.add_argument("--vertex", action="store_true", help="启用 Vertex AI 模式")
+    p.add_argument("--project", type=str, default=os.environ.get("GOOGLE_CLOUD_PROJECT", ""), help="Vertex AI GCP 项目 ID/编号（默认读 GOOGLE_CLOUD_PROJECT）")
+    p.add_argument("--location", type=str, default=os.environ.get("GOOGLE_CLOUD_LOCATION", ""), help="Vertex AI 区域，如 global / us / asia-southeast1（默认读 GOOGLE_CLOUD_LOCATION）")
     p.add_argument("--heartbeat", type=int, default=300, help="空闲心跳间隔（秒），0 表示关闭，默认 300")
     p.add_argument("--human-names", type=str, default=os.environ.get("TB_HUMAN_NAMES", ""), help="真人玩家名正则（透传给 MCP 供 Boss 战过滤聊天）")
     p.add_argument("--no-push", action="store_true", help="关闭 /events 主动推送，仅保留开局、终端输入和心跳")
