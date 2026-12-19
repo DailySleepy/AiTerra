@@ -635,12 +635,21 @@ namespace AiTerra.Nav.Game
         // 先原地,再同一行左右 sideCols 列内由近到远;都不行才换行,先往下(地板)后往上,每行同样允许左右挪
         public static TilePos? NearestStandSpot(in GridOverlay world, TilePos goal, NavProfile profile, int maxReach, int sideCols = 4)
         {
-            for (int reach = 0; reach <= maxReach; reach++)
-                foreach (int row in reach == 0 ? new[] { goal.Y } : new[] { goal.Y + reach, goal.Y - reach })
-                    for (int d = 0; d <= sideCols; d++)
-                        foreach (int s in d == 0 ? new[] { 0 } : new[] { -d, d })
-                            for (int left = goal.X + s - profile.BodyCols + 1; left <= goal.X + s; left++)
-                                if (world.Walkable(left, row, profile.BodyCols, profile.BodyRows)) return new TilePos(goal.X + s, row);
+            // 先在上下 2 行(合成/交互有效范围)内找脚行不含 PlatTop 的可直落站位,避免选到孤岛工作台/平台格超时;
+            // 2 行内找不到(例如整排大片工作台)再退回全范围 Walkable,不跑去 5~8 行外
+            for (int pass = 0; pass < 2; pass++)
+            {
+                int limit = pass == 0 ? Math.Min(maxReach, 2) : maxReach;
+                for (int reach = 0; reach <= limit; reach++)
+                    foreach (int row in reach == 0 ? new[] { goal.Y } : new[] { goal.Y + reach, goal.Y - reach })
+                        for (int d = 0; d <= sideCols; d++)
+                            foreach (int s in d == 0 ? new[] { 0 } : new[] { -d, d })
+                                for (int left = goal.X + s - profile.BodyCols + 1; left <= goal.X + s; left++)
+                                    if (pass == 0
+                                        ? world.LandableUnderPlatform(left, row, profile.BodyCols, profile.BodyRows)
+                                        : world.Walkable(left, row, profile.BodyCols, profile.BodyRows))
+                                        return new TilePos(goal.X + s, row);
+            }
             return null;
         }
 

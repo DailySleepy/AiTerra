@@ -1,4 +1,4 @@
-﻿// 回归断言:dotnet run --project tests/Harness.csproj -- test
+// 回归断言:dotnet run --project tests/Harness.csproj -- test
 #if NAV_HARNESS
 using System;
 using System.Collections.Generic;
@@ -2993,6 +2993,75 @@ namespace AiTerra.Nav.Core.Tests
                 "#########");
             var fall = Go(drop.view, drop.s, new StandAt(drop.g with { Y = drop.g.Y - 4 }), Items());
             T("下落停在平台上面", fall.Status == SearchStatus.Complete && fall.Path.Last().To.Tile.Y == drop.g.Y - 4, $"{fall.Status} {Kinds(fall)}");
+
+            // 多层木平台(3 格间距,头部压上层平台) + 中层工作台:楼上 Drop+Walk、楼下 Jump+Walk 都能到
+            var benchCell = new NavCell(NavCellFlags.PlatTop | NavCellFlags.Occupied | NavCellFlags.Furniture);
+            var layered3 = Map(
+                "#............#",
+                "#............#",
+                "#..P.........#",
+                "#~~~~~~~~~~~~#",
+                "#............#",
+                "#.......G....#",
+                "#~~~~~~~~~~~~#",
+                "#............#",
+                "#............#",
+                "##############");
+            var layered3View = layered3.view.WithCells(new[] { (layered3.g.X, layered3.g.Y, benchCell), (layered3.g.X + 1, layered3.g.Y, benchCell) });
+            var dropToBench = Go(layered3View, layered3.s, new StandAt(layered3.g), Items());
+            T("3格多层平台从楼上穿到中层工作台", dropToBench.Status == SearchStatus.Complete && dropToBench.Path.Any(e => e.Kind == EdgeKind.Drop), $"{dropToBench.Status} {Kinds(dropToBench)}");
+            T("3格多层平台穿到工作台开得到", Replays(dropToBench, layered3View, layered3.s));
+
+            var belowStart3 = new TilePos(layered3.s.X, layered3.g.Y + 3);
+            var jumpToBench = Go(layered3View, belowStart3, new StandAt(layered3.g), Items());
+            T("3格多层平台从楼下跳到中层工作台", jumpToBench.Status == SearchStatus.Complete && jumpToBench.Path.Any(e => e.Kind == EdgeKind.Jump), $"{jumpToBench.Status} {Kinds(jumpToBench)}");
+            T("3格多层平台跳到工作台开得到", Replays(jumpToBench, layered3View, belowStart3));
+
+            // 多层木平台(2 格间距,腰部压上层平台):楼上 Drop、楼下 Jump 都能停在中层
+            var layered2 = Map(
+                "#............#",
+                "#............#",
+                "#..P.........#",
+                "#~~~~~~~~~~~~#",
+                "#.......G....#",
+                "#~~~~~~~~~~~~#",
+                "#............#",
+                "##############");
+            var dropMid2 = Go(layered2.view, layered2.s, new StandAt(layered2.g), Items());
+            T("2格多层平台从楼上穿到中层(腰压平台)", dropMid2.Status == SearchStatus.Complete && dropMid2.Path.Any(e => e.Kind == EdgeKind.Drop), $"{dropMid2.Status} {Kinds(dropMid2)}");
+            T("2格多层平台穿到中层开得到", Replays(dropMid2, layered2.view, layered2.s));
+
+            var belowStart2 = new TilePos(layered2.s.X, layered2.g.Y + 2);
+            var jumpMid2 = Go(layered2.view, belowStart2, new StandAt(layered2.g), Items());
+            T("2格多层平台从楼下跳到中层(腰压平台)", jumpMid2.Status == SearchStatus.Complete && jumpMid2.Path.Any(e => e.Kind == EdgeKind.Jump), $"{jumpMid2.Status} {Kinds(jumpMid2)}");
+            T("2格多层平台跳到中层开得到", Replays(jumpMid2, layered2.view, belowStart2));
+
+            // NearestStandSpot 边界:连续满排工作台、上方 5 行有空平台时:
+            // 1) 上方空着:选在工作台顶上(Y-1),不跑去 5 行外;
+            // 2) 上方 1~2 行也铺满平台(2 行内无直落点):退回原行(Y),不跑去 5 行外
+            var fullBench = Map(
+                "#.............#",
+                "#.............#",
+                "#..~~~~~~~~~..#",
+                "#.............#",
+                "#.............#",
+                "#.............#",
+                "#.............#",
+                "#..~~~.G.~~~..#",
+                "###############");
+            var fullBenchCells = Enumerable.Range(1, 13).Select(x => (x, fullBench.g.Y, benchCell));
+            var fullBenchWorld = new GridOverlay(fullBench.view.WithCells(fullBenchCells));
+            var pickedTop = AiTerra.Nav.Game.RoutePlanner.NearestStandSpot(fullBenchWorld, fullBench.g, profile, 8);
+            T("满排工作台优先站顶上不跑5行外", pickedTop == fullBench.g with { Y = fullBench.g.Y - 1 }, $"got={pickedTop}");
+            var cappedCells = Enumerable.Range(1, 13).SelectMany(x => new[]
+            {
+                (x, fullBench.g.Y, benchCell),
+                (x, fullBench.g.Y - 1, benchCell),
+                (x, fullBench.g.Y - 2, benchCell),
+            });
+            var cappedWorld = new GridOverlay(fullBench.view.WithCells(cappedCells));
+            var pickedSame = AiTerra.Nav.Game.RoutePlanner.NearestStandSpot(cappedWorld, fullBench.g, profile, 8);
+            T("2行内无直落点时退回原行不跑5行外", pickedSame == fullBench.g, $"got={pickedSame} want={fullBench.g}");
         }
 
         static void MineUp()

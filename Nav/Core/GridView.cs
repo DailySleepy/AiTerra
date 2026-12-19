@@ -594,6 +594,17 @@ namespace AiTerra.Nav.Core
         public bool Walkable(int x, int y, int cols = DefaultBodyCols, int rows = DefaultBodyRows) =>
             CanOccupy(x, y, cols, rows) && (BodyFlags(x, y, cols, rows) & NavCellFlags.Honey) == 0;
 
+        // 允许头部和腰部(y-rows+1..y-1)压着上层平台,只要求脚所在行(y)不含 PlatTop 且可停留。
+        // 用于紧凑多层平台(层间距 2~3 格)的 Jump 与 Drop 落点:头/腰压平台在原版完全站得住,
+        // 脚行不含 PlatTop 则避免直接落进平台/工作台格内被其顶面提前接住,也保留竖排紧挨平台一次穿到底的行为
+        public bool LandableUnderPlatform(int x, int y, int cols = DefaultBodyCols, int rows = DefaultBodyRows)
+        {
+            if (!HasSupport(x, y, cols)) return false;
+            for (int i = 0; i < cols; i++)
+                if (this[x + i, y].Has(NavCellFlags.PlatTop)) return false;
+            return (BodyFlags(x, y, cols, rows) & (BodyBlocking | BodyUnsafe | NavCellFlags.Honey)) == 0;
+        }
+
         // 【贴地走过去的终点:身子里的水上漂液面不挡】(11-28 G3,11-27 鱼 #256/#257 (1920~1931,394~398) 连 12 次「施工后终点站不住」,
         // 两趟都报 execution_mismatch)。人泡在水坑底下往右挖台阶,有无尽水上漂时快照把液面那格(上面一格没水)记成 PlatTop
         // (NavSnapshot.CellAt);挖开的格放进了水,水位跟着变,液面那行落进了下一级台阶的身子里,Standable 见身子压着 PlatTop 就不认。

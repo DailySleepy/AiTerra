@@ -36,9 +36,16 @@ namespace AiTerra.Nav.Game
                 if (Predicates.InBounds(t.X, y) && Main.tile[t.X, y].LiquidAmount > 0) return false;
             for (int x = t.X - 1; x <= t.X + 1; x++)
                 for (int y = t.Y; y <= t.Y + MinRows; y++)
-                    if (Predicates.CanStand(x, y)) return false;
+                    if (CanOccupyHere(x, y)) return false;
             return true;
         }
+
+        // 脚下有地面或平台,且人高 3 格内没有真正挡路的实心砖墙。
+        // 不用 Predicates.CanStand:它的 Headroom 把木平台(tileSolid=true)当实心墙,
+        // 家里多层木平台(层间距 2~3 格)上的工作台会被误判成空中目标报 air_unreachable
+        static bool CanOccupyHere(int x, int y)
+            => Predicates.InBounds(x, y) && Predicates.InBounds(x, y - 2) && Predicates.IsGround(x, y + 1)
+                && !Predicates.IsWall(x, y) && !Predicates.IsWall(x, y - 1) && !Predicates.IsWall(x, y - 2);
 
         // 从地上起跳按住跳一直往上,最多能升多少行。逐帧推:起跳那几帧匀速,接着翅膀(原版 WingMovement 竖直部分,
         // 和 JumpTable.WingStep 同一套),飞行时间用完再靠惯性滑到顶。没翅膀(或 /nav_caps 关了翅膀)只算跳。

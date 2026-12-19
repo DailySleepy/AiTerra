@@ -51,7 +51,7 @@ namespace AiTerra.Nav.Core
             {
                 if (!RowClear(world, feet, cols, rows)) return false;
                 if (feet == ToFeet) return true;
-                if (Falling && world.CanStand(Col, feet, cols, rows)) return false;
+                if (Falling && (world.CanStand(Col, feet, cols, rows) || world.LandableUnderPlatform(Col, feet, cols, rows))) return false;
             }
         }
 
@@ -227,6 +227,7 @@ namespace AiTerra.Nav.Core
 
         bool EndHolds(in GridOverlay step) =>
             Kind == EdgeKind.Walk ? step.Walkable(To.Tile.X, To.Tile.Y, BodyCols, BodyRows)
+            : Kind is EdgeKind.Jump or EdgeKind.Drop ? step.LandableUnderPlatform(To.Tile.X, To.Tile.Y, BodyCols, BodyRows)
             : WadesToEnd ? step.StandableWading(To.Tile.X, To.Tile.Y, BodyCols, BodyRows)
             : step.Standable(To.Tile.X, To.Tile.Y, BodyCols, BodyRows);
 
@@ -270,7 +271,6 @@ namespace AiTerra.Nav.Core
                         : "放不下";
                     return $"施工 {edit.Kind}({edit.Tile.X},{edit.Tile.Y}) {why},格子 {c.Flags}";
                 }
-                step = step.With(edit.Tile.X, edit.Tile.Y, edit.Cell);
             }
             if (Jump != null && !Jump.Fits(step, JumpCol, From.Tile.Y)) return "跳跃轨迹撞了";
             if (Grapple != null && !GrappleSim.Replays(world, Grapple, step)) return "钩爪仿真对不上";
@@ -848,7 +848,7 @@ namespace AiTerra.Nav.Core
                 if (!w.HasSupport(x, row, _cols)) continue;
                 // 脚下只有薄冰、落差够砸碎(原版 CheckIceBreak,落地 vy>7):落不住,这条掉落不要
                 if (OnThinIceOnly(w, x, row) && _ctx.Jumps.BreaksIceFalling(row - fallFromY, IceWaterDepthPx(w, x, row))) return false;
-                if (Standable(w, x, row)) { land = row; return true; }
+                if (Standable(w, x, row) || (!stopAtFirstSupport && w.LandableUnderPlatform(x, row, _cols, _rows))) { land = row; return true; }
                 if (stopAtFirstSupport) return false;
 
                 // Drop 时按住 Down 继续穿平台,碰到实心就停在一个站不住的位置,不算落点
@@ -957,7 +957,7 @@ namespace AiTerra.Nav.Core
             foreach (var (dx, dy) in jumps.Keys)
             {
                 if (dy == 0 && Math.Abs(dx) <= 1) continue;
-                bool landing = w.StandableFast(x + dx, y + dy, _cols, _rows);
+                bool landing = w.StandableFast(x + dx, y + dy, _cols, _rows) || w.LandableUnderPlatform(x + dx, y + dy, _cols, _rows);
                 if (!landing && !mayUnknown(x + dx, y + dy)) continue;
                 var prims = jumps.Get(dx, dy);
                 List<JumpPrim> fits = null;
@@ -1061,7 +1061,7 @@ namespace AiTerra.Nav.Core
             {
                 if (dy == 0 && Math.Abs(dx) <= 1 || onlySteer != 0 && Math.Sign(dx) != onlySteer) continue;   // 走路就能到;带速表只要往跑的方向的
 
-                bool landing = w.StandableFast(x + dx, y + dy, _cols, _rows);
+                bool landing = w.StandableFast(x + dx, y + dy, _cols, _rows) || w.LandableUnderPlatform(x + dx, y + dy, _cols, _rows);
                 if (!landing && !MayTouchUnknown(w, x + dx, y + dy)) continue;
                 foreach (var prim in jumps.Get(dx, dy))
                 {
