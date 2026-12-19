@@ -116,7 +116,7 @@ def build_system_instructions(
     if name:
         extra.append(
             f"- 你的角色/Agent 标识为 `{name}`，请使用工作区根目录的独立清单文件 `aitrra-任务清单-{name}.md` 与独立日记文件 `aitrra-日记-{name}.md`"
-            "（不要把 `sessions/*.log.md` 当成清单；`tb_connect` 连上世界后会自动初始化缺失文件；日常只读写清单，新开会话或被压缩后全量读一次日记，有值得记住的事时往日记只追加不删改）。"
+            "（不要把 `sessions/*.log.md` 当成清单；`tb_connect` 连上世界后会自动初始化缺失文件；日常只读写清单，新开会话或被压缩后全量读一次日记。"
         )
 
     head = ""
