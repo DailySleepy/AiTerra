@@ -10,6 +10,7 @@ using Terraria.Chat;
 using Terraria.ID;
 using Terraria.Localization;
 using Terraria.ModLoader;
+using Terraria.ModLoader.IO;
 
 namespace AiTerra;
 
@@ -79,6 +80,9 @@ public class TeamChat : ModSystem
 	// 发送前：数字后只要不是数字/英文字母（含行尾、中文、空格、标点）即展开，同时跳过邮箱等前面紧贴字母数字的情况
 	static readonly Regex InlineMentionRe = new(@"(?<![A-Za-z0-9_])[@＠]([1-9]\d*)([^\dA-Za-z_])", RegexOptions.Compiled);
 	static readonly Regex SendMentionRe = new(@"(?<![A-Za-z0-9_])[@＠]([1-9]\d*)(?![0-9A-Za-z_])", RegexOptions.Compiled);
+	// 匹配原版/tML 物品链接 [i:ID]、[i/p前缀:ID]、[i/s数量:ID]、[i/dBase64:ID] 及 BetterExperience [itemhover/t:ID]
+	// Base64 含 '/'、'+'、'='，故选项部分匹配到 ':' 或 ']' 为止
+	static readonly Regex ItemLinkRe = new(@"\[(?:i|itemhover)(?:/([^:\]]+))?:(\d+)\]", RegexOptions.Compiled | RegexOptions.IgnoreCase);
 	static readonly string[] AllMentionAliases = { "all", "所有人", "大家", "全体" };
 	static readonly string MpLastPath = Path.Combine(
 		Environment.GetFolderPath(Environment.SpecialFolder.MyDocuments),
@@ -310,6 +314,110 @@ public class TeamChat : ModSystem
 		orig(message);
 	}
 
+	internal static bool HasMeaningfulChatText(string s)
+	{
+		if (string.IsNullOrEmpty(s)) return false;
+		foreach (char c in s)
+		{
+			if (char.IsLetterOrDigit(c) || c is '?' or '？') return true;
+		}
+		return false;
+	}
+
+	internal static bool TryDecodeChatItemLinks(
+		string msg,
+		Func<int, string> getItemName,
+		Func<int, string> getPrefixName,
+		Func<string, string> decodeBase64Item,
+		out string decoded,
+		out bool drop,
+		out bool itemLinkOnly)
+	{
+		decoded = msg ?? "";
+		drop = false;
+		itemLinkOnly = false;
+		if (string.IsNullOrWhiteSpace(msg))
+		{
+			drop = true;
+			return false;
+		}
+
+		bool hasLink = false;
+		string stripped = ItemLinkRe.Replace(msg, "");
+		decoded = ItemLinkRe.Replace(msg, m =>
+		{
+			hasLink = true;
+			string opts = m.Groups[1].Success ? m.Groups[1].Value : "";
+			int.TryParse(m.Groups[2].Value, out int itemId);
+
+			// tML 扩展格式 [i/d<base64>:<id>]：优先用原生 ItemIO 反序列化（带完整模组名/词条/数量）
+			if (opts.Length > 1 && (opts[0] == 'd' || opts[0] == 'D') && decodeBase64Item != null)
+			{
+				try
+				{
+					string label = decodeBase64Item(opts.Substring(1));
+					if (!string.IsNullOrWhiteSpace(label)) return "[" + label + "]";
+				}
+				catch { /* 失败退回 itemId 查表 */ }
+			}
+
+			int prefix = 0;
+			int stack = 1;
+			if (opts.Length > 0 && opts[0] != 'd' && opts[0] != 'D')
+			{
+				foreach (string rawPart in opts.Split(',', ';'))
+				{
+					string part = rawPart.Trim();
+					if (part.Length < 2) continue;
+					if ((part[0] == 'p' || part[0] == 'P') && int.TryParse(part.Substring(1), out int pVal)) prefix = pVal;
+					else if ((part[0] == 's' || part[0] == 'S') && int.TryParse(part.Substring(1), out int sVal)) stack = Math.Max(1, sVal);
+				}
+			}
+
+			string name = "";
+			if (itemId > 0 && getItemName != null)
+			{
+				try { name = (getItemName(itemId) ?? "").Trim(); } catch { name = ""; }
+			}
+			if (string.IsNullOrEmpty(name)) name = itemId > 0 ? $"物品#{itemId}" : "物品";
+
+			string prefixName = "";
+			if (prefix > 0 && getPrefixName != null)
+			{
+				try { prefixName = (getPrefixName(prefix) ?? "").Trim(); } catch { prefixName = ""; }
+			}
+			string full = string.IsNullOrEmpty(prefixName) ? name : $"{prefixName} {name}";
+			if (stack > 1) full += $"×{stack}";
+			return "[" + full + "]";
+		});
+
+		bool hasText = HasMeaningfulChatText(stripped);
+		if (!hasLink && !hasText)
+		{
+			drop = true;
+			return false;
+		}
+		itemLinkOnly = hasLink && !hasText;
+		return true;
+	}
+
+	static string DecodeBase64ItemLabel(string b64)
+	{
+		var item = ItemIO.FromBase64(b64);
+		if (item == null || item.IsAir) return null;
+		string name = item.AffixName();
+		if (string.IsNullOrWhiteSpace(name)) name = item.Name;
+		if (string.IsNullOrWhiteSpace(name)) return null;
+		name = name.Trim();
+		return item.stack > 1 ? $"{name}×{item.stack}" : name;
+	}
+
+	static string GetPrefixDisplayName(int prefixId)
+	{
+		if (prefixId <= 0 || prefixId >= Lang.prefix.Length) return "";
+		return Lang.prefix[prefixId]?.Value ?? "";
+	}
+
 	static void OnDisplay(On_ChatHelper.orig_DisplayMessage orig, NetworkText text, Color color, byte author)
 	{
 		// 显示跟语音同出(11-19,见 ChatDelay):对话自动念开着时玩家的话先压住,等 overlay 念到再显示;下面的 player_chat 照常马上推
@@ -317,8 +425,9 @@ public class TeamChat : ModSystem
 		try
 		{
 			if (Main.netMode != NetmodeID.MultiplayerClient || author >= Main.maxPlayers || author == Main.myPlayer) return;
-			string msg = text?.ToString();
-			if (string.IsNullOrWhiteSpace(msg)) return;
+			string rawMsg = text?.ToString();
+			if (!TryDecodeChatItemLinks(rawMsg, Lang.GetItemNameValue, GetPrefixDisplayName, DecodeBase64ItemLabel, out string msg, out bool drop, out bool itemLinkOnly) || drop)
+				return;
 			string from = Main.player[author]?.name ?? "";
 			string myName = Main.LocalPlayer?.name ?? "";
 			bool routing = ServerConfig.MentionRoutingEnabled;
@@ -327,10 +436,11 @@ public class TeamChat : ModSystem
 				+ ",\"text\":\"" + HttpServerSystem.JsonEscPublic(msg) + "\""
 				+ ",\"mentions\":" + JsonStringArray(mentions)
 				+ ",\"addressed_to_me\":" + (addressedToMe ? "true" : "false")
-				+ ",\"mention_routing\":" + (routing ? "true" : "false") + "}");
-			DiagLog.Write($"[chat] <{from}> {msg}");
-			if (!routing || addressedToMe)
-				IdleWatcher.OnChat(from, msg);   // 主播说「待命」「自由活动」(11-24)；点名路由开启且 @别人 时不误触发自己
+				+ ",\"mention_routing\":" + (routing ? "true" : "false")
+				+ ",\"item_link_only\":" + (itemLinkOnly ? "true" : "false") + "}");
+			DiagLog.Write($"[chat] <{from}> {msg}" + (itemLinkOnly ? " [纯链接旁听]" : ""));
+			if (!itemLinkOnly && (!routing || addressedToMe))
+				IdleWatcher.OnChat(from, msg);   // 主播说「待命」「自由活动」(11-24)；纯物品链接或点名路由开启且 @别人 时不误触发自己
 		}
 		catch (Exception e) { DiagLog.Write("[chat] event failed: " + e.Message); }
 	}

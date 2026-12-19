@@ -101,9 +101,11 @@ async function main() {
 
   let failStreak = 0;
   const overheard = [];
-  const isOtherMention = typeof upstream.isOtherMentionChat === 'function'
-    ? (e) => upstream.isOtherMentionChat(e, { myName: opts.name })
-    : () => false;
+  const isPassive = typeof upstream.isPassiveChat === 'function'
+    ? (e) => upstream.isPassiveChat(e, { myName: opts.name })
+    : (typeof upstream.isOtherMentionChat === 'function'
+      ? (e) => upstream.isOtherMentionChat(e, { myName: opts.name })
+      : () => false);
 
   while (Date.now() < deadline) {
     const remain = deadline - Date.now();
@@ -135,7 +137,7 @@ async function main() {
           continue;
         }
         if (e.type === 'player_chat') {
-          if (isOtherMention(e)) {
+          if (isPassive(e)) {
             const d = e.data || {};
             const t = e.t ? new Date(e.t).toTimeString().slice(0, 8) : '';
             overheard.push(`· ${t} 队友「${d.from || '?'}」：${String(d.text || '').slice(0, 240)}`);

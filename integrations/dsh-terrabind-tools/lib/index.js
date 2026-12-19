@@ -175,6 +175,17 @@ function isOtherMentionChat(e, opts = {}) {
   return true;
 }
 
+// 判断一条 player_chat 是否属于纯物品链接（不带文字、不带 @；不管点名路由是否开启都只旁听不打断）。
+function isItemLinkOnlyChat(e) {
+  if (!e || e.type !== 'player_chat') return false;
+  return Boolean(e.data && e.data.item_link_only === true);
+}
+
+// 统一判断一条 player_chat 是否应静默旁听（不唤醒、不打断等待）：纯物品链接，或点名路由开启且仅 @ 了别人。
+function isPassiveChat(e, opts = {}) {
+  return isItemLinkOnlyChat(e) || isOtherMentionChat(e, opts);
+}
+
 function recordOverheard(e) {
   if (!e || e.type !== 'player_chat') return;
   if (typeof e.seq === 'number') {
@@ -211,7 +222,7 @@ function consumeOverheardSection() {
 
 function isWake(e) {
   const d = e.data || {};
-  if (e.type === 'player_chat' && isOtherMentionChat(e)) return false;
+  if (e.type === 'player_chat' && isPassiveChat(e)) return false;
   if (e.type === 'task_done') return ev.pending.has(d.task);
   // 宏任务里的每段寻路（annotate 判成 inner）不算模型自己发的那趟导航
   if (e.type === 'nav_done') return ev.navPending && e._kind !== 'inner';
@@ -668,7 +679,7 @@ function fmtEvents(list, budget = EVENTS_BUDGET, opts = {}) {
           continue;
         }
     }
-    if (e.type === 'player_chat' && isOtherMentionChat(e)) {
+    if (e.type === 'player_chat' && isPassiveChat(e)) {
       if (Array.isArray(opts.overheardOut)) {
         opts.overheardOut.push({ seq: e.seq, t, from: d.from || '?', text: String(d.text || '') });
       } else {
@@ -935,7 +946,7 @@ async function pusher() {
       if (!fresh.length) { ev.peek = Math.max(next, since); continue; }
       if (ev.inflight > 0) { ev.peek = next; continue; }
       if (!fresh.some(wakes)) {
-        for (const e of fresh) if (isOtherMentionChat(e)) recordOverheard(e);
+        for (const e of fresh) if (isPassiveChat(e)) recordOverheard(e);
         ev.peek = next;
         continue;
       }
@@ -949,12 +960,12 @@ async function pusher() {
       const list = annotate(all.events);
       // 合并窗口里可能有工具跑过、把触发那条事件连同游标一起带走了。剩下的要是没一条值得叫醒,就别推
       if (!list.length || !list.some(wakes)) {
-        for (const e of list) if (isOtherMentionChat(e)) recordOverheard(e);
+        for (const e of list) if (isPassiveChat(e)) recordOverheard(e);
         ev.peek = all.next;
         continue;
       }
       const running = await sessionRunning();
-      const urgent = list.some((e) => STEER_TYPES.has(e.type) && !isOtherMentionChat(e));
+      const urgent = list.some((e) => STEER_TYPES.has(e.type) && !isPassiveChat(e));
       if (running === true && !urgent) {
         if (!heldSince) heldSince = Date.now();
         if (Date.now() - heldSince < PUSH_HOLD_MAX_MS) {
@@ -1750,14 +1761,14 @@ ${await whereW()}`);
             if ((e.type === 'boss_defeated' || (e.type === 'boss_gone' && !d.others_left)) && !bossGrace) bossGrace = Date.now() + 6000;
             if (e.type === 'died' || e.type === 'boss_dawn_risk') return true;
             if (e.type === 'player_chat') {
-              if (isOtherMentionChat(e)) return false;
+              if (isPassiveChat(e)) return false;
               return HUMAN_RE ? HUMAN_RE.test(String(d.from || '')) : true;
             }
             if ((e.type === 'task_done' || e.type === 'nav_done') && e._pend && !e._kind?.startsWith('inner')) return true;
             if (e.type === 'task_done' && want.has(String(d.task || ''))) return true;
             return want.has(e.type) && !STEER_TYPES.has(e.type);
           }
-          if (e.type === 'player_chat' && isOtherMentionChat(e)) return false;
+          if (e.type === 'player_chat' && isPassiveChat(e)) return false;
           if (STEER_TYPES.has(e.type)) return true;
           if (e.type === 'task_done' && want.has(String(d.task || ''))) return true;
           // 自己发出的任务结束、自己发的导航到没到,
@@ -3454,4 +3465,4 @@ ${await whereNow()}`);
   });
 }
 
-export { WAKE_ALWAYS, STEER_TYPES, RESUME_WAKE_MS, LOOP_RULES, REPEAT_GUARDED, fmtEvents, fmtEvent, isOtherMentionChat };
+export { WAKE_ALWAYS, STEER_TYPES, RESUME_WAKE_MS, LOOP_RULES, REPEAT_GUARDED, fmtEvents, fmtEvent, isOtherMentionChat, isItemLinkOnlyChat, isPassiveChat };
