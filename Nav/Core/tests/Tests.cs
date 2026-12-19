@@ -1453,6 +1453,20 @@ namespace AiTerra.Nav.Core.Tests
                     var gone = before.With(dig.Tile.X, dig.Tile.Y, default(NavCell));
                     T("要挖的格已经空了前置照样成立", stairEdge.PreconditionsHold(gone, Items(), new NavProfile { PickPower = 40 }),
                         stairEdge.WhyNot(gone, Items(), new NavProfile { PickPower = 40 }));
+                    // 12-18 地狱跑道下方 (4482,1708):Clear 格已空但带 Wade/Water/水上漂液面,照常放行;未免疫岩浆/危险照旧拒绝
+                    var goneWade = before.With(dig.Tile.X, dig.Tile.Y, new NavCell(NavCellFlags.Wade, 0, 255));
+                    T("要挖的格已空且是Wade前置照样成立", stairEdge.PreconditionsHold(goneWade, Items(), new NavProfile { PickPower = 40 }),
+                        stairEdge.WhyNot(goneWade, Items(), new NavProfile { PickPower = 40 }));
+                    var goneWadeSurf = before.With(dig.Tile.X, dig.Tile.Y, new NavCell(NavCellFlags.Wade | NavCellFlags.PlatTop, 0, 200));
+                    T("要挖的格已空且是Wade液面前置照样成立", stairEdge.PreconditionsHold(goneWadeSurf, Items(), new NavProfile { PickPower = 40 }),
+                        stairEdge.WhyNot(goneWadeSurf, Items(), new NavProfile { PickPower = 40 }));
+                    var goneWater = before.With(dig.Tile.X, dig.Tile.Y, new NavCell(NavCellFlags.Water, 0, 255));
+                    T("要挖的格已空且是Water(WetDig)前置照样成立", stairEdge.PreconditionsHold(goneWater, Items(), new NavProfile { PickPower = 40, WetDig = true }),
+                        stairEdge.WhyNot(goneWater, Items(), new NavProfile { PickPower = 40, WetDig = true }));
+                    var goneLava = before.With(dig.Tile.X, dig.Tile.Y, new NavCell(NavCellFlags.Lava, 0, 255));
+                    T("要挖的格变成未免疫岩浆前置不成立", !stairEdge.PreconditionsHold(goneLava, Items(), new NavProfile { PickPower = 40 }), "变成岩浆还放行");
+                    var goneHazard = before.With(dig.Tile.X, dig.Tile.Y, new NavCell(NavCellFlags.Hazard));
+                    T("要挖的格变成危险前置不成立", !stairEdge.PreconditionsHold(goneHazard, Items(), new NavProfile { PickPower = 40 }), "变成危险还放行");
                     var lead = stairEdge.Require.First();
                     var noStep = before.With(lead.Tile.X, lead.Tile.Y, default(NavCell));
                     T("台阶那格没了前置不成立", !stairEdge.PreconditionsHold(noStep, Items(), new NavProfile { PickPower = 40 }), "台阶没了还放行");

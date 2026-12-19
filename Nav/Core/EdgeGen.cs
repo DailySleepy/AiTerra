@@ -206,8 +206,10 @@ namespace AiTerra.Nav.Core
             var step = world;
             foreach (var edit in Edits)
             {
-                if (!EditAllowed(edit, step, profile, rules) && !AlreadyCleared(edit, step)) return false;
-                step = step.With(edit.Tile.X, edit.Tile.Y, edit.Cell);
+                if (EditAllowed(edit, step, profile, rules))
+                    step = step.With(edit.Tile.X, edit.Tile.Y, edit.Cell);
+                else if (!AlreadyCleared(edit, step))
+                    return false;
             }
 
             if (Jump != null && !Jump.Fits(step, JumpCol, From.Tile.Y)) return false;
@@ -231,12 +233,19 @@ namespace AiTerra.Nav.Core
         // 【要挖的格已经空了 = 这一步已经做完】(11-23 寻路校准实跑,MasterTest 题 1 (2529,1362) 每次必现):
         // 规划时 (2531..2532,1361) 是一个跨两格的物件(碎石堆这类),规划当两格各挖一次;前一条 MineForward 挖了 2531 那半,
         // 整个物件碎掉,2532 也空了。下一条 MineStairUp 复核时 CanClear 见"空格没东西可清"返回 false,前置不成立、重规划。
-        // 执行端本来就把已空的格当挖完(EdgeExec.Finished),这里跟它一致:Clear 的格已经没有东西就放行
-        // 只认"纯空气"(除了背景墙什么都没有):变成水/岩浆/未知/危险的格照旧判失败,规划器碰到它们也不会出这条边
-        // (闭环测试"前置不比生成宽松");MineTarget 挖的就是目标那格,目标没了不算做完
-        bool AlreadyCleared(in TileEdit edit, in GridOverlay world) =>
-            edit.Kind == EditKind.Clear && Kind != EdgeKind.MineTarget
-            && (world[edit.Tile.X, edit.Tile.Y].Flags & ~NavCellFlags.Wall) == NavCellFlags.None;
+        // 执行端本来就把已空的格当挖完(EdgeExec.Finished),这里跟它一致:Clear 的格已经没有东西就放行。
+        // 12-18 地狱跑道下方 (4482,1708) MineStairUp 复核 Clear(4481,1705) 报「空格没东西可清,格子 Wade」:
+        // 允许保留无害的非阻挡标志(Wall、Wade、Water、水上漂液面 PlatTop);命中时不覆写 step,让后续 CanClear/Jump/Sweeps/EndHolds
+        // 按现场真实液态校验,不破坏闭环测试"前置不比生成宽松"。未免疫岩浆/蜂蜜/未知/危险照旧判失败;MineTarget 挖的就是目标本身,不算做完
+        const NavCellFlags AlreadyClearedAllowed = NavCellFlags.Wall | NavCellFlags.Wade | NavCellFlags.Water | NavCellFlags.PlatTop;
+
+        bool AlreadyCleared(in TileEdit edit, in GridOverlay world)
+        {
+            if (edit.Kind != EditKind.Clear || Kind == EdgeKind.MineTarget) return false;
+            var flags = world[edit.Tile.X, edit.Tile.Y].Flags;
+            if ((flags & ~AlreadyClearedAllowed) != NavCellFlags.None) return false;
+            return (flags & NavCellFlags.PlatTop) == 0 || (flags & (NavCellFlags.Water | NavCellFlags.Wade)) != 0;
+        }
 
         // 【前置不成立到底是哪一项】(11-23 寻路校准实跑:MasterTest 题 1 每次都在同一级挖楼梯报"前置不成立",日志看不出原因)。
         // 照 PreconditionsHold 的顺序再走一遍,返回第一项没过的检查和相关格子;只给日志用,不影响判断
@@ -251,7 +260,9 @@ namespace AiTerra.Nav.Core
             var step = world;
             foreach (var edit in Edits)
             {
-                if (!EditAllowed(edit, step, profile, rules) && !AlreadyCleared(edit, step))
+                if (EditAllowed(edit, step, profile, rules))
+                    step = step.With(edit.Tile.X, edit.Tile.Y, edit.Cell);
+                else if (!AlreadyCleared(edit, step))
                 {
                     var c = step[edit.Tile.X, edit.Tile.Y];
                     string why = edit.Kind == EditKind.Clear
