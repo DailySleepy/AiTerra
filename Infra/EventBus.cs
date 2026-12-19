@@ -25,6 +25,9 @@ namespace AiTerra
 			{ Seq = seq; UnixMs = ms; Tick = tick; Type = type; Json = json; }
 		}
 
+		// 进程级唯一标识:游戏重启后 _seq 从 0 重新开始,外部客户端据此立刻重置游标,避免被旧游标吞掉全部事件
+		public static readonly string BootId = Guid.NewGuid().ToString("N").Substring(0, 12);
+
 		const int Cap = 1024;
 		static readonly object _lock = new();
 		static readonly Queue<Entry> _ring = new();
@@ -133,7 +136,8 @@ namespace AiTerra
 		public static string ToJson(List<Entry> list, long nowSeq, long next, bool paused, List<Entry> highlights = null)
 		{
 			var sb = new StringBuilder(256 + list.Count * 96);
-			sb.Append("{\"ok\":true,\"now_seq\":").Append(nowSeq)
+			sb.Append("{\"ok\":true,\"boot_id\":\"").Append(BootId)
+			  .Append("\",\"now_seq\":").Append(nowSeq)
 			  .Append(",\"next\":").Append(next)
 			  .Append(",\"count\":").Append(list.Count)
 			  .Append(",\"paused\":").Append(paused ? "true" : "false")

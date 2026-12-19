@@ -117,6 +117,9 @@ const WAKE_ALWAYS = new Set(['boss_dawn_risk', 'boss_loot_dropped', 'boss_regrou
 const ended = new Set();
 const ev = {
   cursor: null,       // 下次 /events 的 since；null = 还没对过表
+  peek: null,         // pusher() 的临时前瞻游标，放进 ev 以便 resetEventState() 同步清零
+  epoch: 0,           // 每次 resetEventState() 递增，丢弃跨重置的旧在飞响应
+  bootId: null,       // 当前游戏进程的 boot_id；变化或 now_seq < cursor 时说明游戏重启了
   inflight: 0,        // 正在执行的 tb_* 数，>0 时事件归工具结果，pusher 不碰
   sessionId: null,    // 最近调过 tb_* 的会话，事件推给它
   watch: false,       // 自动推送开关（插件配置 push / 环境变量 AITERRA_PUSH / tb_watch），默认关
@@ -194,11 +197,16 @@ function recordOverheard(e) {
   }
 }
 
+function formatOverheardLines(items) {
+  if (!items || !items.length) return '';
+  const lines = items.map((x) => `· ${hhmmss(x.t)} 队友「${x.from}」：${String(x.text || '').slice(0, 240)}`);
+  return `期间公屏旁听（@了别人，供了解队友动态；无需逐条回复，有需要或想接梗时可顺口搭一句）：\n${lines.join('\n')}`;
+}
+
 function consumeOverheardSection() {
   if (!ev.overheard.length) return '';
   const items = ev.overheard.splice(0, ev.overheard.length);
-  const lines = items.map((x) => `· ${hhmmss(x.t)} 队友「${x.from}」：${x.text.slice(0, 240)}`);
-  return `期间公屏旁听（@了别人，供了解队友动态；无需逐条回复，有需要或想接梗时可顺口搭一句）：\n${lines.join('\n')}`;
+  return formatOverheardLines(items);
 }
 
 function isWake(e) {
@@ -319,6 +327,25 @@ function notePending(list) {
   }
 }
 
+function syncServerBoot(r) {
+  if (!r || typeof r !== 'object') return false;
+  const newBoot = typeof r.boot_id === 'string' && r.boot_id ? r.boot_id : null;
+  const nowSeq = typeof r.now_seq === 'number' ? r.now_seq : null;
+  const bootChanged = Boolean(newBoot && ev.bootId && newBoot !== ev.bootId);
+  const seqRewound = Boolean(nowSeq !== null && ev.cursor !== null && nowSeq < ev.cursor);
+  if (bootChanged || seqRewound) {
+    const oldCursor = ev.cursor;
+    const oldBoot = ev.bootId;
+    resetEventState();
+    ev.bootId = newBoot;
+    ev.cursor = nowSeq ?? 0;
+    ev.log(`检测到游戏进程重启或事件序号重置（boot ${oldBoot || '?'}→${newBoot || '?'}，游标 ${oldCursor}→${ev.cursor}），已重置事件状态`);
+    return true;
+  }
+  if (newBoot && !ev.bootId) ev.bootId = newBoot;
+  return false;
+}
+
 async function fetchEvents({ since = null, timeoutMs = 0, limit = 100, signal } = {}) {
   const q = new URLSearchParams();
   if (since !== null && since !== undefined) q.set('since', String(since));
@@ -332,7 +359,11 @@ async function fetchEvents({ since = null, timeoutMs = 0, limit = 100, signal } 
     const res = await fetch(`${BASE}/events?${q}`, { signal: ctl.signal });
     const text = await res.text();
     if (!res.ok) throw new Error(`/events -> HTTP ${res.status}: ${text.slice(0, 200)}`);
-    return JSON.parse(text);
+    const data = JSON.parse(text);
+    if (syncServerBoot(data)) {
+      return { ...data, _restarted: true, events: [], highlights: [], next: ev.cursor };
+    }
+    return data;
   } finally {
     clearTimeout(timer);
     if (signal) signal.removeEventListener('abort', onAbort);
@@ -349,7 +380,10 @@ async function ensureCursor() {
 // 非阻塞：拿走游标之后的全部事件（一页 500 条，翻到拿完，最多 8 页）
 async function drainEvents(signal) {
   await ensureCursor();
-  const { events, next } = await fetchAll(ev.cursor, signal);
+  const { events, next, restarted } = await fetchAll(ev.cursor, signal);
+  if (restarted) {
+    return [{ type: '_gap', t: Date.now(), data: { lost: 0, text: `检测到游戏进程已重启，事件游标已重置至 ${ev.cursor}` } }];
+  }
   if (next > ev.cursor) ev.cursor = next;
   annotate(events);
   notePending(events);
@@ -358,7 +392,10 @@ async function drainEvents(signal) {
 
 // 换了连接的游戏（tb_connect、联机切客户端）：事件序号是另一个进程的，游标和在等的任务全部作废
 function resetEventState() {
+  ev.epoch++;
   ev.cursor = null;
+  ev.peek = null;
+  ev.bootId = null;
   ev.pending.clear(); ev.pendingAt.clear();
   ev.navPending = false; ev.navSeen = false; ev.navGoal = null; ev.navT0 = 0;
   ev.running.clear(); ev.seen.clear(); ended.clear();
@@ -489,6 +526,7 @@ async function fetchAll(since, signal) {
   let next = since;
   for (let page = 0; page < MAX_PAGES; page++) {
     const r = await fetchEvents({ since: next, limit: PAGE, signal });
+    if (r._restarted) return { events: [], next: ev.cursor, restarted: true };
     const list = withGap(next, r.events || []);
     events.push(...list);
     if (typeof r.next === 'number' && r.next > next) next = r.next;
@@ -631,7 +669,11 @@ function fmtEvents(list, budget = EVENTS_BUDGET, opts = {}) {
         }
     }
     if (e.type === 'player_chat' && isOtherMentionChat(e)) {
-      recordOverheard(e);
+      if (Array.isArray(opts.overheardOut)) {
+        opts.overheardOut.push({ seq: e.seq, t, from: d.from || '?', text: String(d.text || '') });
+      } else {
+        recordOverheard(e);
+      }
       continue;
     }
     let text = e.type === '_gap' ? `${hhmmss(t)} ${d.text}` : fmtEvent(e);
@@ -874,7 +916,6 @@ function tool(opts) {
 // 没有工具在跑时盯着事件流,值得醒来的推进会话。有工具在跑就不碰(事件归那个工具的结果)。
 // 会话自己在跑(没调工具,在想或在写)时也不推:攒着,空了一次推完;死了/Boss/血低这种插话进去
 async function pusher() {
-  let peek = null;
   let heldSince = 0;
   while (!ev.disposed) {
     try {
@@ -884,28 +925,32 @@ async function pusher() {
       if (!ev.sessionId || !ev.controller) { await sleep(1000); continue; }
       const wakes = isWake;
       await ensureCursor();
-      const since = Math.max(ev.cursor, peek ?? ev.cursor);
+      const ep = ev.epoch;
+      const since = Math.max(ev.cursor, ev.peek ?? ev.cursor);
       const r = await fetchEvents({ since, timeoutMs: 20000 });
       if (ev.disposed) break;
+      if (r._restarted || ep !== ev.epoch) { ev.peek = null; heldSince = 0; continue; }
       const fresh = annotate((r.events || []).filter((e) => e.seq > ev.cursor));
       const next = typeof r.next === 'number' ? r.next : since;
-      if (!fresh.length) { peek = Math.max(next, since); continue; }
-      if (ev.inflight > 0) { peek = next; continue; }
+      if (!fresh.length) { ev.peek = Math.max(next, since); continue; }
+      if (ev.inflight > 0) { ev.peek = next; continue; }
       if (!fresh.some(wakes)) {
         for (const e of fresh) if (isOtherMentionChat(e)) recordOverheard(e);
-        peek = next;
+        ev.peek = next;
         continue;
       }
       await sleep(PUSH_COALESCE_MS);
       const gap = Date.now() - ev.lastPushAt;
       if (gap < PUSH_MIN_GAP_MS) await sleep(PUSH_MIN_GAP_MS - gap);
-      if (ev.inflight > 0 || !ev.sessionId) { peek = next; continue; }
+      if (ep !== ev.epoch) { ev.peek = null; heldSince = 0; continue; }
+      if (ev.inflight > 0 || !ev.sessionId) { ev.peek = next; continue; }
       const all = await fetchAll(ev.cursor);
+      if (all.restarted || ep !== ev.epoch) { ev.peek = null; heldSince = 0; continue; }
       const list = annotate(all.events);
       // 合并窗口里可能有工具跑过、把触发那条事件连同游标一起带走了。剩下的要是没一条值得叫醒,就别推
       if (!list.length || !list.some(wakes)) {
         for (const e of list) if (isOtherMentionChat(e)) recordOverheard(e);
-        peek = all.next;
+        ev.peek = all.next;
         continue;
       }
       const running = await sessionRunning();
@@ -913,31 +958,63 @@ async function pusher() {
       if (running === true && !urgent) {
         if (!heldSince) heldSince = Date.now();
         if (Date.now() - heldSince < PUSH_HOLD_MAX_MS) {
-          // 游标不动、peek 清掉:下一轮从游标重读,攒着的事件一起带上
-          peek = null;
+          // 游标不动、ev.peek 清掉:下一轮从游标重读,攒着的事件一起带上
+          ev.peek = null;
           await sleep(PUSH_BUSY_RECHECK_MS);
           continue;
         }
       }
       // 攒多了不按条数砍(关键的也可能被砍掉),fmtEvents 自己按重要性和字数预算挑
-      const bodyEvents = fmtEvents(list);
-      const overheardText = consumeOverheardSection();
+      // 先只读汇总旁听，等 prompt 确认送达后再从全局队列移除，避免拒收/失败时丢失旁听
+      const pendingOver = ev.overheard.slice();
+      const extraOver = [];
+      const bodyEvents = fmtEvents(list, EVENTS_BUDGET, { overheardOut: extraOver });
+      const mergedOver = [...pendingOver];
+      const seenOverSeq = new Set(pendingOver.map((x) => x.seq).filter((s) => typeof s === 'number'));
+      for (const x of extraOver) {
+        if (typeof x.seq === 'number') {
+          if (seenOverSeq.has(x.seq)) continue;
+          seenOverSeq.add(x.seq);
+        }
+        mergedOver.push(x);
+      }
+      const overheardText = formatOverheardLines(mergedOver.slice(-OVERHEARD_MAX));
+      const whereLine = await whereNow();
+      if (ev.inflight > 0 || !ev.sessionId) { ev.peek = null; continue; }
       const text = [
         `[AiTerra 事件 · 自动推送 ${hhmmss(Date.now())}]${running === true ? '（你正在忙，这是插话）' : ''}`,
         bodyEvents,
         overheardText,
-        await whereNow(),
+        whereLine,
         '（这是游戏事件通知，不是人说的话。按内容决定下一步并直接行动；没什么要做就一句话说明现状。）',
       ].filter(Boolean).join('\n');
       const payload = { sessionId: ev.sessionId, requestId: crypto.randomUUID(), mode: running === true ? 'steer' : 'queue', content: [{ type: 'text', text }] };
       if (ev.controller && ev.controller.supportsMeta) payload._events = list;
-      await ev.controller.prompt(
+      const promptRes = await ev.controller.prompt(
         payload,
         AbortSignal.timeout(10000),
       );
+      if (promptRes && (promptRes.deferred || promptRes.ok === false)) {
+        // 宿主当前忙且不接受插话（如 SDK 单回合长循环）：不推游标、不清旁听，留给下次工具调用/空闲推送
+        ev.peek = null;
+        heldSince = 0;
+        await sleep(PUSH_BUSY_RECHECK_MS);
+        continue;
+      }
+      if (pendingOver.length) {
+        const sentRefs = new Set(pendingOver);
+        ev.overheard = ev.overheard.filter((x) => !sentRefs.has(x));
+      }
+      for (const x of extraOver) {
+        if (typeof x.seq === 'number') ev.overheardSeqs.add(x.seq);
+      }
+      if (ev.overheardSeqs.size > 500) {
+        let drop = ev.overheardSeqs.size - 300;
+        for (const k of ev.overheardSeqs) { if (drop-- <= 0) break; ev.overheardSeqs.delete(k); }
+      }
       if (all.next > ev.cursor) ev.cursor = all.next;
       notePending(list);
-      peek = null;
+      ev.peek = null;
       heldSince = 0;
       ev.lastPushAt = Date.now();
     } catch (e) {
@@ -1711,7 +1788,10 @@ ${await whereW()}`);
         const onCancel = () => waitCtl.abort();
         if (exec && exec.signal) { if (exec.signal.aborted) waitCtl.abort(); else exec.signal.addEventListener('abort', onCancel, { once: true }); }
         if (agentId) { if (!inboxWakers.has(agentId)) inboxWakers.set(agentId, new Set()); inboxWakers.get(agentId).add(waker); }
-        const wokeText = async () => `**${woke}，先停下等待去处理**${tasks.length ? `（${tasks.join('、')} 还在后台跑，处理完再 tb_wait 接着等）` : ''}${collected.length ? '\n' + evText() : ''}\n${await whereW()}`;
+        const wokeText = async () => {
+          const evBlock = evText();
+          return `**${woke}，先停下等待去处理**${tasks.length ? `（${tasks.join('、')} 还在后台跑，处理完再 tb_wait 接着等）` : ''}${evBlock ? '\n' + evBlock : ''}\n${await whereW()}`;
+        };
         // 等的时候也算「有工具在跑」:不然 pusher 会跟这里抢同一段事件、重复推送
         ev.inflight++;
         try {
@@ -1720,7 +1800,10 @@ ${await whereW()}`);
             if (left <= 0) break;
             if (woke) return TEXT(await wokeText());
             if (bossEnd && bossGrace && Date.now() >= bossGrace) return TEXT(`${bossHead()}**boss 打死了/走了，没等到整场总结（boss_fight_end）**\n${evText()}\n${await whereW()}`);
-            if (bossEnd && !bossSeen && Date.now() - (deadline - total) > 30000) return TEXT(`${bossHead()}**30 秒没看到 boss，不在 boss 战里就别用 boss_end 干等**${collected.length ? '\n' + evText() : ''}\n${await whereW()}`);
+            if (bossEnd && !bossSeen && Date.now() - (deadline - total) > 30000) {
+              const evBlock = evText();
+              return TEXT(`${bossHead()}**30 秒没看到 boss，不在 boss 战里就别用 boss_end 干等**${evBlock ? '\n' + evBlock : ''}\n${await whereW()}`);
+            }
             await sampleDoing();   // 每 10 秒记一次 /team doing(谁在带人走)
             if (tasks.length && Date.now() >= nextPoll) {
               nextPoll = Date.now() + PROGRESS_POLL_MS;
@@ -1732,15 +1815,24 @@ ${await whereW()}`);
                 }
               }
             }
-            if (exec && exec.signal && exec.signal.aborted) return TEXT(`等待已取消。${collected.length ? '\n' + evText() : ''}`);
+            if (exec && exec.signal && exec.signal.aborted) {
+              const evBlock = evText();
+              return TEXT(`等待已取消。${evBlock ? '\n' + evBlock : ''}`);
+            }
             let r;
             let slice = tasks.length ? Math.min(left, 10000, Math.max(nextPoll - Date.now(), 1000)) : Math.min(left, 10000);
             if (bossGrace) slice = Math.max(500, Math.min(slice, bossGrace - Date.now()));
             try { r = await fetchEvents({ since: ev.cursor, timeoutMs: slice, limit: PAGE, signal: waitCtl.signal }); }
             catch (e) {
               if (woke) return TEXT(await wokeText());
-              if (exec && exec.signal && exec.signal.aborted) return TEXT(`等待已取消。${collected.length ? '\n' + evText() : ''}`);
-              return TEXT(`等事件时游戏接口断了（${String((e && e.message) || e).slice(0, 80)}）。${collected.length ? '\n' + evText() : ''}`);
+              const evBlock = evText();
+              if (exec && exec.signal && exec.signal.aborted) return TEXT(`等待已取消。${evBlock ? '\n' + evBlock : ''}`);
+              return TEXT(`等事件时游戏接口断了（${String((e && e.message) || e).slice(0, 80)}）。${evBlock ? '\n' + evBlock : ''}`);
+            }
+            if (r._restarted) {
+              collected.length = 0;
+              collected.push({ type: '_gap', t: Date.now(), data: { lost: 0, text: `检测到游戏进程已重启，事件游标已重置至 ${ev.cursor}` } });
+              continue;
             }
             const list = annotate(withGap(ev.cursor, r.events || []));
             if (typeof r.next === 'number' && r.next > ev.cursor) ev.cursor = r.next;
@@ -1773,7 +1865,10 @@ ${await whereW()}`);
                 const r2 = await fetchEvents({ limit: 1, signal: waitCtl.signal });
                 still = !!r2.paused && (r2.since_tick_ms || 0) >= 5000;
               } catch (e) { if (woke) return TEXT(await wokeText()); }
-              if (still) return TEXT(`游戏没在跑（主线程 ${Math.round((r.since_tick_ms || 0) / 1000)} 秒没动，大概率暂停或失焦），等也白等，切回游戏窗口再试。${collected.length ? '\n' + evText() : ''}\n${await whereW()}`);
+              if (still) {
+                const evBlock = evText();
+                return TEXT(`游戏没在跑（主线程 ${Math.round((r.since_tick_ms || 0) / 1000)} 秒没动，大概率暂停或失焦），等也白等，切回游戏窗口再试。${evBlock ? '\n' + evBlock : ''}\n${await whereW()}`);
+              }
             }
           }
         } finally {

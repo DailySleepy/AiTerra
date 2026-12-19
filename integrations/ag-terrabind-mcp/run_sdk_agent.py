@@ -546,6 +546,10 @@ async def run_agent(args: argparse.Namespace) -> None:
         text = str(payload.get("text") or "").strip()
         if not text:
             return {"ok": True, "ignored": True}
+        # 单回合长循环期间，事件由 tb_* 返回值与 tb_wait 原生消费；
+        # 若此时强行入队，pusher 会误推 ev.cursor，导致当前回合漏收事件并在结束后滞后回放。
+        if state["busy"] or not prompt_queue.empty():
+            return {"ok": False, "deferred": True, "reason": "busy"}
         await prompt_queue.put(("event", text))
         return {"ok": True}
 

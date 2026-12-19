@@ -89,9 +89,11 @@ async function main() {
   const deadline = Date.now() + opts.maxSeconds * 1000;
 
   let cursor = null;
+  let bootId = null;
   try {
     const init = await fetchEvents(base, { limit: 1 });
     cursor = init.now_seq ?? 0;
+    bootId = typeof init.boot_id === 'string' && init.boot_id ? init.boot_id : null;
   } catch (err) {
     console.log(`[watch-events] 无法连接游戏接口 (${base}): ${err.message}`);
     process.exit(1);
@@ -109,6 +111,16 @@ async function main() {
     try {
       const r = await fetchEvents(base, { since: cursor, timeoutMs: waitMs, limit: 100 });
       failStreak = 0;
+      const newBoot = typeof r.boot_id === 'string' && r.boot_id ? r.boot_id : null;
+      const restarted = Boolean(newBoot && bootId && newBoot !== bootId)
+        || (typeof r.now_seq === 'number' && r.now_seq < cursor);
+      if (newBoot) bootId = newBoot;
+      if (restarted) {
+        cursor = r.now_seq ?? 0;
+        overheard.length = 0;
+        console.error(`[watch-events] 检测到游戏进程重启，已重置事件游标到 ${cursor}`);
+        continue;
+      }
       const list = Array.isArray(r.events) ? r.events : [];
       if (typeof r.now_seq === 'number' && r.now_seq > cursor) cursor = r.now_seq;
       for (const e of list) {
