@@ -29,9 +29,22 @@ namespace AiTerra
 
 		public static void Note(Chest ch)
 		{
-			if (ch == null || _chests.Contains((ch.x, ch.y))) return;
-			_chests = new List<(int, int)>(_chests) { (ch.x, ch.y) };
-			DiagLog.Write($"[stash] 记下箱子 ({ch.x},{ch.y}),共 {_chests.Count} 个");
+			if (ch == null) return;
+			bool added = AddLocal(ch.x, ch.y);
+			if (added) DiagLog.Write($"[stash] 记下箱子 ({ch.x},{ch.y}),共 {_chests.Count} 个");
+			if (Main.netMode == NetmodeID.MultiplayerClient) ChestFinder.NoteStash(ch.x, ch.y);
+		}
+
+		public static void NoteServer(int x, int y)
+		{
+			if (AddLocal(x, y)) DiagLog.Write($"[stash] 服务端记下箱子 ({x},{y}),共 {_chests.Count} 个");
+		}
+
+		static bool AddLocal(int x, int y)
+		{
+			if (_chests.Contains((x, y))) return false;
+			_chests = new List<(int, int)>(_chests) { (x, y) };
+			return true;
 		}
 
 		// 这个箱子(左上角)存过东西:家里的储物箱,开宝箱后挖空箱子时不挖
@@ -84,6 +97,47 @@ namespace AiTerra
 			return null;
 		}
 
+		// 查询用的储物箱集合:账本已记录的 ∪ 家里/NPC房子/晶塔/床附近的储物箱(去重,排除上锁和陷阱箱)。
+		// 只用于查询与定位,不改动 _chests 本身(避免影响开箱后不挖箱子的保护语义或污染存档)
+		static List<(int x, int y, int idx, int dist)> LiveForQuery(Player p)
+		{
+			var live = Live(p);
+			var seen = new HashSet<(int x, int y)>(live.Select(c => (c.x, c.y)));
+			var anchors = ChestFinder.HomeAnchorsPublic();
+			int cx = (int)(p.Center.X / 16f), cy = (int)(p.Center.Y / 16f);
+			for (int i = 0; i < Main.chest.Length; i++)
+			{
+				var ch = Main.chest[i];
+				if (ch?.item == null || seen.Contains((ch.x, ch.y)) || !Predicates.InBounds(ch.x, ch.y)) continue;
+				if (!ChestFinder.AtHomePublic(anchors, ch.x, ch.y)) continue;
+				var tile = Main.tile[ch.x, ch.y];
+				if (!tile.HasTile || !Main.tileContainer[tile.TileType]) continue;
+				if (Chest.IsLocked(ch.x, ch.y) || HttpServerSystem.IsFakeChestPublic(ch.x, ch.y)) continue;
+				seen.Add((ch.x, ch.y));
+				live.Add((ch.x, ch.y, i, System.Math.Max(System.Math.Abs(ch.x - cx), System.Math.Abs(ch.y - cy))));
+			}
+			return live.OrderBy(c => c.dist).ToList();
+		}
+
+		// 给服务端回包用:返回账本 + 家里储物箱的权威坐标、距离、空格与物品 [type,stack,...]
+		public static (int recorded, List<(int x, int y, int dist, int free, int[] it)> chests) Snapshot(Player p)
+		{
+			var list = new List<(int x, int y, int dist, int free, int[] it)>();
+			foreach (var c in LiveForQuery(p))
+			{
+				int free = 0;
+				var itList = new List<int>();
+				foreach (var it in Main.chest[c.idx].item.Take(ChestSlots))
+				{
+					if (it == null || it.IsAir) { free++; continue; }
+					itList.Add(it.type);
+					itList.Add(it.stack);
+				}
+				list.Add((c.x, c.y, c.dist, free, itList.ToArray()));
+			}
+			return (list.Count, list);
+		}
+
 		// name 为空列全部;给了只列装着它的箱子,每个箱子只报对得上的那几样
 		public static string Json(Player p, string name)
 		{
@@ -91,7 +145,8 @@ namespace AiTerra
 			bool live = Main.netMode != NetmodeID.MultiplayerClient;
 			var total = new Dictionary<string, int>();
 			var parts = new List<string>();
-			foreach (var c in Live(p))
+			var chests = LiveForQuery(p);
+			foreach (var c in chests)
 			{
 				var items = new Dictionary<string, int>();
 				int free = 0;
@@ -107,8 +162,8 @@ namespace AiTerra
 			}
 			return new StringBuilder("{\"ok\":true,\"live\":").Append(live ? "true" : "false")
 				// 11-26 P1-7:联机客户端读到的是本机上次打开这个箱子时的样子,队友拿走了这里看不出来(鱼 stash_list 报 58 个神圣锭,chest_take 一开是空的)
-				.Append(live ? "" : ",\"note\":\"联机:内容是本机上次打开各箱子时看到的,队友后来拿走/放进的看不到;要准的就 /chest_take 去开一下\"")
-				.Append(",\"recorded\":").Append(_chests.Count)
+				.Append(live ? "" : ",\"note\":\"联机:服务器查询未响应,内容是本机上次打开各箱子时看到的,未打开过的会显示为空,请勿当作空箱子;要准的就 /stash_take 去开一下\"")
+				.Append(",\"recorded\":").Append(chests.Count)
 				.Append(",\"count\":").Append(parts.Count)
 				.Append(",\"total\":").Append(Obj(total))
 				.Append(",\"chests\":[").Append(string.Join(",", parts)).Append("]}").ToString();

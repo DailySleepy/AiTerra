@@ -420,9 +420,12 @@ namespace AiTerra
 				bool sellFirst = !SegKit.Says(payload, "sell", "false");   // 存之前先按出售策略卖(11-15 主播),{"sell":false} 跳过
 				string keep = StashKeep(payload), take = StashTakeName(payload);
 				string only = store ? StashOnly(payload) : "";
+				ChestFinder.TakeLookup lookup = !store && Main.netMode == Terraria.ID.NetmodeID.MultiplayerClient
+					? ChestFinder.LookupStashTake(take, radius)
+					: null;
 				bool Go(out string why) => store
 					? Stash.Start(radius, keep, out why, all, sellFirst, only)
-					: Stash.StartTake(take, BodyInt(payload, "count") ?? 0, radius, out why);
+					: Stash.StartTake(take, BodyInt(payload, "count") ?? 0, radius, out why, lookup);
 				string why = "";
 				if (!OnMain(() => Go(out why), out bool started)) return Reply(SegKit.Busy);
 				if (!started) return Reply(SegKit.Fail(why));
@@ -436,27 +439,44 @@ namespace AiTerra
 				return Reply(SegKit.Obj("\"ok\":true", "\"started\":true", SegKit.Str("note", note), warn));
 			}
 
-			static string QuotedField(string payload, string key) => SegKit.Grab(payload ?? "", "\"" + key + "\"\\s*:\\s*\"([^\"]*)\"") ?? "";
-
-			// keep:逗号字符串,或者 JSON 数组(11-18 联机第四天:数组以前被当空)。["石平台","木平台",3] → "石平台,木平台,3"
+			// 走 JDoc 解析,正确解码 \uXXXX 中文转义
 			static string StashKeep(string payload)
 			{
-				string text = QuotedField(payload, "keep");
-				if (text.Length > 0) return text;
-				string inside = SegKit.Grab(payload ?? "", "\"keep\"\\s*:\\s*\\[([^\\]]*)\\]");
-				if (inside == null) return "";
-				return string.Join(",", Rx.Matches(inside, "\"([^\"]*)\"|(-?\\d+)").Select(m => m.Groups[1].Success ? m.Groups[1].Value : m.Groups[2].Value));
+				try
+				{
+					using var doc = JDoc.Parse(string.IsNullOrWhiteSpace(payload) ? "{}" : payload);
+					if (doc.RootElement.ValueKind != JKind.Object || !doc.RootElement.TryGetProperty("keep", out var v)) return "";
+					if (v.ValueKind == JKind.String) return v.GetString() ?? "";
+					if (v.ValueKind == JKind.Array)
+					{
+						var parts = new List<string>();
+						foreach (var e in v.EnumerateArray())
+							if (e.ValueKind == JKind.String) parts.Add(e.GetString() ?? "");
+							else if (e.ValueKind == JKind.Number) parts.Add(e.GetRawText());
+						return string.Join(",", parts.Where(p => !string.IsNullOrWhiteSpace(p)));
+					}
+				}
+				catch (System.Text.Json.JsonException) { }
+				return "";
 			}
 
-			// 取:name / item 都认,也认数字 id({"name":3}、{"id":3})
+			// 取:name / item 都认,也认数字 id({"name":3}、{"id":3}),走 JDoc 解码 \uXXXX 转义
 			static string StashTakeName(string payload)
 			{
-				foreach (var key in new[] { "name", "item" })
+				try
 				{
-					string s = QuotedField(payload, key);
-					if (s.Length > 0) return s;
+					using var doc = JDoc.Parse(string.IsNullOrWhiteSpace(payload) ? "{}" : payload);
+					if (doc.RootElement.ValueKind != JKind.Object) return "";
+					var root = doc.RootElement;
+					foreach (var key in new[] { "name", "item", "id", "item_id" })
+					{
+						if (!root.TryGetProperty(key, out var v)) continue;
+						if (v.ValueKind == JKind.String) { string s = v.GetString() ?? ""; if (s.Length > 0) return s; }
+						else if (v.ValueKind == JKind.Number) return v.GetRawText();
+					}
 				}
-				return SegKit.Grab(payload ?? "", "\"(?:name|item|id|item_id)\"\\s*:\\s*(\\d+)") ?? "";
+				catch (System.Text.Json.JsonException) { }
+				return "";
 			}
 
 			// only / items:只存点名的(11-19 联机第五天 鱼 bug 2、3)。两个都给就合起来;走 JSON 解析,\u 转义的中文也认
@@ -490,7 +510,7 @@ namespace AiTerra
 			internal static (int, string) StashList(string payload)
 			{
 				int radius = BodyInt(payload, "radius") ?? 80;
-				return Reply(SegKit.MainOr(() => Stash.ListJson(radius), SegKit.Busy));
+				return Reply(ChestFinder.QueryStashList(radius));
 			}
 
 			// 闲着时捡掉落,默认开。

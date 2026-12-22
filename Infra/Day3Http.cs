@@ -414,11 +414,7 @@ namespace AiTerra
                 if (path == "/stash_chests")
                 {
                     string name = Text(obj, "name");
-                    return Game(() =>
-                    {
-                        var p = Main.LocalPlayer;
-                        return p == null || !p.active ? Day2Http.Fail("no_player", 409) : (200, StashLedger.Json(p, name));
-                    });
+                    return ChestFinder.QueryStashChests(name);
                 }
 
                 if (path == "/auto_consume")

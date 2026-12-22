@@ -32,7 +32,16 @@ namespace AiTerra
 	public static class ChestFinder
 	{
 		public const byte Pk = 214;
-		const byte PkReq = 0, PkReply = 1, PkOpened = 2;
+		const byte PkReq = 0, PkReply = 1, PkOpened = 2, PkStashList = 3, PkStashChests = 4, PkStashNote = 5;
+
+		// 联机时把新经手的储物箱坐标上报服务器账本,重启后不丢记录
+		public static void NoteStash(int x, int y)
+		{
+			if (Main.netMode != NetmodeID.MultiplayerClient) return;
+			var pk = ModContent.GetInstance<AiTerra>().GetPacket();
+			pk.Write(Pk); pk.Write(PkStashNote); pk.Write(0); pk.Write(x + "," + y);
+			pk.Send();
+		}
 
 		// 自己的动作开箱(TreasureGrab.OpenAt)开、取、关常在同一帧,ChestSeen 每 5 帧看 Player.chest 会漏:开的时候直接记一笔。
 		// 联机告诉服务器(账在服务器)
@@ -387,6 +396,297 @@ namespace AiTerra
 
 		static RawChest Slim(RawChest c) => c == null ? null : new RawChest { X = c.X, Y = c.Y, T = c.T, S = c.S, D = c.D, Lk = c.Lk, Dg = c.Dg, Seen = c.Seen, By = c.By, Home = c.Home };
 
+		// ======================= 联机:储物箱清单与账本查询 =======================
+		sealed class StashBox
+		{
+			public int X { get; set; }
+			public int Y { get; set; }
+			public int Dist { get; set; }
+			public int Free { get; set; }
+			public bool Unopened { get; set; }
+			public int[] It { get; set; }   // type,stack 两个一组;不可读或被裁剪 = null
+		}
+
+		sealed class StashReply
+		{
+			public bool Ok { get; set; } = true;
+			public string Err { get; set; }
+			public int Recorded { get; set; }
+			public bool Truncated { get; set; }
+			public List<StashBox> Chests { get; set; } = new();
+		}
+
+		static StashReply ScanStashList(Player p, int radius)
+		{
+			var r = new StashReply();
+			if (p == null || !p.active) { r.Ok = false; r.Err = "no_player"; return r; }
+			var homes = HomeAnchors();
+			foreach (var c in Stash.NearbyPublic(p, radius))
+			{
+				var ch = Main.chest[c.idx];
+				var tile = Main.tile[c.x, c.y];
+				int style = TileObjectData.GetTileStyle(tile);
+				if (style < 0) style = tile.TileFrameX / 36;
+				bool dg = DungeonWallBehind(c.x, c.y);
+				string by = ChestSeen.Who(c.x, c.y);
+				bool home = AtHome(homes, c.x, c.y);
+				bool stash = StashLedger.Knows(c.x, c.y);
+				bool empty = ch.item == null || ch.item.Take(40).All(it => it == null || it.IsAir || it.stack <= 0);
+				bool readable = by != null || home || stash || empty || UnlockedNativeLock(tile.TileType, style, dg);
+				int free = 0;
+				var its = readable ? new List<int>() : null;
+				if (readable && ch.item != null)
+				{
+					foreach (var it in ch.item.Take(40))
+					{
+						if (it == null || it.IsAir || it.stack <= 0) { free++; continue; }
+						its.Add(it.type);
+						its.Add(it.stack);
+					}
+				}
+				r.Chests.Add(new StashBox
+				{
+					X = c.x, Y = c.y, Free = free, Unopened = !readable,
+					It = its?.ToArray(),
+				});
+			}
+			return r;
+		}
+
+		static StashReply ScanStashChests(Player p)
+		{
+			var r = new StashReply();
+			if (p == null || !p.active) { r.Ok = false; r.Err = "no_player"; return r; }
+			var (recorded, chests) = StashLedger.Snapshot(p);
+			r.Recorded = recorded;
+			foreach (var c in chests)
+				r.Chests.Add(new StashBox { X = c.x, Y = c.y, Dist = c.dist, Free = c.free, It = c.it });
+			return r;
+		}
+
+		static string SerializeStashReply(StashReply r)
+		{
+			string s = JsonSerializer.Serialize(r, RawJson);
+			if (Encoding.UTF8.GetByteCount(s) <= 60000) return s;
+			// 超包上限时从远到近逐个省略物品明细,保住坐标和前排箱子内容
+			r.Truncated = true;
+			for (int i = r.Chests.Count - 1; i >= 0; i--)
+			{
+				if (r.Chests[i].It == null) continue;
+				r.Chests[i].It = null;
+				s = JsonSerializer.Serialize(r, RawJson);
+				if (Encoding.UTF8.GetByteCount(s) <= 60000) return s;
+			}
+			return s;
+		}
+
+		static (StashReply raw, string err) FetchStash(byte op, string body)
+		{
+			if (MainThread.IsCurrent) return (null, "联机要从 HTTP 线程调(在游戏线程里等不到服务器回包)");
+			int id = System.Threading.Interlocked.Increment(ref _seq);
+			if (!HttpServerSystem.OnMain(() =>
+			{
+				var pk = ModContent.GetInstance<AiTerra>().GetPacket();
+				pk.Write(Pk); pk.Write(op); pk.Write(id); pk.Write(body ?? "");
+				pk.Send();
+				return true;
+			}, out _, 2500)) return (null, "game_busy");
+			var sw = System.Diagnostics.Stopwatch.StartNew();
+			while (sw.ElapsedMilliseconds < 4000)
+			{
+				if (_replies.TryRemove(id, out string reply))
+				{
+					try { return (JsonSerializer.Deserialize<StashReply>(reply, RawJson), null); }
+					catch (Exception e) { return (null, "bad_reply: " + e.Message); }
+				}
+				System.Threading.Thread.Sleep(15);
+			}
+			return (null, "server_timeout");
+		}
+
+		static string ItemsObj(Dictionary<string, int> d) =>
+			"{" + string.Join(",", d.Select(kv => "\"" + HttpServerSystem.JsonEscPublic(kv.Key) + "\":" + kv.Value)) + "}";
+
+		public static string QueryStashList(int radius)
+		{
+			if (Main.netMode != NetmodeID.MultiplayerClient)
+				return HttpServerSystem.OnMain(() => Stash.ListJson(radius), out string js, 2500) ? js : "{\"ok\":false,\"error\":\"game_busy\"}";
+			var (raw, err) = FetchStash(PkStashList, radius.ToString());
+			if (raw == null || !raw.Ok)
+			{
+				DiagLog.Write($"[stash] 联机 /stash_list 问服务器失败({err ?? raw?.Err}),降级读本地");
+				return HttpServerSystem.OnMain(() => Stash.ListJson(radius), out string fb, 2500) ? fb : "{\"ok\":false,\"live\":false,\"error\":\"game_busy\"}";
+			}
+			return HttpServerSystem.OnMain(() =>
+			{
+				var parts = new List<string>(raw.Chests.Count);
+				foreach (var c in raw.Chests)
+				{
+					if (c.Unopened)
+					{
+						parts.Add($"{{\"x\":{c.X},\"y\":{c.Y},\"free\":-1,\"unopened\":true,\"items\":{{}}}}");
+						continue;
+					}
+					if (c.It == null)
+					{
+						parts.Add($"{{\"x\":{c.X},\"y\":{c.Y},\"free\":{c.Free},\"truncated\":true,\"items\":{{}}}}");
+						continue;
+					}
+					var totals = new Dictionary<string, int>();
+					for (int i = 0; i + 1 < c.It.Length; i += 2)
+					{
+						string nm = Lang.GetItemNameValue(c.It[i]);
+						if (!string.IsNullOrEmpty(nm)) totals[nm] = totals.GetValueOrDefault(nm) + c.It[i + 1];
+					}
+					parts.Add($"{{\"x\":{c.X},\"y\":{c.Y},\"free\":{c.Free},\"items\":{ItemsObj(totals)}}}");
+				}
+				return "{\"ok\":true,\"live\":true" + (raw.Truncated ? ",\"truncated\":true" : "") + ",\"chests\":[" + string.Join(",", parts) + "]}";
+			}, out string outJs, 2500) ? outJs : "{\"ok\":false,\"error\":\"game_busy\"}";
+		}
+
+		public static (int code, string body) QueryStashChests(string name)
+		{
+			if (Main.netMode != NetmodeID.MultiplayerClient)
+			{
+				return HttpServerSystem.OnMain(() =>
+				{
+					var p = Main.LocalPlayer;
+					return p == null || !p.active ? (409, "{\"ok\":false,\"error\":\"no_player\"}") : (200, StashLedger.Json(p, name));
+				}, out var res, 2500) ? res : (503, "{\"ok\":false,\"error\":\"game_busy\"}");
+			}
+			var (raw, err) = FetchStash(PkStashChests, "");
+			if (raw == null || !raw.Ok)
+			{
+				DiagLog.Write($"[stash] 联机 /stash_chests 问服务器失败({err ?? raw?.Err}),降级读本地");
+				return HttpServerSystem.OnMain(() =>
+				{
+					var p = Main.LocalPlayer;
+					return p == null || !p.active ? (409, "{\"ok\":false,\"error\":\"no_player\"}") : (200, StashLedger.Json(p, name));
+				}, out var fb, 2500) ? fb : (503, "{\"ok\":false,\"live\":false,\"error\":\"game_busy\"}");
+			}
+			return HttpServerSystem.OnMain(() =>
+			{
+				bool filter = !string.IsNullOrWhiteSpace(name);
+				string q = (name ?? "").Trim();
+				var total = new Dictionary<string, int>();
+				var parts = new List<string>();
+				foreach (var c in raw.Chests)
+				{
+					if (c.It == null)
+					{
+						if (!filter) parts.Add($"{{\"x\":{c.X},\"y\":{c.Y},\"dist\":{c.Dist},\"free\":{c.Free},\"truncated\":true,\"items\":{{}}}}");
+						continue;
+					}
+					var items = new Dictionary<string, int>();
+					for (int i = 0; i + 1 < c.It.Length; i += 2)
+					{
+						int type = c.It[i], stack = c.It[i + 1];
+						if (filter && !Stash.MatchesType(type, q)) continue;
+						string nm = Lang.GetItemNameValue(type);
+						if (string.IsNullOrEmpty(nm)) continue;
+						items[nm] = items.GetValueOrDefault(nm) + stack;
+						total[nm] = total.GetValueOrDefault(nm) + stack;
+					}
+					if (filter && items.Count == 0) continue;
+					parts.Add($"{{\"x\":{c.X},\"y\":{c.Y},\"dist\":{c.Dist},\"free\":{c.Free},\"items\":{ItemsObj(items)}}}");
+				}
+				var sb = new StringBuilder("{\"ok\":true,\"live\":true")
+					.Append(raw.Truncated ? ",\"truncated\":true" : "")
+					.Append(",\"recorded\":").Append(raw.Recorded)
+					.Append(",\"count\":").Append(parts.Count)
+					.Append(",\"total\":").Append(ItemsObj(total))
+					.Append(",\"chests\":[").Append(string.Join(",", parts)).Append("]}");
+				return (200, sb.ToString());
+			}, out var outRes, 2500) ? outRes : (503, "{\"ok\":false,\"error\":\"game_busy\"}");
+		}
+
+		// 给 /stash_take 用:联机下在 HTTP 线程先问服务器定位目标箱子,直奔取物不再盲翻家里箱子
+		public sealed class TakeLookup
+		{
+			public bool Queried;
+			public int WantType;
+			public string Amb = "";
+			public List<(int x, int y)> Targets = new();
+			public List<(int x, int y)> Unopened = new();
+			public (int x, int y, int dist)? Far;
+		}
+
+		public static TakeLookup LookupStashTake(string want, int radius)
+		{
+			var res = new TakeLookup();
+			if (Main.netMode != NetmodeID.MultiplayerClient || string.IsNullOrWhiteSpace(want)) return res;
+			var (near, err) = FetchStash(PkStashList, radius.ToString());
+			if (near == null || !near.Ok)
+			{
+				DiagLog.Write($"[stash] 联机 /stash_take 问服务器失败({err ?? near?.Err}),回落盲翻");
+				return res;
+			}
+			// 附近若没命中且无明确结果,再查一次全图已知/家里储物箱以提示远处坐标
+			bool needFar = true;
+			bool resolved = HttpServerSystem.OnMain(() =>
+			{
+				var ids = new List<int>();
+				foreach (var c in near.Chests)
+					if (c.It != null)
+						for (int i = 0; i + 1 < c.It.Length; i += 2) ids.Add(c.It[i]);
+				int wt = Stash.PickTypeByIds(ids, want, out string amb);
+				res.Queried = true;
+				res.WantType = wt;
+				res.Amb = amb ?? "";
+				if (wt < 0) { needFar = false; return true; }
+				string q = want.Trim();
+				foreach (var c in near.Chests)
+				{
+					if (c.Unopened) { res.Unopened.Add((c.X, c.Y)); continue; }
+					if (c.It == null) continue;
+					for (int i = 0; i + 1 < c.It.Length; i += 2)
+					{
+						int t = c.It[i];
+						if (wt > 0 ? t == wt : Stash.MatchesType(t, q)) { res.Targets.Add((c.X, c.Y)); break; }
+					}
+				}
+				if (res.Targets.Count > 0) needFar = false;
+				return true;
+			}, out _, 2500);
+			if (!resolved) return new TakeLookup();
+			if (needFar)
+			{
+				var (far, _) = FetchStash(PkStashChests, "");
+				if (far != null && far.Ok)
+				{
+					HttpServerSystem.OnMain(() =>
+					{
+						if (res.WantType == 0)
+						{
+							var fids = new List<int>();
+							foreach (var c in far.Chests)
+								if (c.It != null)
+									for (int i = 0; i + 1 < c.It.Length; i += 2) fids.Add(c.It[i]);
+							int wt = Stash.PickTypeByIds(fids, want, out string amb);
+							if (wt != 0) { res.WantType = wt; res.Amb = amb ?? ""; }
+							if (wt < 0) return true;
+						}
+						string q = want.Trim();
+						foreach (var c in far.Chests)
+						{
+							if (c.It == null) continue;
+							for (int i = 0; i + 1 < c.It.Length; i += 2)
+							{
+								int t = c.It[i];
+								if (res.WantType > 0 ? t == res.WantType : Stash.MatchesType(t, q))
+								{
+									res.Far = (c.X, c.Y, c.Dist);
+									return true;
+								}
+							}
+						}
+						return true;
+					}, out _, 2500);
+				}
+			}
+			return res;
+		}
+
 		// ======================= 联机:客户端问服务器 =======================
 		static int _seq;
 		static readonly ConcurrentDictionary<int, string> _replies = new();
@@ -412,6 +712,36 @@ namespace AiTerra
 					int ci = Chest.FindChest(ox, oy);
 					if (ci >= 0 && Main.player[sender] is { } who) ChestSeen.Note(ox, oy, who.name);
 				}
+			}
+			else if (op == PkStashNote && Main.netMode == NetmodeID.Server)
+			{
+				var xy = body.Split(',');
+				if (xy.Length == 2 && int.TryParse(xy[0], out int sx) && int.TryParse(xy[1], out int sy))
+				{
+					if (Chest.FindChest(sx, sy) >= 0) StashLedger.NoteServer(sx, sy);
+				}
+			}
+			else if (op == PkStashList && Main.netMode == NetmodeID.Server)
+			{
+				string reply;
+				try
+				{
+					int radius = int.TryParse(body, out int rad) ? Math.Clamp(rad, 1, 10000) : 80;
+					reply = SerializeStashReply(ScanStashList(Main.player[sender], radius));
+				}
+				catch (Exception e) { reply = JsonSerializer.Serialize(new StashReply { Ok = false, Err = "server_error: " + e.Message }, RawJson); }
+				var pk = ModContent.GetInstance<AiTerra>().GetPacket();
+				pk.Write(Pk); pk.Write(PkReply); pk.Write(id); pk.Write(reply);
+				pk.Send(sender);
+			}
+			else if (op == PkStashChests && Main.netMode == NetmodeID.Server)
+			{
+				string reply;
+				try { reply = SerializeStashReply(ScanStashChests(Main.player[sender])); }
+				catch (Exception e) { reply = JsonSerializer.Serialize(new StashReply { Ok = false, Err = "server_error: " + e.Message }, RawJson); }
+				var pk = ModContent.GetInstance<AiTerra>().GetPacket();
+				pk.Write(Pk); pk.Write(PkReply); pk.Write(id); pk.Write(reply);
+				pk.Send(sender);
 			}
 			else if (op == PkReq && Main.netMode == NetmodeID.Server)
 			{

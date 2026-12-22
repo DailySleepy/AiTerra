@@ -2640,8 +2640,14 @@ ${await whereW()}`);
       isConcurrencySafe: () => true,
       async execute(args) {
         const r = await tb('/stash_list', { ...args });
-        const lines = (r.chests || []).map((c) => `(${c.x}, ${c.y}) 空 ${c.free} 格：${Object.entries(c.items).map(([k, v]) => `${k}x${v}`).join(' · ') || '空箱子'}`);
-        return TEXT(lines.join('\n') || '附近没有能用的箱子');
+        const lines = (r.chests || []).map((c) => {
+          if (c.unopened) return `(${c.x}, ${c.y}) 未打开过（联机不透露未开野外宝箱内容）`;
+          if (c.truncated) return `(${c.x}, ${c.y}) 空 ${c.free} 格：明细因包体上限省略`;
+          return `(${c.x}, ${c.y}) 空 ${c.free} 格：${Object.entries(c.items || {}).map(([k, v]) => `${k}x${v}`).join(' · ') || '空箱子'}`;
+        });
+        if (r.live === false) lines.push(`⚠ ${r.note || '联机未同步：未打开过的箱子读不到内容，请勿当作空箱子；要取东西直接用 tb_stash_take'}`);
+        if (r.truncated) lines.push('⚠ 箱子太多触发包体上限，部分远处箱子明细已省略');
+        return TEXT(lines.join('\n') || (r.live === false ? `⚠ ${r.note || '联机未同步，请勿当作没有箱子'}` : '附近没有能用的箱子'));
       },
     }));
 
@@ -2655,13 +2661,20 @@ ${await whereW()}`);
       isConcurrencySafe: () => true,
       async execute(args) {
         const r = await tb('/stash_chests', args.name ? { name: args.name } : {});
-        if (!r.recorded) return TEXT('还没有存过东西的箱子（用 tb_stash 存过一次才有记录），附近的箱子用 tb_stash_list 看');
+        if (!r.recorded) {
+          if (r.live === false) return TEXT(`⚠ 联机账本未同步（${r.note || '服务器未响应'}），不要误判为没有存过东西或箱子已空`);
+          return TEXT('还没有存过东西的箱子（用 tb_stash 存过一次才有记录），附近的箱子用 tb_stash_list 看');
+        }
         const list = (items) => Object.entries(items || {}).map(([k, v]) => `${k}x${v}`).join(' · ');
         const head = args.name
           ? `记录的箱子 ${r.recorded} 个，装着 ${args.name} 的 ${r.count} 个，一共 ${list(r.total) || '没有'}`
           : `记录的箱子 ${r.recorded} 个`;
-        const lines = (r.chests || []).map((c) => `(${c.x}, ${c.y}) 离人 ${c.dist} 格，空 ${c.free} 格：${list(c.items) || '空箱子'}`);
-        if (!r.live) lines.push('联机时没打开过的箱子读不到内容，可能不全');
+        const lines = (r.chests || []).map((c) => {
+          if (c.truncated) return `(${c.x}, ${c.y}) 离人 ${c.dist} 格，空 ${c.free} 格：明细因包体上限省略`;
+          return `(${c.x}, ${c.y}) 离人 ${c.dist} 格，空 ${c.free} 格：${list(c.items) || '空箱子'}`;
+        });
+        if (r.live === false) lines.push(`⚠ ${r.note || '联机时没打开过的箱子读不到内容，可能不全'}`);
+        if (r.truncated) lines.push('⚠ 箱子太多触发包体上限，部分远处箱子明细已省略');
         return TEXT([head, ...lines].join('\n'));
       },
     }));

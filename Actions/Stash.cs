@@ -163,7 +163,7 @@ namespace AiTerra
 			return BeginStore(p, out why, reachOnly: true);
 		}
 
-		public static bool StartTake(string name, int count, int radius, out string why)
+		public static bool StartTake(string name, int count, int radius, out string why, ChestFinder.TakeLookup serverLookup = null)
 		{
 			var p = Main.LocalPlayer;
 			why = p == null || !p.active || p.dead ? "no_player" : string.IsNullOrWhiteSpace(name) ? "no_name" : "";
@@ -175,7 +175,15 @@ namespace AiTerra
 			_count = count <= 0 ? int.MaxValue : count;
 			// 【先把名字落到一种物品上】(11-18 联机第四天 bug:/stash_take {name:"石块"} 按"名字包含"取,取成了猩红石块,只能传 id "3")。
 			// 一模一样的名字优先;只有包含的,对上一种就是它、好几种挑名字最短的那个,最短的也并列就报歧义列出候选
-			int wt = PickType(AllChestItems(), _want, out string amb);
+			int wt;
+			string amb = "";
+			if (serverLookup != null && serverLookup.Queried)
+			{
+				wt = serverLookup.WantType;
+				amb = serverLookup.Amb ?? "";
+				if (wt == 0) wt = PickType(AllChestItems(), _want, out amb);
+			}
+			else wt = PickType(AllChestItems(), _want, out amb);
 			if (wt < 0) { why = amb; _ph = Ph.Done; Outcome = "failed"; Reason = why; return false; }
 			_wantType = wt;
 			if (wt > 0 && amb.Length > 0) DiagLog.Write($"[stash] 取 {_want}:{amb}");
@@ -194,24 +202,46 @@ namespace AiTerra
 				if (count > 0 && room < count) StartNote = $"背包只放得下 {room} 个 {nm}(要 {count} 个),会只取 {room} 个,剩下的留在箱子里;要全拿先腾格子";
 			}
 			string wantKey = wt > 0 ? wt.ToString() : _want;
-			foreach (var c in Nearby(p, radius).Where(c => Has(c, wantKey))) _chests.Enqueue((c.x, c.y));
-			// 【12-07 #11:/stash_take 神圣钥匙先回 not_in_chests,随后又取到】联机客户端没打开过的箱子里是空的(内容要开箱时服务器才发),
-			// 钥匙那个箱子这一局还没开过,判"箱子里没有";之后 /home_stash 在家开箱/快速堆叠,服务器把附近箱子内容发过来,再取就有了。
-			// 现在联机下已知的箱子里都没有、账上也没有时,不当场报没有:把半径内"看着全空"(多半是没同步过)的箱子由近到远排上,挨个打开看(最多 MaxTrips 个)
-			if (_chests.Count == 0 && Main.netMode == NetmodeID.MultiplayerClient && StashLedger.Find(p, wantKey) == null)
+			if (serverLookup != null && serverLookup.Queried)
 			{
-				// 12-08 实测:克这边 19 个箱子里有 13 个"有内容但不全"(别人快速堆叠时同步过一部分),只挑全空的漏掉了装磁球的两个。
-				// 改成附近的箱子都排上:看着全空的先开,其余的随后,由近到远;这种找法上限放到 TakeSearchTrips 个
-				var near = Nearby(p, radius);
-				var unknown = near.Where(c => Main.chest[c.idx].item.All(it => it == null || it.IsAir))
-					.Concat(near.Where(c => !Main.chest[c.idx].item.All(it => it == null || it.IsAir)))
-					.Take(TakeSearchTrips).ToList();
-				foreach (var c in unknown) _chests.Enqueue((c.x, c.y));
-				_tripCap = System.Math.Max(MaxTrips, unknown.Count);
-				if (unknown.Count > 0)
+				foreach (var pos in serverLookup.Targets) _chests.Enqueue(pos);
+				if (_chests.Count > 0)
+					DiagLog.Write($"[stash] 取 {_want}:联机服务端直接命中 {_chests.Count} 个目标箱子");
+				else if (serverLookup.Far is { } far)
 				{
-					StartNote = (StartNote.Length > 0 ? StartNote + ";" : "") + $"联机:本机看到的箱子内容里没有 {_want}(没开过的箱子内容不同步),附近 {unknown.Count} 个箱子挨个打开找";
-					DiagLog.Write($"[stash] 取 {_want}:已知箱子里没有,联机去开 {unknown.Count} 个没同步过的箱子找");
+					why = $"not_in_chests_nearby: {_want} 在 ({far.x},{far.y}) 的箱子里,离人 {far.dist} 格,radius 给到 {far.dist + 5} 再取";
+					_ph = Ph.Done; Outcome = "failed"; Reason = why; return false;
+				}
+				else if (serverLookup.Unopened.Count > 0)
+				{
+					// 附近已知储物箱都确认没有,只去开还没人打开过的箱子(不再重复盲翻已查过的家里箱子)
+					var un = serverLookup.Unopened.Take(TakeSearchTrips).ToList();
+					foreach (var pos in un) _chests.Enqueue(pos);
+					_tripCap = System.Math.Max(MaxTrips, un.Count);
+					StartNote = (StartNote.Length > 0 ? StartNote + ";" : "") + $"联机:附近已打开/家里的箱子里没有 {_want},只去开 {un.Count} 个未打开过的箱子找";
+				}
+			}
+			else
+			{
+				foreach (var c in Nearby(p, radius).Where(c => Has(c, wantKey))) _chests.Enqueue((c.x, c.y));
+				// 【12-07 #11:/stash_take 神圣钥匙先回 not_in_chests,随后又取到】联机客户端没打开过的箱子里是空的(内容要开箱时服务器才发),
+				// 钥匙那个箱子这一局还没开过,判"箱子里没有";之后 /home_stash 在家开箱/快速堆叠,服务器把附近箱子内容发过来,再取就有了。
+				// 现在联机下已知的箱子里都没有、账上也没有时,不当场报没有:把半径内"看着全空"(多半是没同步过)的箱子由近到远排上,挨个打开看(最多 MaxTrips 个)
+				if (_chests.Count == 0 && Main.netMode == NetmodeID.MultiplayerClient && StashLedger.Find(p, wantKey) == null)
+				{
+					// 12-08 实测:克这边 19 个箱子里有 13 个"有内容但不全"(别人快速堆叠时同步过一部分),只挑全空的漏掉了装磁球的两个。
+					// 改成附近的箱子都排上:看着全空的先开,其余的随后,由近到远;这种找法上限放到 TakeSearchTrips 个
+					var near = Nearby(p, radius);
+					var unknown = near.Where(c => Main.chest[c.idx].item.All(it => it == null || it.IsAir))
+						.Concat(near.Where(c => !Main.chest[c.idx].item.All(it => it == null || it.IsAir)))
+						.Take(TakeSearchTrips).ToList();
+					foreach (var c in unknown) _chests.Enqueue((c.x, c.y));
+					_tripCap = System.Math.Max(MaxTrips, unknown.Count);
+					if (unknown.Count > 0)
+					{
+						StartNote = (StartNote.Length > 0 ? StartNote + ";" : "") + $"联机:本机看到的箱子内容里没有 {_want}(没开过的箱子内容不同步),附近 {unknown.Count} 个箱子挨个打开找";
+						DiagLog.Write($"[stash] 取 {_want}:已知箱子里没有,联机去开 {unknown.Count} 个没同步过的箱子找");
+					}
 				}
 			}
 			if (_chests.Count == 0)
@@ -576,6 +606,17 @@ namespace AiTerra
 				|| string.Equals(InternalName(it.type), want, System.StringComparison.OrdinalIgnoreCase);
 		}
 
+		// 只凭物品 id 匹配(联机服务端按 id 回传,客户端按本机语言匹配)
+		internal static bool MatchesType(int type, string want)
+		{
+			want = (want ?? "").Trim();
+			if (want.Length == 0 || type <= 0) return false;
+			if (int.TryParse(want, out int id)) return type == id;
+			string name = Lang.GetItemNameValue(type) ?? "";
+			return name.Contains(want, System.StringComparison.OrdinalIgnoreCase)
+				|| string.Equals(InternalName(type), want, System.StringComparison.OrdinalIgnoreCase);
+		}
+
 		static string InternalName(int type) =>
 			type < ItemID.Count ? (ItemID.Search.TryGetName(type, out string n) ? n : "") : Terraria.ModLoader.ItemLoader.GetItem(type)?.Name ?? "";
 
@@ -588,14 +629,17 @@ namespace AiTerra
 		//   2. pool 里显示名/内部名一模一样的(去空格、不分大小写)
 		//   3. 全物品表里一模一样的名字(HttpServerSystem.ResolveItemName:内部名、配方产物名、显示名、模组物品)
 		//   4. pool 里名字包含的:一种就是它;好几种挑名字最短的,最短的并列就报歧义
-		public static int PickType(IEnumerable<Item> pool, string want, out string why)
+		public static int PickType(IEnumerable<Item> pool, string want, out string why) =>
+			PickTypeByIds(pool.Where(it => it != null && !it.IsAir && it.type > 0).Select(it => it.type), want, out why);
+
+		internal static int PickTypeByIds(IEnumerable<int> candidateTypes, string want, out string why)
 		{
 			why = "";
 			string q = Norm(want);
 			if (q.Length == 0) return 0;
 			if (int.TryParse(q, out int id)) return id;
 			var types = new HashSet<int>();
-			foreach (var it in pool) if (it != null && !it.IsAir && it.type > 0) types.Add(it.type);
+			foreach (int t in candidateTypes) if (t > 0) types.Add(t);
 			var exact = types.Where(t => Norm(Lang.GetItemNameValue(t)) == q || Norm(InternalName(t)) == q).ToList();
 			if (exact.Count > 0) return exact[0];
 			int global = HttpServerSystem.ResolveItemNamePublic(want.Trim());
@@ -1153,11 +1197,14 @@ namespace AiTerra
 			return sb.Append("}}").ToString();
 		}
 
+		internal static List<(int x, int y, int idx)> NearbyPublic(Player p, int radius) => Nearby(p, radius);
+
 		// 附近箱子里都有什么。只读,不走路
 		public static string ListJson(int radius)
 		{
 			var p = Main.LocalPlayer;
-			if (p == null) return "{\"chests\":[]}";
+			if (p == null) return "{\"ok\":false,\"live\":false,\"chests\":[]}";
+			bool live = Main.netMode != NetmodeID.MultiplayerClient;
 			var parts = Nearby(p, radius).Select(c =>
 			{
 				var totals = new Dictionary<string, int>();
@@ -1166,7 +1213,8 @@ namespace AiTerra
 				string items = string.Join(",", totals.Select(kv => "\"" + HttpServerSystem.JsonEscPublic(kv.Key) + "\":" + kv.Value));
 				return $"{{\"x\":{c.x},\"y\":{c.y},\"free\":{Free(c)},\"items\":{{{items}}}}}";
 			});
-			return "{\"chests\":[" + string.Join(",", parts) + "]}";
+			string note = live ? "" : ",\"note\":\"联机:服务器查询未响应(服务器 AiTerra 可能是旧版),以下内容是本机上次打开各箱子时看到的,未打开过的会显示为空,请勿当作空箱子;要取东西直接 /stash_take\"";
+			return "{\"ok\":true,\"live\":" + (live ? "true" : "false") + note + ",\"chests\":[" + string.Join(",", parts) + "]}";
 		}
 	}
 }
