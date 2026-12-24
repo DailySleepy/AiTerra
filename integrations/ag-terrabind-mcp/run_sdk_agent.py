@@ -52,6 +52,7 @@ PLAY_DIR = REPO_ROOT / "play"
 MCP_SERVER_PATH = SCRIPT_DIR / "server.mjs"
 SKILL_PATH = SCRIPT_DIR / "SKILL.md"
 MANUAL_PATH = SCRIPT_DIR.parent / "dsh-terrabind-tools" / "MANUAL.md"
+DISPATCHER_PATH = SCRIPT_DIR.parent / "dsh-terrabind-tools" / "DISPATCHER.md"
 DEFAULT_SAVE_DIR = SCRIPT_DIR / "sessions"
 
 REPEAT_GUARDED_TOOLS = {
@@ -93,10 +94,17 @@ def load_manual_for_sdk() -> str:
     return ""
 
 
+def load_dispatcher_for_sdk() -> str:
+    if not DISPATCHER_PATH.exists():
+        return ""
+    return DISPATCHER_PATH.read_text(encoding="utf-8").strip()
+
+
 def build_system_instructions(
     name: str,
     persona: str = "",
     persona_file: str = "",
+    relay: bool = False,
 ) -> str:
     persona_blocks: list[str] = []
     if persona_file:
@@ -108,21 +116,22 @@ def build_system_instructions(
     if persona.strip():
         persona_blocks.append(persona.strip())
 
-    manual = load_manual_for_sdk()
+    # 接力棒模式下父代理只装轻量的 DISPATCHER.md（不背 260 行 MANUAL.md）；
+    # 单上下文模式照旧装完整的 MANUAL.md。
+    core_doc = load_dispatcher_for_sdk() if relay else load_manual_for_sdk()
     extra = [
         "\n\n---\n## Antigravity Python SDK 运行环境补充",
-        "- 你当前运行在 Antigravity Python SDK 宿主循环中，宿主会自动监听 `/events`（含 `player_chat`、`task_done`/`nav_done` 与紧急事件）以及定时心跳并唤醒你，无需自己创建 `schedule` 或后台哨兵脚本。",
+        "- 你当前运行在 Antigravity Python SDK 宿主循环中，宿主会自动监听 `/events`（含 `player_chat`、`task_done`/`nav_done` 与紧急事件）并在空闲时唤醒你，无需自己创建定时任务或后台哨兵脚本。",
     ]
     if name:
         extra.append(
-            f"- 你的角色/Agent 标识为 `{name}`，请使用工作区根目录的独立清单文件 `aitrra-任务清单-{name}.md` 与独立日记文件 `aitrra-日记-{name}.md`"
-            "（不要把 `sessions/*.log.md` 当成清单；`tb_connect` 连上世界后会自动初始化缺失文件；日常只读写清单，新开会话或被压缩后全量读一次日记。"
+            f"- 你的角色/Agent 标识为 `{name}`，工作区根目录的独立清单文件为 `aitrra-任务清单-{name}.md`，独立日记文件为 `aitrra-日记-{name}.md`（游玩必读手册为工作区根目录的 `MANUAL.md` 与 `RUNNER.md`）。"
         )
 
     head = ""
     if persona_blocks:
         head = "## 角色性格与人设\n\n" + "\n\n".join(persona_blocks) + "\n\n---\n\n"
-    return head + manual + "\n".join(extra)
+    return head + core_doc + "\n".join(extra)
 
 
 def fetch_team_sync(base: str, timeout: float = 2.0) -> dict[str, Any] | None:
@@ -199,7 +208,7 @@ def resolve_port_and_name(args: argparse.Namespace) -> tuple[str, int, str]:
     return base, port, name
 
 
-ALLOWED_DOC_NAMES = {"capabilities.md", "skill.md", "manual.md"}
+ALLOWED_DOC_NAMES = {"capabilities.md", "skill.md", "manual.md", "dispatcher.md", "runner.md"}
 CHECKLIST_NAME_RE = re.compile(r"aitr?ra-.+\.md|aiterra-.+\.md", re.IGNORECASE)
 
 
@@ -565,10 +574,16 @@ async def run_agent(args: argparse.Namespace) -> None:
         "AITERRA_PORT": str(port),
         # Disable MCP-local repeatGuard; Python pre_tool_call_decide handles it globally across all tools & turns.
         "TB_REPEAT_MAX": "0",
+        # SDK defaults to single-context with native compaction; pass --relay to enable subagent relay meter.
+        "AITERRA_RELAY": "1" if args.relay else "0",
         "AG_BRIDGE_URL": bridge_url,
         "AG_BRIDGE_TOKEN": bridge_token,
-        "AG_BRIDGE_PUSH": "0" if args.no_push else "1",
+        "AG_BRIDGE_PUSH": "0" if (args.no_push or args.relay) else "1",
     }
+    if args.relay_soft and args.relay_soft > 0:
+        mcp_env["AITERRA_RELAY_SOFT"] = str(args.relay_soft)
+    if args.relay_hard and args.relay_hard > 0:
+        mcp_env["AITERRA_RELAY_HARD"] = str(args.relay_hard)
     if args.human_names:
         mcp_env["TB_HUMAN_NAMES"] = args.human_names
     if resolved_name:
@@ -615,13 +630,16 @@ async def run_agent(args: argparse.Namespace) -> None:
         result_text = extract_tool_result_text(getattr(tool_result, "result", None))
         apply_repeat_guard_post(repeat_streak, tname, result_text, repeat_max, has_error=has_error)
 
+    enabled_tools = [
+        BuiltinTools.VIEW_FILE,
+        BuiltinTools.CREATE_FILE,
+        BuiltinTools.EDIT_FILE,
+    ]
+    if args.relay:
+        enabled_tools.append(BuiltinTools.INVOKE_SUBAGENT)
     capabilities = CapabilitiesConfig(
-        enable_subagents=False,
-        enabled_tools=[
-            BuiltinTools.VIEW_FILE,
-            BuiltinTools.CREATE_FILE,
-            BuiltinTools.EDIT_FILE,
-        ],
+        enable_subagents=bool(args.relay),
+        enabled_tools=enabled_tools,
     )
 
     cfg_kwargs: dict[str, Any] = {
@@ -629,6 +647,7 @@ async def run_agent(args: argparse.Namespace) -> None:
             resolved_name,
             persona=args.persona,
             persona_file=args.persona_file,
+            relay=bool(args.relay),
         ),
         "capabilities": capabilities,
         "hooks": [restrict_file_access, refund_chat_wait_streak],
@@ -642,7 +661,7 @@ async def run_agent(args: argparse.Namespace) -> None:
         cfg_kwargs["api_key"] = args.api_key
     if args.vertex:
         cfg_kwargs["vertex"] = True
-    if args.compact_tokens and args.compact_tokens > 0:
+    if not args.relay and args.compact_tokens and args.compact_tokens > 0:
         cfg_kwargs["compaction_config"] = CompactionConfig(token_threshold=args.compact_tokens)
 
     model_options = None
@@ -768,11 +787,14 @@ async def run_agent(args: argparse.Namespace) -> None:
                 except Exception as exc:
                     print(f"[终端打断提示] cancel 返回: {exc}", file=sys.stderr, flush=True)
 
-    compact_desc = f"{args.compact_tokens}" if args.compact_tokens > 0 else "SDK默认"
+    mode_desc = (
+        f"接力棒子代理(soft={args.relay_soft or 80}/hard={args.relay_hard or 130})"
+        if args.relay
+        else f"单上下文(自动压缩={args.compact_tokens if args.compact_tokens > 0 else 'SDK默认'})"
+    )
     print(
-        f"[AiTerra SDK] 启动中... 端口={base}，清单={checklist_name}，日记={diary_name}，"
-        f"会话={session_id}，存档目录={save_dir}，心跳={args.heartbeat}s，"
-        f"压缩阈值={compact_desc}",
+        f"[AiTerra SDK] 启动中... 模式={mode_desc}，端口={base}，清单={checklist_name}，日记={diary_name}，"
+        f"会话={session_id}，存档目录={save_dir}，心跳={args.heartbeat}s",
         flush=True,
     )
     print("[AiTerra SDK] 提示：随时可在终端直接输入指令回车发送，输入 exit 退出。", flush=True)
@@ -780,9 +802,16 @@ async def run_agent(args: argparse.Namespace) -> None:
     try:
         async with Agent(config) as agent:
             if not args.no_init:
-                initial = args.initial_prompt or (
-                    f"先调用 tb_connect 确认连接，再调用 tb_loadout 盘点状态，然后读取 `{checklist_name}` 与 `{diary_name}`，按第 0 节规则开始自主游玩。"
-                )
+                if args.initial_prompt:
+                    initial = args.initial_prompt
+                elif args.relay:
+                    initial = (
+                        f"按接力棒调度规范启动：派发第 1 棒执行子代理（要求子代理先读工作区根目录的 `MANUAL.md` 与 `RUNNER.md`，调 `tb_connect(relay=true, relay_reset=true)` 与 `tb_loadout`，并读取 `{checklist_name}` 与 `{diary_name}` 开始自主游玩）。你作为父代理不要直接调用 `tb_*` 工具。"
+                    )
+                else:
+                    initial = (
+                        f"先调用 tb_connect 确认连接，再调用 tb_loadout 盘点状态，然后读取 `{checklist_name}` 与 `{diary_name}`，按第 0 节规则开始自主游玩。"
+                    )
                 await prompt_queue.put(("init", initial))
 
             tasks = [
@@ -814,7 +843,10 @@ def parse_args() -> argparse.Namespace:
     p.add_argument("--save-dir", type=str, default=str(DEFAULT_SAVE_DIR), help=f"会话历史持久化目录，默认 {DEFAULT_SAVE_DIR}")
     p.add_argument("--session", type=str, default="", help="会话 ID（默认 aiterra-<name> 或 aiterra-<port>，重启自动续接）")
     p.add_argument("--new-session", action="store_true", help="忽略旧会话，强制新开一个会话")
-    p.add_argument("--compact-tokens", type=int, default=70000, help="自动上下文压缩 Token 阈值，默认 70000（设 0 表示用 SDK 默认值 256000）")
+    p.add_argument("--compact-tokens", type=int, default=130000, help="单上下文模式下的自动压缩 Token 阈值，默认 130000（设 0 表示用 SDK 默认值 256000）")
+    p.add_argument("--relay", action="store_true", help="启用子代理接力棒模式（默认关闭，保持单上下文 + 自动压缩）")
+    p.add_argument("--relay-soft", type=int, default=0, help="接力棒软提醒阈值（0 表示使用默认 80）")
+    p.add_argument("--relay-hard", type=int, default=0, help="接力棒强收敛阈值（0 表示使用默认 130）")
     p.add_argument("--api-key", type=str, default=os.environ.get("GEMINI_API_KEY", ""), help="Gemini/Vertex API Key（默认读 GEMINI_API_KEY）")
     p.add_argument("--api-base", type=str, default="", help="自定义 API 网关地址（Vertex 模式一般无需填写）")
     p.add_argument("--model", type=str, default="", help="模型名，例如 gemini-4-hydrogen")

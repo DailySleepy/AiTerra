@@ -9,6 +9,9 @@
 #   humanNames: ''       真人玩家角色名（正则，例如 '^(Alice|Bob)$'）。写了的话 boss 战等待只被这些人说话打断；
 #                        不写时任何人在游戏里说话都会打断。也可以设 TB_HUMAN_NAMES。
 #   repeatMax: 3         只读/等待类工具连着调几次后拒绝（0 = 不限）。
+#   relay: true          是否启用子代理接力棒模式（默认 true；设 false 或 AITERRA_RELAY=0 切回单上下文模式）。
+#   relaySoft: 80        接力棒软提醒阈值（安全态提示收尾交棒，也可设 AITERRA_RELAY_SOFT）。
+#   relayHard: 130       接力棒强收敛阈值（安全态软拦截新长任务，也可设 AITERRA_RELAY_HARD）。
 #   sandbox: false       开启文件读写沙箱（仅允许读写任务清单与参考文档，禁止翻源码/日志）。也可设 AITERRA_SANDBOX=1。
 #   persona: ''          可选角色人设文本，注入系统提示词最前。
 #   personaFile: ''      可选角色人设文件路径（也可设 AITERRA_PERSONA_FILE）。

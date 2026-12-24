@@ -257,7 +257,7 @@ let REPEAT_MAX = (_envRepeatMax !== undefined && _envRepeatMax !== '' && Number.
 let EXPECTED_NAME = (process.env.AITERRA_EXPECTED_NAME || '').trim();
 const SANDBOX_WRITE_TOOLS = new Set(['write_file', 'edit_file', 'create_file', 'file_write', 'file_edit', 'replace_file_content', 'multi_replace_file_content']);
 const SANDBOX_READ_TOOLS = new Set(['read_file', 'view_file', 'file_read']);
-const SANDBOX_ALLOWED_DOCS = new Set(['capabilities.md', 'skill.md', 'manual.md']);
+const SANDBOX_ALLOWED_DOCS = new Set(['capabilities.md', 'skill.md', 'manual.md', 'dispatcher.md', 'runner.md']);
 const SANDBOX_CHECKLIST_RE = /^(?:aitr?ra|aiterra)-.+\.md$/i;
 
 function sandboxGuard(exec) {
@@ -313,6 +313,95 @@ function exemptChatWait(agentId) {
   } catch { return false; }
 }
 
+// ---- 接力棒模式（Relay Meter）：三端（DSH / AntigravityAPP / AntigravitySDK）共享的战场感知计数器 ----
+// 默认开启（APP/DSH 默认接力棒模式；SDK 单上下文模式通过 AITERRA_RELAY=0 显式关闭）。
+// 仅在安全态（无活跃 Boss 且血量安全）弹出软提醒/强收敛，高危战斗自动静默延寿，绝不硬中断。
+function parseBoolEnv(val) {
+  if (typeof val === 'boolean') return val;
+  const s = String(val ?? '').trim().toLowerCase();
+  if (!s) return undefined;
+  if (/^(1|true|on|yes)$/.test(s)) return true;
+  if (/^(0|false|off|no)$/.test(s)) return false;
+  return undefined;
+}
+function parsePosInt(val, fallback) {
+  const n = Number(val);
+  return Number.isFinite(n) && n > 0 ? Math.round(n) : fallback;
+}
+const RELAY_BLOCK_AT_HARD = new Set([
+  'tb_nav', 'tb_mine_item', 'tb_mine_vein', 'tb_chop', 'tb_fish', 'tb_catch_bait', 'tb_angler',
+  'tb_build_house', 'tb_storage_room', 'tb_fish_farm', 'tb_gem_farm', 'tb_template', 'tb_design',
+  'tb_dd2', 'tb_summon', 'tb_mimic_summon', 'tb_smash_orb', 'tb_bomb_orb',
+]);
+const relay = {
+  enabled: parseBoolEnv(process.env.AITERRA_RELAY) ?? true,
+  soft: parsePosInt(process.env.AITERRA_RELAY_SOFT, 80),
+  hard: parsePosInt(process.env.AITERRA_RELAY_HARD, 130),
+  calls: 0,
+  inBoss: false,
+  hpPct: null,
+  hpSeenAt: 0,
+};
+function configureRelay(opts = {}) {
+  if (typeof opts.enabled === 'boolean') relay.enabled = opts.enabled;
+  if (Number.isFinite(Number(opts.soft)) && Number(opts.soft) > 0) relay.soft = Math.round(Number(opts.soft));
+  if (Number.isFinite(Number(opts.hard)) && Number(opts.hard) > 0) relay.hard = Math.round(Number(opts.hard));
+  if (relay.hard < relay.soft) relay.hard = relay.soft;
+  if (opts.reset === true) {
+    relay.calls = 0;
+  }
+}
+function observeRelayEvents(list) {
+  for (const e of list || []) {
+    if (!e || !e.type) continue;
+    const d = e.data || {};
+    if (e.type === 'boss_spawned') relay.inBoss = true;
+    else if (e.type === 'boss_fight_end' || e.type === 'boss_defeated' || e.type === 'boss_gone') relay.inBoss = false;
+    else if (e.type === 'died') { relay.hpPct = 0; relay.hpSeenAt = Date.now(); }
+    else if (e.type === 'hp_low') {
+      relay.hpPct = (typeof d.hp === 'number' && typeof d.max_hp === 'number' && d.max_hp > 0) ? d.hp / d.max_hp : 0.3;
+      relay.hpSeenAt = Date.now();
+    } else if ((e.type === 'hurt' || e.type === 'respawned') && typeof d.hp === 'number' && typeof d.max_hp === 'number' && d.max_hp > 0) {
+      relay.hpPct = d.hp / d.max_hp;
+      relay.hpSeenAt = Date.now();
+    }
+  }
+}
+function isRelaySafe() {
+  if (relay.inBoss) return false;
+  if (relay.hpPct !== null && Date.now() - relay.hpSeenAt < 30000 && relay.hpPct < 0.6) return false;
+  return true;
+}
+function relayGuard(exec) {
+  try {
+    if (!relay.enabled) return undefined;
+    const name = exec && exec.name;
+    if (!name || !RELAY_BLOCK_AT_HARD.has(name)) return undefined;
+    if (relay.calls < relay.hard) return undefined;
+    if (!isRelaySafe()) return undefined;
+    return `[必须交棒] 本棒已调用 ${relay.calls} 次（达强收敛阈值 ${relay.hard}），当前无活跃 Boss 且血量安全。禁止开启新的长任务 ${name}，请立即收尾/回城（允许 tb_recall / tb_stash / tb_halt / tb_observe / tb_call /chat），更新任务清单后输出 STATUS: HANDOFF 交棒。`;
+  } catch { return undefined; }
+}
+function noteRelayCall(toolName, out) {
+  if (!relay.enabled || !toolName || !toolName.startsWith('tb_') || toolName === 'tb_connect') return out;
+  relay.calls++;
+  if (!out || typeof out.text !== 'string' || !isRelaySafe()) return out;
+  if (relay.calls >= relay.hard) {
+    return {
+      ...out,
+      text: `${out.text}\n\n[必须交棒] 本棒已调用 ${relay.calls}/${relay.hard} 次，当前无活跃 Boss 且血量安全。请立即收尾、更新任务清单并输出 STATUS: HANDOFF 交棒，禁止开启新任务。`,
+    };
+  }
+  if (relay.calls >= relay.soft) {
+    return {
+      ...out,
+      text: `${out.text}\n\n[接力提示] 本棒已调用 ${relay.calls} 次（软阈值 ${relay.soft}），当前无活跃 Boss 且血量安全。建议完成当前手头动作后整理清单并输出 STATUS: HANDOFF 交棒。`,
+    };
+  }
+  return out;
+}
+export const _relayTestApi = { relay, configureRelay, observeRelayEvents, isRelaySafe, relayGuard, noteRelayCall };
+
 // 宿主 list() 里每个会话带 running:true 在跑、false 空着。问不到（老版本没有、超时）返回 null，按老办法直接推
 async function sessionRunning() {
   try {
@@ -327,6 +416,7 @@ async function sessionRunning() {
 
 // 事件被谁消费了（附进工具结果或推进会话）都要过一遍这里，把等着的任务销掉
 function notePending(list) {
+  observeRelayEvents(list);
   for (const e of list || []) {
     const d = e.data || {};
     if (e.type === 'task_done') {
@@ -412,6 +502,7 @@ function resetEventState() {
   ev.running.clear(); ev.seen.clear(); ended.clear();
   ev.overheard.length = 0; ev.overheardSeqs.clear();
   ev.claim = null; ev.lastOwnDone = null;
+  relay.inBoss = false; relay.hpPct = null; relay.hpSeenAt = 0;
 }
 
 function hhmmss(ms) {
@@ -919,7 +1010,7 @@ function tool(opts) {
         const extra = [evText ? `期间事件：\n${evText}` : '', overheardText].filter(Boolean).join('\n\n');
         if (extra && out && typeof out.text === 'string') out = { ...out, text: `${out.text}\n\n${extra}` };
       } catch { /* 事件读不到不影响结果 */ }
-      return out;
+      return noteRelayCall(opts.name, out);
     },
   });
 }
@@ -1569,6 +1660,13 @@ export function apply(ctx, config = {}) {
   if (typeof config.mpRoot === 'string' && config.mpRoot.trim()) mp.root = config.mpRoot.trim();
   if (typeof config.expectedName === 'string' && config.expectedName.trim()) EXPECTED_NAME = config.expectedName.trim();
   if (typeof config.defaultSessionId === 'string' && config.defaultSessionId.trim() && !ev.sessionId) ev.sessionId = config.defaultSessionId.trim();
+  const cfgRelay = parseBoolEnv(config.relay);
+  const envRelay = parseBoolEnv(process.env.AITERRA_RELAY);
+  configureRelay({
+    enabled: cfgRelay ?? envRelay ?? true,
+    soft: config.relaySoft ?? process.env.AITERRA_RELAY_SOFT,
+    hard: config.relayHard ?? process.env.AITERRA_RELAY_HARD,
+  });
   const sandboxOn = config.sandbox === true || /^(1|true|on|yes)$/i.test(String(process.env.AITERRA_SANDBOX || ''));
   const personaParts = [];
   const pFile = (typeof config.personaFile === 'string' && config.personaFile.trim()) || (process.env.AITERRA_PERSONA_FILE || '').trim();
@@ -1577,7 +1675,7 @@ export function apply(ctx, config = {}) {
   }
   if (typeof config.persona === 'string' && config.persona.trim()) personaParts.push(config.persona.trim());
   const personaText = personaParts.filter(Boolean).length ? `## 角色性格与人设\n\n${personaParts.filter(Boolean).join('\n\n')}` : '';
-  ev.log(`连 ${BASE}${ev.watch ? '，自动推送开' : ''}${sandboxOn ? '，沙箱开' : ''}`);
+  ev.log(`连 ${BASE}${ev.watch ? '，自动推送开' : ''}${sandboxOn ? '，沙箱开' : ''}${relay.enabled ? `，接力棒开(${relay.soft}/${relay.hard})` : '，单上下文'}`);
 
   // 会话控制器:有它才能把事件推进收件箱。没有也行,事件照样附在工具结果里、tb_wait 照样能等
   try {
@@ -1592,20 +1690,46 @@ export function apply(ctx, config = {}) {
   const inboxHooked = new WeakSet();
   // 工具手册(插件目录的 MANUAL.md)默认放进系统提示词;配置 manual: false 不放(比如你已经把它写进自己的 AGENTS.md)
   let manualText = '';
+  let dispatcherText = '';
+  let runnerText = '';
   if (config.manual !== false) {
     try { manualText = readFileSync(path.join(PLUGIN_DIR, 'MANUAL.md'), 'utf8').trim(); } catch (e) { ev.log('读不到 MANUAL.md，手册不进系统提示词：' + (e && e.message)); }
+    if (relay.enabled) {
+      try { dispatcherText = readFileSync(path.join(PLUGIN_DIR, 'DISPATCHER.md'), 'utf8').trim(); } catch (e) { ev.log('读不到 DISPATCHER.md：' + (e && e.message)); }
+      try { runnerText = readFileSync(path.join(PLUGIN_DIR, 'RUNNER.md'), 'utf8').trim(); } catch (e) { ev.log('读不到 RUNNER.md：' + (e && e.message)); }
+    }
   }
   try {
     ctx.inject(['agents', 'systemPrompt'], (actx) => {
       const mount = (agent) => {
-        if (personaText) {
-          try { agent.ctx.systemPrompt.section({ name: 'terrablind-persona', order: LOOP_RULES_ORDER - 1, text: personaText }); } catch { /* 已挂过 */ }
-        }
-        try {
-          agent.ctx.systemPrompt.section({ name: 'terrablind-event-loop', order: LOOP_RULES_ORDER, text: LOOP_RULES });
-        } catch { /* 已挂过 */ }
-        if (manualText) {
-          try { agent.ctx.systemPrompt.section({ name: 'terrablind-manual', order: LOOP_RULES_ORDER + 1, text: manualText }); } catch { /* 已挂过 */ }
+        const isSubagent = Boolean(
+          (agent && typeof agent.delegationDepth === 'number' && agent.delegationDepth > 0)
+          || (agent && (agent.parentId || agent.parent))
+        );
+        // 接力棒模式下严格拆分父子提示词：
+        // - 父代理（根代理）只背轻量的 DISPATCHER.md（不背 260 行 MANUAL.md），避免上下文冗余；
+        // - 子代理只背 persona + LOOP_RULES + MANUAL.md + RUNNER.md（不背 DISPATCHER.md），避免角色混淆与套娃；
+        // 单上下文模式（relay=false）下根代理照旧背 persona + LOOP_RULES + MANUAL.md。
+        if (relay.enabled && !isSubagent) {
+          if (personaText) {
+            try { agent.ctx.systemPrompt.section({ name: 'terrablind-persona', order: LOOP_RULES_ORDER - 1, text: personaText }); } catch { /* 已挂过 */ }
+          }
+          if (dispatcherText) {
+            try { agent.ctx.systemPrompt.section({ name: 'terrablind-dispatcher', order: LOOP_RULES_ORDER, text: dispatcherText }); } catch { /* 已挂过 */ }
+          }
+        } else {
+          if (personaText) {
+            try { agent.ctx.systemPrompt.section({ name: 'terrablind-persona', order: LOOP_RULES_ORDER - 1, text: personaText }); } catch { /* 已挂过 */ }
+          }
+          try {
+            agent.ctx.systemPrompt.section({ name: 'terrablind-event-loop', order: LOOP_RULES_ORDER, text: LOOP_RULES });
+          } catch { /* 已挂过 */ }
+          if (manualText) {
+            try { agent.ctx.systemPrompt.section({ name: 'terrablind-manual', order: LOOP_RULES_ORDER + 1, text: manualText }); } catch { /* 已挂过 */ }
+          }
+          if (relay.enabled && isSubagent && runnerText) {
+            try { agent.ctx.systemPrompt.section({ name: 'terrablind-runner', order: LOOP_RULES_ORDER + 2, text: runnerText }); } catch { /* 已挂过 */ }
+          }
         }
         try {
           if (!inboxHooked.has(agent) && agent.ctx && typeof agent.ctx.on === 'function') {
@@ -1624,6 +1748,7 @@ export function apply(ctx, config = {}) {
 
   ctx.inject(['tools'], (tctx) => {
     try { tctx.tools.guard(repeatGuard); } catch (e) { ev.log('重复调用守卫挂不上：' + (e && e.message)); }
+    try { tctx.tools.guard(relayGuard); } catch (e) { ev.log('接力守卫挂不上：' + (e && e.message)); }
     if (sandboxOn) {
       try { tctx.tools.guard(sandboxGuard); } catch (e) { ev.log('沙箱守卫挂不上：' + (e && e.message)); }
     }
@@ -1678,6 +1803,7 @@ export function apply(ctx, config = {}) {
       timeoutMs: 330000,
       output: TEXT_OUT,
       async execute(args, exec) {
+        const runWait = async () => {
         if (exec && exec.agent && exec.agent.id) ev.sessionId = exec.agent.id;
         try { await ensureCursor(); }
         catch (e) { return TEXT(`游戏接口连不上（${BASE}，${String((e && e.message) || e).slice(0, 80)}）。游戏开着、进了世界才有事件可等`); }
@@ -1896,6 +2022,8 @@ ${await whereW()}`);
         }
         const evBlock = evText();
         return TEXT(`${bossHead()}${Math.round(total / 1000)} 秒内没有${bossEnd ? ' boss 战结束' : want.size ? '等的那类' : '值得处理的'}事件。${beats.length ? '\n' + beats.join('\n') : ''}${evBlock ? '\n期间其它事件：\n' + evBlock : ''}\n${await whereW()}`);
+        };
+        return noteRelayCall('tb_wait', await runWait());
       },
     }));
 
@@ -1908,7 +2036,7 @@ ${await whereW()}`);
       async execute(args, exec) {
         if (exec && exec.agent && exec.agent.id) ev.sessionId = exec.agent.id;
         const list = await drainEvents(exec && exec.signal);
-        return TEXT((list.length && fmtEvents(list)) || '没有新事件');
+        return noteRelayCall('tb_events', TEXT((list.length && fmtEvents(list)) || '没有新事件'));
       },
     }));
 
@@ -1924,7 +2052,7 @@ ${await whereW()}`);
         if (exec && exec.agent && exec.agent.id) ev.sessionId = exec.agent.id;
         if (typeof args.on === 'boolean') ev.watch = args.on;
         else if (args.on === 'true' || args.on === 'false') ev.watch = args.on === 'true';
-        return TEXT(`事件推送 ${ev.watch ? '开' : '关'}；${ev.controller ? '会话通道正常' : '宿主没给会话控制器，推不了，只能用 tb_wait'}；推给会话 ${ev.sessionId || '（还没有）'}；事件游标 ${ev.cursor ?? '未对表'}；等结束的动作 ${[...ev.pending].join('、') || '无'}${ev.navPending ? '、导航' : ''}`);
+        return noteRelayCall('tb_watch', TEXT(`事件推送 ${ev.watch ? '开' : '关'}；${ev.controller ? '会话通道正常' : '宿主没给会话控制器，推不了，只能用 tb_wait'}；推给会话 ${ev.sessionId || '（还没有）'}；事件游标 ${ev.cursor ?? '未对表'}；等结束的动作 ${[...ev.pending].join('、') || '无'}${ev.navPending ? '、导航' : ''}`));
       },
     }));
 
@@ -3320,26 +3448,39 @@ ${await whereNow()}`);
 
     tctx.tools.register(plainTool({
       name: 'tb_connect',
-      description: '看或换现在连的游戏。不带参数：报现在连的地址、角色在不在世界里。port=17879 或 base="http://127.0.0.1:17879"：改连那个 AiTerra 客户端（换完事件从头对表）。ai=2：连 tb_mp_start 开的第 2 个 AI 客户端（按上次开联机记下的端口）。联机时每个 AI 客户端要有自己的 agent，一个会话只控一个角色。',
+      description: '看或换现在连的游戏，也可切换/重置接力棒模式计数。不带参数：报现在连的地址、角色在不在世界里。port=17879 或 base="http://127.0.0.1:17879"：改连那个 AiTerra 客户端（换完事件从头对表）。ai=2：连 tb_mp_start 开的第 2 个 AI 客户端。接力棒子代理开棒时传 relay=true, relay_reset=true；单上下文直玩时传 relay=false。',
       parameters: {
         port: { type: 'integer', description: '本机端口，例如 17879' },
         base: { type: 'string', description: '完整地址，例如 http://127.0.0.1:17879（和 port 二选一）' },
         ai: { type: 'integer', description: '连一键联机开的第几个 AI 客户端（1 起）' },
+        relay: { type: 'boolean', description: '开关接力棒计数器（true 开启 / false 关闭单上下文模式）' },
+        relay_reset: { type: 'boolean', description: '将本棒调用计数清零（新子代理开棒时传 true）' },
+        relay_soft: { type: 'integer', description: '可选：覆写软提醒阈值（默认 80）' },
+        relay_hard: { type: 'integer', description: '可选：覆写强收敛阈值（默认 130）' },
       },
       output: TEXT_OUT,
       async execute(args) {
+        configureRelay({
+          enabled: typeof args.relay === 'boolean' ? args.relay : undefined,
+          reset: args.relay_reset === true,
+          soft: args.relay_soft,
+          hard: args.relay_hard,
+        });
+        const relayNote = relay.enabled
+          ? `；接力计数已开启（${relay.calls}/${relay.soft}/${relay.hard}）`
+          : '；接力计数已关闭（单上下文模式）';
         let target = null;
         if (args.base) target = String(args.base).trim();
         else if (Number.isFinite(args.port)) target = `http://127.0.0.1:${args.port}`;
         else if (Number.isFinite(args.ai)) {
           const last = readMpLast();
           const a = last && last.Ai.find((x, i) => (Number(String(x.Dir || '').replace(/\D/g, '')) || i + 1) === args.ai);
-          if (!a) return TEXT(`没找到第 ${args.ai} 个 AI 客户端：${last ? `上次开联机只有 ${last.Ai.map((x) => `${x.Dir}(${x.Http})`).join('、')}` : `${mpRootDir()} 里没有 mp-last.json，还没用 tb_mp_start 开过联机`}`);
+          if (!a) return TEXT(`没找到第 ${args.ai} 个 AI 客户端：${last ? `上次开联机只有 ${last.Ai.map((x) => `${x.Dir}(${x.Http})`).join('、')}` : `${mpRootDir()} 里没有 mp-last.json，还没用 tb_mp_start 开过联机`}${relayNote}`);
           target = `http://127.0.0.1:${a.Http}`;
         }
-        if (!target) return TEXT(`现在连 ${await probeBase()}`);
+        if (!target) return TEXT(`现在连 ${await probeBase()}${relayNote}`);
         if (!/^https?:\/\//i.test(target)) target = `http://${target}`;
-        return TEXT(`改连 ${await switchBase(target)}`);
+        return TEXT(`改连 ${await switchBase(target)}${relayNote}`);
       },
     }));
 
