@@ -368,7 +368,9 @@ const WAKE_ALWAYS = new Set(['boss_dawn_risk', 'boss_loot_dropped', 'boss_regrou
   // 交接时对方/自己背包满、睡觉被叫醒、陨石落地、全图重新同步后的陨石复查
   'teammate_bag_full', 'trade_bag_full', 'sleep_woken', 'meteor_landed', 'meteor_rescan',
   // 打肉山时平台不够退（short 打不完 / final 快到头还打不完 / end 到头了）
-  'wof_platform']);
+  'wof_platform',
+  // 天界柱击破
+  'lunar_tower_defeated']);
 
 // annotate 已经看到结束、但还没被消费（pending 里还挂着）的任务：后面的步骤别再归给它
 // 通过 Proxy 透明转发到当前异步调用槽位（AsyncLocalStorage），无上下文时回退到 defaultState。
@@ -878,6 +880,7 @@ const WAIT_EVENT_TYPES = new Set([
   'world_event', 'angler_invite', 'hellevator_wait_water', 'wof_platform', 'coins_high',
   'log_sentinel', 'receive', 'place', 'mine', 'item_use', 'drop', 'settle', 'hop_up',
   'walk_place', 'place_walls', 'platform_down', 'void_bag', 'pet_bank',
+  'lunar_tower_defeated', 'lunar_tower_shield_down',
 ]);
 const WAIT_TYPE_ALIASES = {
   boss_start: 'boss_spawned',
@@ -887,6 +890,8 @@ const WAIT_TYPE_ALIASES = {
   boss_dead: 'boss_end',
   boss_win: 'boss_end',
   boss_over: 'boss_end',
+  pillar_end: 'boss_end',
+  tower_end: 'boss_end',
   nav: 'nav_done',
   death: 'died',
   respawn: 'respawned',
@@ -922,6 +927,7 @@ function parseStrictInt(v) {
 }
 const OK_OUTCOMES = new Set(['done', 'placed', 'removed', 'used', 'ok', 'arrived']);
 const URGENT_TYPES = new Set(['died', 'respawned', 'boss_spawned', 'boss_gone', 'boss_defeated', 'boss_fight_end', 'boss_loot_dropped', 'hp_low', 'hazard', 'inventory_full', '_gap',
+  'lunar_tower_defeated', 'lunar_tower_shield_down',
   // 和模组 EventBus.Urgent 对齐:期间事件字数超了也先留这些
   'hunt_stuck', 'bound_npc_seen', 'hellevator_wait_water',
   'teammate_bag_full', 'trade_bag_full', 'sleep_woken',
@@ -1036,6 +1042,7 @@ function moneyText(copper) {
 }
 // 反复出现的同类关键事件只留最后一条(+次数)。这些不折:死活、boss、聊天、任务/导航结束、丢事件提示…
 const FOLD_KEEP = new Set(['died', 'respawned', 'boss_spawned', 'boss_gone', 'boss_defeated', 'boss_fight_end', 'boss_loot_dropped', 'boss_bag',
+  'lunar_tower_defeated', 'lunar_tower_shield_down',
   'player_chat', 'task_done', 'nav_done', '_gap', 'teammate_died', 'bound_npc_seen', 'npc_moved_in', 'meteor_landed', 'wof_platform', 'dd2', 'idle', 'weapon_advice_needed']);
 const THREAT_EXPAND = 20;       // 同时超过这么多只才展开来怪明细
 const HURT_EXPAND_HIT = 150;    // 单次掉血超过这么多才展开
@@ -1255,6 +1262,8 @@ function fmtEvent(e, inside = null) {
     case 'boss_spawned': return `${t} Boss 出现：${d.name}，${d.dist_tiles} 格外，血 ${d.life}/${d.life_max}`;
     case 'boss_gone': return `${t} Boss 消失：${d.name}，${d.likely_killed ? '打死了' : `离开时还有 ${d.last_life}/${d.life_max} 血（脱战或跑了）`}${d.others_left ? `，场上还剩 ${d.others_left} 个 boss` : ''}`;
     case 'boss_defeated': return `${t} 【boss 打死了】${d.text || d.name}`;
+    case 'lunar_tower_shield_down': return `${t} 【天界柱护盾破了】${d.name || d.key || '天界柱'} 护盾已清零，现在可以直接打柱子${d.tile ? `（${posText(d.tile)}）` : ''}`;
+    case 'lunar_tower_defeated': return `${t} 【天界柱已击破】${d.name || d.key || '天界柱'} 已倒下${d.tile ? `（${posText(d.tile)}）` : ''}，剩余 ${d.towers_left ?? '?'} 根${d.all_downed ? '（四柱全部击破！）' : ''}`;
     // 夜间 boss 估计天亮前打不完
     case 'boss_dawn_risk': return `${t} 【${d.final ? '天亮前最后提醒' : '天亮前可能打不完'}】${d.message}。${d.advice}`;
     case 'boss_fight_end': {
@@ -2386,13 +2395,13 @@ export function apply(ctx, config = {}) {
       parameters: {
         // 写死 integer 时模型偶尔发成 '45' 或 45.0 被宿主拦下,只能重发。数字、数字字符串都认,下面取整
         seconds: { oneOf: [{ type: 'number' }, { type: 'string' }], description: `最多等多少秒，默认 60，最多 ${waitMaxShort}；types=boss_end 时默认 ${waitMaxLong}；写了任务名时最多 ${waitMaxLong}` },
-        types: { type: 'string', description: '只等这些事件类型或任务名，逗号分隔，可选，例如 nav_done、arena_build；boss 战写 boss_end（打完/跑了才回）' },
+        types: { oneOf: [{ type: 'string' }, { type: 'array', items: { type: 'string' } }], description: '只等这些事件类型或任务名，逗号分隔或字符串数组，可选，例如 nav_done、arena_build；boss 战或四柱战写 boss_end（打完/跑了才回）' },
         full: { type: 'boolean', description: '期间事件给全量摘要（捡到的杂物、战斗日志计数、来怪/掉血明细），默认 false' },
       },
       timeoutMs: (waitMaxLong + 30) * 1000,
       output: TEXT_OUT,
       async execute(args, exec) {
-        const rawTypes = String(args.types || '').split(',').map((s) => s.trim()).filter(Boolean);
+        const rawTypes = (Array.isArray(args.types) ? args.types : String(args.types || '').split(',')).map((s) => String(s).trim()).filter(Boolean);
         const want = new Set();
         const invalidTypes = [];
         for (const rt of rawTypes) {
@@ -2438,6 +2447,8 @@ export function apply(ctx, config = {}) {
           if (nav) return nav[1] ? `寻路${nav[1]}` : '寻路';
           return s.startsWith('寻路 ') ? '寻路' : s.trim();
         }).filter((s) => s && s !== '闲着');
+        const isBossDoing = (d) => /Boss .+在场|天界柱 .+在场/.test(String(d || ''));
+        let bossSeen = false;
         const sampleDoing = async (force = false) => {
           if (!force && Date.now() - lastSample < 10000) return '';
           lastSample = Date.now();
@@ -2445,12 +2456,20 @@ export function apply(ctx, config = {}) {
             const t = await tb('/team', null, 3000);
             if (t && t.me && t.me.name) ev.myName = String(t.me.name).trim();
             const d = String((t && t.me && t.me.doing) || '');
+            if (isBossDoing(d)) bossSeen = true;
             for (const s of normDoing(d)) { seenDoing.delete(s); seenDoing.set(s, Date.now()); }
             return d;
           } catch { return ''; }
         };
-        const doing0 = await sampleDoing(true);
-        let bossSeen = /Boss .+在场/.test(doing0);
+        await sampleDoing(true);
+        if (bossEnd && !bossSeen) {
+          try {
+            const lt = await tb('/lunar_towers', null, 3000);
+            if (lt && lt.apocalypse && Array.isArray(lt.towers) && lt.towers.some((t) => t && t.active && typeof t.dist_tiles === 'number' && t.dist_tiles <= 250)) {
+              bossSeen = true;
+            }
+          } catch {}
+        }
         let bossGrace = 0;   // 打死公告 / 最后一只 boss_gone 到了:再等几秒 boss_fight_end,一起带回
         const whereW = async () => {
           let note = '';
@@ -2493,7 +2512,7 @@ ${await whereW()}`);
           const d = e.data || {};
           if (bossEnd) {
             if (e.type === 'boss_spawned') bossSeen = true;
-            if (e.type === 'boss_fight_end') return true;
+            if (e.type === 'boss_fight_end' || e.type === 'lunar_tower_defeated') return true;
             if ((e.type === 'boss_defeated' || (e.type === 'boss_gone' && !d.others_left)) && !bossGrace) bossGrace = Date.now() + 6000;
             if (e.type === 'died' || e.type === 'boss_dawn_risk') return true;
             if (e.type === 'player_chat') {
@@ -2604,7 +2623,8 @@ ${await whereW()}`);
               if (ev.lastOwnDone && collected.some((e) => e.type === 'task_done' && (e.data || {}).task === ev.lastOwnDone.task)) {
                 ev.lastOwnDone.shown = true;
               }
-              return TEXT(`${bossHead()}${bossDone}${own}${early}${chatNote}${evText()}\n${await whereW()}`);
+              const towerDone = bossEnd && got.type === 'lunar_tower_defeated' ? `**天界柱 ${gd.name || ''} 已击破**（剩余 ${gd.towers_left ?? '?'} 根）\n` : '';
+              return TEXT(`${bossHead()}${bossDone}${towerDone}${own}${early}${chatNote}${evText()}\n${await whereW()}`);
             }
             // 寻路规划这类重活一帧能卡 1~4 秒,主线程停一会儿不等于暂停,误报「游戏没在跑」会让模型白白停下。
             // 要主线程停 ≥5 秒,并且隔 1.5 秒再问一次还停着,才算真暂停

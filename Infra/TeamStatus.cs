@@ -237,7 +237,12 @@ public class TeamStatus : ModSystem
 		for (int i = 0; i < Main.maxNPCs; i++)
 			if (Main.npc[i].active && Main.npc[i].boss) { boss = Main.npc[i].FullName; break; }
 		if (boss != null) parts.Add("Boss " + boss + " 在场");
-		else if (Combat.AimTarget.HasValue) parts.Add("在打怪");
+		else
+		{
+			var nt = LunarTowers.NearbyTower(p);
+			if (nt.HasValue) parts.Add("天界柱 " + nt.Value.kind.Name + " 在场");
+			else if (Combat.AimTarget.HasValue) parts.Add("在打怪");
+		}
 		return parts.Count == 0 ? "闲着" : string.Join("; ", parts);
 	}
 

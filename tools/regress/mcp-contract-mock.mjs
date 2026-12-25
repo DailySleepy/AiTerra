@@ -24,6 +24,8 @@ let mockOffers = [
 ];
 let shopOpen = false;
 let catchReason = '';
+let mockTeamDoing = 'Boss 克苏鲁之眼 在场';
+let mockLunarTowers = { apocalypse: false, towers: [] };
 
 const mockServer = http.createServer((req, res) => {
   let raw = '';
@@ -50,7 +52,8 @@ const mockServer = http.createServer((req, res) => {
         ],
       });
     }
-    if (p === '/team') return send(200, { me: { name: 'HydroNeko', doing: 'Boss 克苏鲁之眼 在场' }, mates: [] });
+    if (p === '/team') return send(200, { me: { name: 'HydroNeko', doing: mockTeamDoing }, mates: [] });
+    if (p === '/lunar_towers') return send(200, mockLunarTowers);
     if (p === '/events') {
       const since = u.searchParams.get('since');
       if (since == null) return send(200, { ok: true, now_seq: seq, next: seq, count: 0, paused: false, events: [] });
@@ -396,6 +399,38 @@ await test('addPending(harvest) clears stale lastOwnDone and lastProgress', asyn
   recorded.length = 0;
   const waited = await call('tb_wait', { types: 'harvest', seconds: 1 });
   assert(!waited.includes('已经结束了') && !waited.includes('died') && recorded.some((r) => r.path === '/events'), `new harvest misread stale outcome: ${waited}`);
+});
+
+// 13. lunar towers during tb_wait({ types: ['boss_end'] })
+await test('tb_wait supports lunar tower boss_end via array types, /team doing, and /lunar_towers fallback', async () => {
+  mockTeamDoing = '天界柱 日耀柱 在场';
+  mockLunarTowers = { apocalypse: false, towers: [] };
+  try {
+    queuedEvents = [
+      { seq: ++seq, t: Date.now(), tick: 200, type: 'lunar_tower_shield_down', data: { name: '日耀柱', key: 'solar', tile: [500, 200] } },
+      { seq: ++seq, t: Date.now(), tick: 220, type: 'lunar_tower_defeated', data: { name: '日耀柱', key: 'solar', tile: [500, 200], towers_left: 3, all_downed: false } },
+    ];
+    const t1 = await call('tb_wait', { types: ['boss_end'], seconds: 5 });
+    assert(t1.includes('天界柱 日耀柱 已击破') && t1.includes('剩余 3 根'), `missing defeat header: ${t1}`);
+    assert(t1.includes('护盾破了') && !t1.includes('不在 boss 战里') && !t1.includes('都没看到 boss'), `unexpected boss_end text: ${t1}`);
+
+    // 验证 /team 不含天界柱时通过 /lunar_towers 兜底识别活柱，并验证 pillar_end 别名
+    mockTeamDoing = '闲着';
+    mockLunarTowers = {
+      apocalypse: true,
+      towers: [{ key: 'vortex', name: '星旋柱', active: true, dist_tiles: 120 }],
+    };
+    recorded.length = 0;
+    queuedEvents = [
+      { seq: ++seq, t: Date.now(), tick: 260, type: 'lunar_tower_defeated', data: { name: '星旋柱', key: 'vortex', tile: [900, 210], towers_left: 0, all_downed: true } },
+    ];
+    const t2 = await call('tb_wait', { types: ['pillar_end'], seconds: 5 });
+    assert(recorded.some((r) => r.path === '/lunar_towers'), `expected /lunar_towers fallback query: ${JSON.stringify(recorded.map((r) => r.path))}`);
+    assert(t2.includes('天界柱 星旋柱 已击破') && t2.includes('四柱全部击破') && !t2.includes('不在 boss 战里') && !t2.includes('都没看到 boss'), `fallback failed: ${t2}`);
+  } finally {
+    mockTeamDoing = 'Boss 克苏鲁之眼 在场';
+    mockLunarTowers = { apocalypse: false, towers: [] };
+  }
 });
 
 await client.close();

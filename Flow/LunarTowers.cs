@@ -65,6 +65,37 @@ namespace AiTerra
 			return null;
 		}
 
+		// 检查玩家是否处于任一天界柱领域内，或距离任意活柱子 <= maxTiles 格，返回最近的一根活柱
+		public static (NPC npc, Kind kind, int distTiles)? NearbyTower(Player p, int maxTiles = 220)
+		{
+			if (p == null || !p.active || p.dead) return null;
+			NPC best = null;
+			Kind bestKind = default;
+			float bestDist = float.MaxValue;
+			foreach (var k in Kinds)
+			{
+				var n = Find(k.Type);
+				if (n == null) continue;
+				bool inZone = k.Type switch
+				{
+					NPCID.LunarTowerSolar => p.ZoneTowerSolar,
+					NPCID.LunarTowerVortex => p.ZoneTowerVortex,
+					NPCID.LunarTowerNebula => p.ZoneTowerNebula,
+					NPCID.LunarTowerStardust => p.ZoneTowerStardust,
+					_ => false,
+				};
+				float distPx = Vector2.Distance(n.Center, p.Center);
+				int distTiles = (int)(distPx / 16f);
+				if ((inZone || distTiles <= maxTiles) && distPx < bestDist)
+				{
+					bestDist = distPx;
+					best = n;
+					bestKind = k;
+				}
+			}
+			return best == null ? null : (best, bestKind, (int)(bestDist / 16f));
+		}
+
 		// 名字/英文/id → 柱子种类,认不出 0
 		public static int Resolve(string s)
 		{
@@ -189,12 +220,25 @@ namespace AiTerra
 					if (old == null || old.X != stand.X || old.Y != stand.Y)
 						Poi.Add(k.Name, "lunar_tower", stand.X, stand.Y, $"天界柱正下方能站的地;柱子中心({(int)(n.Center.X / 16f)},{(int)(n.Center.Y / 16f)})");
 					if (!_lastSeen[i]) DiagLog.Write($"[towers] {k.Name} 在 ({(int)(n.Center.X / 16f)},{(int)(n.Center.Y / 16f)}) 护盾 {sh}/{NPC.LunarShieldPowerMax},登记兴趣点 ({stand.X},{stand.Y})");
-					if (_lastShield[i] > 0 && sh == 0) DiagLog.Write($"[towers] {k.Name} 护盾破了,能打了");
+					if (_lastShield[i] > 0 && sh == 0)
+					{
+						DiagLog.Write($"[towers] {k.Name} 护盾破了,能打了");
+						EventBus.Emit("lunar_tower_shield_down",
+							"{\"name\":\"" + HttpServerSystem.JsonEscPublic(k.Name) + "\",\"key\":\"" + k.Key
+							+ "\",\"tile\":[" + (int)(n.Center.X / 16f) + "," + (int)(n.Center.Y / 16f) + "]}");
+					}
 				}
 				else if (_lastSeen[i])
 				{
 					Poi.Remove(k.Name);
 					DiagLog.Write($"[towers] {k.Name} 没了{(Downed(k.Type) ? "(打掉了)" : "")}");
+					int left = 0;
+					for (int j = 0; j < Kinds.Length; j++)
+						if (j != i && Find(Kinds[j].Type) != null) left++;
+					EventBus.Emit("lunar_tower_defeated",
+						"{\"name\":\"" + HttpServerSystem.JsonEscPublic(k.Name) + "\",\"key\":\"" + k.Key
+						+ "\",\"tile\":[" + (int)(_lastPos[i].X / 16f) + "," + (int)(_lastPos[i].Y / 16f)
+						+ "],\"towers_left\":" + left + ",\"all_downed\":" + (left == 0 ? "true" : "false") + "}");
 					// 【柱子掉的碎片自动捡】(11-11 主播:"四柱的掉落物没有拾取")。柱子倒了会在原地喷一大堆碎片,
 					// 人在 200 格内就扫一遍柱子周围 60 格(怪物掉的都捡),最多 90 秒
 					// 11-28 G5(第 9 条 b):柱子倒了记下来,90 秒内的 /loot_go(tb_loot)半径放宽到 100 格(下面这趟自动捡也跟着放宽)
