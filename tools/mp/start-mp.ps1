@@ -81,6 +81,86 @@ function Find-TmlDir {
 	return $null
 }
 function Listening($port) { [bool](Get-NetTCPConnection -State Listen -LocalPort $port -ErrorAction SilentlyContinue) }
+function Start-DetachedProcess([string]$FilePath, [string]$WorkingDirectory, [string[]]$ArgumentList) {
+	if (-not ([System.Management.Automation.PSTypeName]'AiTerraMpNative').Type) {
+		Add-Type -TypeDefinition @"
+using System;
+using System.Text;
+using System.Runtime.InteropServices;
+
+public static class AiTerraMpNative {
+	[StructLayout(LayoutKind.Sequential, CharSet = CharSet.Unicode)]
+	public struct STARTUPINFO {
+		public int cb;
+		public string lpReserved;
+		public string lpDesktop;
+		public string lpTitle;
+		public int dwX;
+		public int dwY;
+		public int dwXSize;
+		public int dwYSize;
+		public int dwXCountChars;
+		public int dwYCountChars;
+		public int dwFillAttribute;
+		public int dwFlags;
+		public short wShowWindow;
+		public short cbReserved2;
+		public IntPtr lpReserved2;
+		public IntPtr hStdInput;
+		public IntPtr hStdOutput;
+		public IntPtr hStdError;
+	}
+
+	[StructLayout(LayoutKind.Sequential)]
+	public struct PROCESS_INFORMATION {
+		public IntPtr hProcess;
+		public IntPtr hThread;
+		public int dwProcessId;
+		public int dwThreadId;
+	}
+
+	[DllImport("kernel32.dll", SetLastError = true, CharSet = CharSet.Unicode)]
+	public static extern bool CreateProcessW(
+		string lpApplicationName,
+		StringBuilder lpCommandLine,
+		IntPtr lpProcessAttributes,
+		IntPtr lpThreadAttributes,
+		bool bInheritHandles,
+		uint dwCreationFlags,
+		IntPtr lpEnvironment,
+		string lpCurrentDirectory,
+		ref STARTUPINFO lpStartupInfo,
+		out PROCESS_INFORMATION lpProcessInformation);
+
+	[DllImport("kernel32.dll", SetLastError = true)]
+	public static extern bool CloseHandle(IntPtr hObject);
+}
+"@
+	}
+	$cmd = "`"$FilePath`""
+	if ($ArgumentList -and $ArgumentList.Count) { $cmd += " " + ($ArgumentList -join " ") }
+	$sb = New-Object Text.StringBuilder $cmd
+	$si = New-Object AiTerraMpNative+STARTUPINFO
+	$si.cb = [Runtime.InteropServices.Marshal]::SizeOf($si)
+	$pi = New-Object AiTerraMpNative+PROCESS_INFORMATION
+	# CREATE_BREAKAWAY_FROM_JOB (0x01000000) | CREATE_NEW_PROCESS_GROUP (0x00000200) | CREATE_NEW_CONSOLE (0x00000010)
+	$flags = [uint32]0x01000210
+	$ok = [AiTerraMpNative]::CreateProcessW($FilePath, $sb, [IntPtr]::Zero, [IntPtr]::Zero, $false, $flags, [IntPtr]::Zero, $WorkingDirectory, [ref]$si, [ref]$pi)
+	if (-not $ok) {
+		$err = [Runtime.InteropServices.Marshal]::GetLastWin32Error()
+		if ($err -eq 5) {
+			Write-Host "WARNING: job breakaway denied (err 5), falling back to Start-Process (processes may exit when the caller shell exits)"
+			return Start-Process $FilePath -WorkingDirectory $WorkingDirectory -PassThru -ArgumentList $ArgumentList
+		}
+		throw "CreateProcessW failed (err $err) starting $FilePath"
+	}
+	try {
+		return [Diagnostics.Process]::GetProcessById($pi.dwProcessId)
+	} finally {
+		if ($pi.hThread -ne [IntPtr]::Zero) { [AiTerraMpNative]::CloseHandle($pi.hThread) | Out-Null }
+		if ($pi.hProcess -ne [IntPtr]::Zero) { [AiTerraMpNative]::CloseHandle($pi.hProcess) | Out-Null }
+	}
+}
 # our processes: dotnet running tModLoader.dll with the marker and a save folder under $Root (or $SourceDir for -HumanUseSourceDir)
 function IsHumanProc($p) {
 	$p.CommandLine -match ([regex]::Escape($marker) + '\s+human(\s|$)') -or $p.CommandLine -like "*$(Join-Path $Root 'Human')*"
@@ -252,7 +332,7 @@ if (-not $wldFromPath -and -not (Test-Path $wld)) {
 	$sargs += @("-config", "`"$cfg`"")
 	"world $wldName not found -> creating it (size $WorldSize, difficulty $Difficulty), this takes a few minutes"
 }
-$s = Start-Process $dotnet -WorkingDirectory $TmlDir -PassThru -ArgumentList $sargs
+$s = Start-DetachedProcess -FilePath $dotnet -WorkingDirectory $TmlDir -ArgumentList $sargs
 "server pid $($s.Id), waiting for port $ServerPort ..."
 $ok = $false
 for ($i = 0; $i -lt 300; $i++) {
@@ -269,7 +349,7 @@ function StartClient($dir, $plr, $newName, $http, $bot, $tag = "1") {
 	if ($bot -gt 0) { $env:AITERRA_BOT_PORT = "$bot" } else { Remove-Item Env:AITERRA_BOT_PORT -ErrorAction SilentlyContinue }
 	if ($newName) { $env:AITERRA_NEW_PLAYER = $newName } else { Remove-Item Env:AITERRA_NEW_PLAYER -ErrorAction SilentlyContinue }
 	$a = @("tModLoader.dll", $marker, $tag, "-tmlsavedirectory", "`"$dir`"", "-join", "127.0.0.1", "-port", "$ServerPort", "-player", "`"$plr`"")
-	$p = Start-Process $dotnet -WorkingDirectory $TmlDir -PassThru -ArgumentList $a
+	$p = Start-DetachedProcess -FilePath $dotnet -WorkingDirectory $TmlDir -ArgumentList $a
 	Remove-Item Env:AITERRA_HTTP_PORT, Env:AITERRA_BOT_PORT, Env:AITERRA_NEW_PLAYER -ErrorAction SilentlyContinue
 	return $p
 }

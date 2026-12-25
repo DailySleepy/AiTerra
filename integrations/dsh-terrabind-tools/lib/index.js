@@ -4020,13 +4020,15 @@ ${await whereNow()}`);
       parameters: {
         ai_count: { type: 'integer', description: 'AI 客户端个数 1~4，默认 2' },
         ai_names: { type: 'string', description: 'AI 角色名，逗号分开，默认 AI-1,AI-2…（角色已存在时不改名）' },
-        world: { type: 'string', description: '世界名，默认 AiTerraWorld' },
+        ai_players: { type: 'string', description: 'AI 用已有角色：按顺序逗号分隔的 .plr 完整路径（留空项仍自动新建），与 ai_names 对齐' },
+        world: { type: 'string', description: '世界名（默认 AiTerraWorld），或已有 .wld 完整路径（原地使用不复制）' },
         world_size: { type: 'integer', description: '新建世界大小：1 小 2 中 3 大，默认 2' },
         difficulty: { type: 'integer', description: '新建世界难度：0 经典 1 专家 2 大师 3 旅行，默认 0' },
         seed: { type: 'string', description: '新建世界的种子，可选' },
         human: { type: 'boolean', description: '再开一个真人玩的窗口，默认不开' },
         human_name: { type: 'string', description: '真人窗口新建角色的名字，默认 Player' },
         human_player: { type: 'string', description: '真人用已有角色：.plr 文件完整路径' },
+        human_use_source_dir: { type: 'boolean', description: '真人窗口直接用 source_dir 原存档目录（退回主菜单可见平时所有角色），默认 false' },
         keep_sound: { type: 'boolean', description: 'AI 窗口不静音' },
         server_port: { type: 'integer', description: '服务器端口，默认 7777' },
         http_base: { type: 'integer', description: '第 1 个 AI 的 HTTP 端口，后面的依次 +1，默认 17878' },
@@ -4040,10 +4042,14 @@ ${await whereNow()}`);
       async execute(args, exec) {
         const join = Number.isFinite(args.join_timeout) ? args.join_timeout : 240;
         const names = args.ai_names ? String(args.ai_names).split(/[,，、]/).map((s) => s.trim()).filter(Boolean) : null;
+        const rawAiPlayers = Array.isArray(args.ai_players)
+          ? args.ai_players.map((s) => String(s ?? '').trim())
+          : (args.ai_players ? String(args.ai_players).split(/[,，、]/).map((s) => s.trim()) : null);
+        const aiPlayers = rawAiPlayers && rawAiPlayers.some(Boolean) ? rawAiPlayers : null;
         const pairs = [
-          ['-AiCount', args.ai_count], ['-AiNames', names], ['-World', args.world], ['-WorldSize', args.world_size],
+          ['-AiCount', args.ai_count], ['-AiNames', names], ['-AiPlayers', aiPlayers], ['-World', args.world], ['-WorldSize', args.world_size],
           ['-Difficulty', args.difficulty], ['-Seed', args.seed], ['-Human', args.human === true], ['-HumanName', args.human_name],
-          ['-HumanPlayer', args.human_player], ['-KeepSound', args.keep_sound === true], ['-ServerPort', args.server_port],
+          ['-HumanPlayer', args.human_player], ['-HumanUseSourceDir', args.human_use_source_dir === true], ['-KeepSound', args.keep_sound === true], ['-ServerPort', args.server_port],
           ['-HttpBase', args.http_base], ['-Root', args.root], ['-SourceDir', args.source_dir], ['-JoinTimeout', args.join_timeout],
         ];
         if (args.root) mp.root = String(args.root);
