@@ -100,10 +100,14 @@ const ctx = {
 };
 
 // Initialize upstream plugin (manual: false because Antigravity loads MANUAL via Skill/SDK).
+const isBridge = Boolean(bridgeController);
 upstream.apply(ctx, {
   manual: false,
   push: Boolean(BRIDGE_PUSH),
-  defaultSessionId: bridgeController ? 'antigravity-default' : undefined,
+  defaultSessionId: isBridge ? 'antigravity-default' : undefined,
+  maxWaitSec: Number(process.env.AITERRA_MAX_WAIT_SEC) || (isBridge ? 300 : 150),
+  supportsPush: Boolean(BRIDGE_PUSH),
+  supportsInboxInterrupt: isBridge,
 });
 
 // Convert DSH parameter map (which puts `required: true` inside property schemas)
@@ -164,8 +168,17 @@ server.setRequestHandler(ListToolsRequestSchema, async () => {
 // Time-decay reset for repeatGuard in MCP-only hosts (Antigravity APP):
 // MCP servers cannot observe builtin file/chat turns, so a gap >= 20s since the
 // previous tb_* call finished resets the consecutive read-only/wait streak.
+// Caller routing lives in upstream lib/index.js (shared across DSH / AG APP / SDK).
 const GUARD_IDLE_RESET_MS = Number(process.env.TB_GUARD_IDLE_RESET_MS) || 20000;
-let lastToolFinishedAt = 0;
+const CALLER_META_KEY = 'antigravity.google/conversation_id';
+
+const lastToolFinishedAt = new Map();
+
+function extractCallerId(request, extra) {
+  const raw = (request && request.params && request.params._meta && request.params._meta[CALLER_META_KEY])
+    || (extra && extra._meta && extra._meta[CALLER_META_KEY]);
+  return typeof raw === 'string' && raw.trim() ? raw.trim() : '';
+}
 
 server.setRequestHandler(CallToolRequestSchema, async (request, extra) => {
   const { name, arguments: rawArgs } = request.params;
@@ -177,43 +190,79 @@ server.setRequestHandler(CallToolRequestSchema, async (request, extra) => {
     };
   }
 
-  const execCtx = {
-    name,
-    agent: { id: 'antigravity-default' },
-    signal: extra && extra.signal,
-  };
-
-  if (lastToolFinishedAt > 0 && GUARD_IDLE_RESET_MS > 0 && Date.now() - lastToolFinishedAt >= GUARD_IDLE_RESET_MS) {
-    for (const guard of guards) {
-      try { guard({ name: '__idle_reset__', agent: execCtx.agent }); } catch {}
-    }
-  }
-
-  for (const guard of guards) {
-    const blocked = guard(execCtx);
-    if (typeof blocked === 'string' && blocked) {
-      lastToolFinishedAt = Date.now();
-      return {
-        content: [{ type: 'text', text: blocked }],
+  const raw = rawArgs && typeof rawArgs === 'object' ? rawArgs : {};
+  const callerId = extractCallerId(request, extra);
+  const route = typeof upstream.resolveCallClient === 'function'
+    ? upstream.resolveCallClient(name, raw, callerId)
+    : {
+        targetBase: upstream.getCurrentBase ? upstream.getCurrentBase() : '',
+        explicitBase: null,
+        sessionId: callerId,
+        cleanArgs: raw,
+        error: null,
       };
-    }
-  }
 
-  try {
-    const args = rawArgs && typeof rawArgs === 'object' ? rawArgs : {};
-    const out = await def.execute(args, execCtx);
-    return {
-      content: renderResult(def, args, out),
-    };
-  } catch (err) {
-    const msg = err instanceof Error ? err.message : String(err);
+  if (route.error) {
+    console.error(`[route] REJECT tool=${name} caller=${callerId ? callerId.slice(0, 8) : '-'} reason=guard`);
     return {
       isError: true,
-      content: [{ type: 'text', text: `${name} 执行失败: ${msg}` }],
+      content: [{ type: 'text', text: route.error }],
     };
-  } finally {
-    lastToolFinishedAt = Date.now();
   }
+
+  const targetBase = route.targetBase;
+  if (upstream.isMultiMode && upstream.isMultiMode()) {
+    console.error(`[route] tool=${name} caller=${callerId ? callerId.slice(0, 8) : '-'} explicit=${route.explicitBase || '-'} target=${targetBase}`);
+  }
+
+  const agentKey = callerId || (targetBase ? `client:${targetBase}` : 'antigravity-default');
+
+  const runInContext = (fn) => (
+    targetBase && typeof upstream.runWithClient === 'function'
+      ? upstream.runWithClient(targetBase, fn)
+      : fn()
+  );
+
+  return runInContext(async () => {
+    const execCtx = {
+      name,
+      agent: { id: agentKey },
+      sessionId: callerId,
+      signal: extra && extra.signal,
+    };
+
+    const lastDone = lastToolFinishedAt.get(agentKey) || 0;
+    if (lastDone > 0 && GUARD_IDLE_RESET_MS > 0 && Date.now() - lastDone >= GUARD_IDLE_RESET_MS) {
+      for (const guard of guards) {
+        try { guard({ name: '__idle_reset__', agent: execCtx.agent }); } catch {}
+      }
+    }
+
+    for (const guard of guards) {
+      const blocked = guard(execCtx);
+      if (typeof blocked === 'string' && blocked) {
+        lastToolFinishedAt.set(agentKey, Date.now());
+        return {
+          content: [{ type: 'text', text: blocked }],
+        };
+      }
+    }
+
+    try {
+      const args = route.cleanArgs;
+      const out = await def.execute(args, execCtx);
+      const content = renderResult(def, args, out);
+      return { content };
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : String(err);
+      return {
+        isError: true,
+        content: [{ type: 'text', text: `${name} 执行失败: ${msg}` }],
+      };
+    } finally {
+      lastToolFinishedAt.set(agentKey, Date.now());
+    }
+  });
 });
 
 const cleanup = () => {

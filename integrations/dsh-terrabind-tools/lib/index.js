@@ -7,6 +7,7 @@
 //   3. 游戏事件按重要性折叠后附在工具结果末尾，回包默认精简，省 token。
 // 模型只调这些工具，不直接碰 HTTP。
 import crypto from 'node:crypto';
+import { AsyncLocalStorage } from 'node:async_hooks';
 import { spawn } from 'node:child_process';
 import { existsSync, mkdirSync, readFileSync, writeFileSync } from 'node:fs';
 import os from 'node:os';
@@ -21,7 +22,37 @@ export const inject = ['tools'];
 // 连哪个游戏。优先级：插件配置 base / port > 环境变量 AITERRA_BASE / AITERRA_PORT > 默认 127.0.0.1:17878。
 // 联机时每个 AI 客户端开自己的端口（一键联机脚本按 17878、17879… 往上分），运行中可以用 tb_connect 切换。
 // ---------------------------------------------------------------------------
+function normalizeBase(raw) {
+  let s = String(raw || '').trim();
+  if (!s) return '';
+  if (!/^https?:\/\//i.test(s)) s = `http://${s}`;
+  return s.replace(/\/+$/, '');
+}
+
 const DEFAULT_PORT = 17878;
+// 宿主能力开关：默认保持 DSH 原生满血行为；受限宿主（如 Antigravity APP MCP 180s 硬超时）
+// 可通过 apply(ctx, config) 或环境变量覆盖，无需分叉核心工具实现。
+const hostCaps = {
+  maxWaitSec: 300,
+  supportsPush: true,
+  supportsInboxInterrupt: true,
+};
+function syncHostCaps(config = {}) {
+  const envMax = parsePosInt(process.env.AITERRA_MAX_WAIT_SEC, 0);
+  const cfgMax = parsePosInt(config.maxWaitSec, 0);
+  hostCaps.maxWaitSec = Math.max(30, cfgMax || envMax || 300);
+  const cfgPush = parseBoolEnv(config.supportsPush);
+  const envPush = parseBoolEnv(process.env.AITERRA_SUPPORTS_PUSH);
+  hostCaps.supportsPush = cfgPush ?? envPush ?? true;
+  const cfgInbox = parseBoolEnv(config.supportsInboxInterrupt);
+  const envInbox = parseBoolEnv(process.env.AITERRA_SUPPORTS_INBOX);
+  hostCaps.supportsInboxInterrupt = cfgInbox ?? envInbox ?? true;
+}
+function waitLimitHint() {
+  const maxLong = hostCaps.maxWaitSec;
+  const maxShort = Math.min(120, maxLong);
+  return { maxLong, maxShort };
+}
 function baseFrom(cfg = {}) {
   const fromPort = (p) => {
     const n = Number(p);
@@ -30,14 +61,240 @@ function baseFrom(cfg = {}) {
   const base = (typeof cfg.base === 'string' && cfg.base.trim()) || fromPort(cfg.port)
     || (process.env.AITERRA_BASE || '').trim() || fromPort(process.env.AITERRA_PORT)
     || `http://127.0.0.1:${DEFAULT_PORT}`;
-  return base.replace(/\/+$/, '');
+  return normalizeBase(base);
 }
-let BASE = baseFrom();
+
+// ---------------------------------------------------------------------------
+// 多客户端槽位隔离：单 MCP 进程可按 port/base 通过 AsyncLocalStorage 并发操控多个 AI。
+// 不传上下文时默认回退到 defaultState，100% 兼容原有单 AI / DSH 用法。
+// ---------------------------------------------------------------------------
+function parseBoolEnv(val) {
+  if (typeof val === 'boolean') return val;
+  const s = String(val ?? '').trim().toLowerCase();
+  if (!s) return undefined;
+  if (/^(1|true|on|yes)$/.test(s)) return true;
+  if (/^(0|false|off|no)$/.test(s)) return false;
+  return undefined;
+}
+function parsePosInt(val, fallback) {
+  const n = Number(val);
+  return Number.isFinite(n) && n > 0 ? Math.round(n) : fallback;
+}
+
+class PendingSet extends Set {
+  constructor(endedSet) { super(); this._ended = endedSet; }
+  add(k) { this._ended.delete(k); return super.add(k); }
+}
+
+const hostEv = {
+  watch: false,       // 自动推送开关（插件配置 push / 环境变量 AITERRA_PUSH / tb_watch），默认关
+  listWarned: false,  // 问不到会话状态只记一次
+  controller: null,   // sessionController，宿主给了才有
+  disposed: false,
+  log: (m) => { try { console.log('[terrabind-tools] ' + m); } catch {} },
+};
+const HOST_EV_KEYS = new Set(Object.keys(hostEv));
+
+function createClientState(base, relayDefaults = null) {
+  const endedSet = new Set();
+  const rDef = relayDefaults || {
+    enabled: parseBoolEnv(process.env.AITERRA_RELAY) ?? true,
+    soft: parsePosInt(process.env.AITERRA_RELAY_SOFT, 80),
+    hard: parsePosInt(process.env.AITERRA_RELAY_HARD, 130),
+  };
+  return {
+    base: normalizeBase(base),
+    expectedName: (process.env.AITERRA_EXPECTED_NAME || '').trim(),
+    ended: endedSet,
+    ev: {
+      cursor: null,       // 下次 /events 的 since；null = 还没对过表
+      peek: null,         // pusher() 的临时前瞻游标，放进 ev 以便 resetEventState() 同步清零
+      epoch: 0,           // 每次 resetEventState() 递增，丢弃跨重置的旧在飞响应
+      bootId: null,       // 当前游戏进程的 boot_id；变化或 now_seq < cursor 时说明游戏重启了
+      inflight: 0,        // 正在执行的 tb_* 数，>0 时事件归工具结果，pusher 不碰
+      sessionId: null,    // 最近调过 tb_* 的会话，事件推给它
+      pending: new PendingSet(endedSet),
+      pendingAt: new Map(),
+      running: new Map(),
+      seen: new Map(),
+      navPending: false,  // 模型用 noWait 发出的导航还没结束
+      navSeen: false,
+      navGoal: null,
+      navT0: 0,
+      claim: null,
+      lastOwnDone: null,
+      lastPushAt: 0,
+      myName: (process.env.AITERRA_EXPECTED_NAME || '').trim(),
+      overheard: [],      // 旁听暂存队列（@了别人的公屏消息，下次自然任务/事件触发时附带读取并清空）
+      overheardSeqs: new Set(),
+    },
+    relay: {
+      enabled: rDef.enabled,
+      soft: rDef.soft,
+      hard: rDef.hard,
+      calls: 0,
+      inBoss: false,
+      hpPct: null,
+      hpSeenAt: 0,
+      lastTipTier: 0,
+      lastTipCalls: -1,
+    },
+    moveAdviceAt: 0,
+    lastMateSig: '',
+    lastLoadout: null,
+    lastProgress: new Map(),
+  };
+}
+
+const clients = new Map();
+const seenBases = new Set();
+const sessionBindings = new Map(); // sessionId -> normalized base URL (LRU)
+const MAX_SESSION_BINDINGS = 500;
+const ROUTING_KEYS = new Set(['port', 'base', 'ai']);
+const UNBOUND_ALLOWED_TOOLS = new Set(['tb_connect', 'tb_mp_start', 'tb_mp_status', 'tb_mp_stop']);
+const callStore = new AsyncLocalStorage();
+const defaultState = createClientState(baseFrom());
+clients.set(defaultState.base, defaultState);
+seenBases.add(defaultState.base);
+
+export function isMultiMode() {
+  return seenBases.size > 1 || clients.size > 1;
+}
+export function bindSession(sessionId, target) {
+  const sid = String(sessionId || '').trim();
+  const key = normalizeBase(target);
+  if (!sid || !key) return;
+  if (sessionBindings.has(sid)) sessionBindings.delete(sid);
+  sessionBindings.set(sid, key);
+  while (sessionBindings.size > MAX_SESSION_BINDINGS) {
+    const oldest = sessionBindings.keys().next().value;
+    sessionBindings.delete(oldest);
+  }
+  seenBases.add(key);
+}
+export function stripRoutingArgs(name, rawArgs) {
+  const args = rawArgs && typeof rawArgs === 'object' ? { ...rawArgs } : {};
+  if (name === 'tb_connect') return args;
+  for (const k of ROUTING_KEYS) delete args[k];
+  return args;
+}
+function findMalformedRoutingKey(rawArgs) {
+  if (!rawArgs || typeof rawArgs !== 'object') return '';
+  for (const k of Object.keys(rawArgs)) {
+    if (!/[=,]/.test(k)) continue;
+    if (/(?:^|[\s,=])(port|base|ai)(?:[\s,=]|$)/i.test(k)) return k;
+  }
+  return '';
+}
+export function resolveCallClient(toolName, rawArgs, sessionId = '') {
+  const raw = rawArgs && typeof rawArgs === 'object' ? rawArgs : {};
+  const badKey = findMalformedRoutingKey(raw);
+  if (badKey) {
+    return {
+      targetBase: null,
+      explicitBase: null,
+      sessionId: '',
+      cleanArgs: {},
+      error: `检测到畸形参数键名 "${badKey}"（疑似 JSON 少了引号或冒号），已拦截 ${toolName}。正确写法示例：{"noDig": true, "port": 17879}（会话已绑定时无需传 port）。`,
+    };
+  }
+  const sid = String(sessionId || '').trim();
+  const explicitBase = resolveClientBase(raw);
+  const boundBase = sid ? (sessionBindings.get(sid) || null) : null;
+  const targetBase = explicitBase || boundBase || null;
+
+  if (!targetBase && !UNBOUND_ALLOWED_TOOLS.has(toolName) && isMultiMode()) {
+    if (sid) {
+      return {
+        targetBase: null,
+        explicitBase,
+        sessionId: sid,
+        cleanArgs: {},
+        error: `当前会话（${sid.slice(0, 8)}）尚未绑定游戏端口，已拒绝执行 ${toolName} 以防多 AI 串台。请先调用 tb_connect(port=<目标端口>, relay=true, relay_reset=true)。`,
+      };
+    }
+    return {
+      targetBase: null,
+      explicitBase,
+      sessionId: sid,
+      cleanArgs: {},
+      error: `多 AI 模式已启用且宿主未传会话 ID，已拒绝执行 ${toolName} 以防串台。请显式传入 JSON 参数 "port": <目标端口>。`,
+    };
+  }
+
+  return {
+    targetBase: targetBase || defaultState.base,
+    explicitBase,
+    sessionId: sid,
+    cleanArgs: stripRoutingArgs(toolName, raw),
+    error: null,
+  };
+}
+function resetTestSessionRouter(base = null) {
+  sessionBindings.clear();
+  seenBases.clear();
+  if (base) {
+    const nb = normalizeBase(base);
+    clients.clear();
+    defaultState.base = nb;
+    clients.set(nb, defaultState);
+    seenBases.add(nb);
+  } else {
+    seenBases.add(defaultState.base);
+  }
+}
+
+function getState() {
+  return callStore.getStore() || defaultState;
+}
+function getOrCreateClient(target) {
+  const key = normalizeBase(target);
+  if (!key) return defaultState;
+  let st = clients.get(key);
+  if (!st) {
+    st = createClientState(key, {
+      enabled: defaultState.relay.enabled,
+      soft: defaultState.relay.soft,
+      hard: defaultState.relay.hard,
+    });
+    if (key !== defaultState.base) {
+      st.expectedName = '';
+      st.ev.myName = '';
+    }
+    clients.set(key, st);
+  }
+  return st;
+}
+export function runWithClient(target, fn) {
+  const key = normalizeBase(target);
+  const st = key ? getOrCreateClient(key) : defaultState;
+  return callStore.run(st, fn);
+}
+export function getCurrentBase() {
+  return getState().base;
+}
+export function resolveClientBase({ port, base, ai } = {}) {
+  if (typeof base === 'string' && base.trim()) return normalizeBase(base);
+  if (port !== undefined && port !== null && port !== '') {
+    const n = Number(port);
+    if (Number.isInteger(n) && n > 0 && n < 65536) return `http://127.0.0.1:${n}`;
+  }
+  if (ai !== undefined && ai !== null && ai !== '') {
+    const k = Number(ai);
+    if (Number.isInteger(k) && k > 0) {
+      const last = readMpLast();
+      const a = last && Array.isArray(last.Ai) && last.Ai.find((x, i) => (Number(String(x.Dir || '').replace(/\D/g, '')) || i + 1) === k);
+      if (a && a.Http) return `http://127.0.0.1:${a.Http}`;
+    }
+  }
+  return null;
+}
 
 async function tb(path, payload = null, timeout = 15000) {
   // 刚进世界的头几秒,感知快照还没生成,只读接口回 503 snapshot_pending;只读请求等一下重试,别直接报错
+  const base = getState().base;
   for (let attempt = 0; ; attempt++) {
-    const res = await fetch(BASE + path, {
+    const res = await fetch(base + path, {
       method: payload ? 'POST' : 'GET',
       headers: payload ? { 'content-type': 'application/json' } : {},
       body: payload ? JSON.stringify(payload) : undefined,
@@ -114,27 +371,36 @@ const WAKE_ALWAYS = new Set(['boss_dawn_risk', 'boss_loot_dropped', 'boss_regrou
   'wof_platform']);
 
 // annotate 已经看到结束、但还没被消费（pending 里还挂着）的任务：后面的步骤别再归给它
-const ended = new Set();
-const ev = {
-  cursor: null,       // 下次 /events 的 since；null = 还没对过表
-  peek: null,         // pusher() 的临时前瞻游标，放进 ev 以便 resetEventState() 同步清零
-  epoch: 0,           // 每次 resetEventState() 递增，丢弃跨重置的旧在飞响应
-  bootId: null,       // 当前游戏进程的 boot_id；变化或 now_seq < cursor 时说明游戏重启了
-  inflight: 0,        // 正在执行的 tb_* 数，>0 时事件归工具结果，pusher 不碰
-  sessionId: null,    // 最近调过 tb_* 的会话，事件推给它
-  watch: false,       // 自动推送开关（插件配置 push / 环境变量 AITERRA_PUSH / tb_watch），默认关
-  listWarned: false,  // 问不到会话状态只记一次
-  controller: null,   // sessionController，宿主给了才有
-  // 模型用 noWait 发出、还没结束的任务名（harvest/stash/build_house…）。重新 add 时清掉「已结束」标记，见 annotate
-  pending: new (class extends Set { add(k) { ended.delete(k); return super.add(k); } })(),
-  navPending: false,  // 模型用 noWait 发出的导航还没结束
-  lastPushAt: 0,
-  disposed: false,
-  myName: (process.env.AITERRA_EXPECTED_NAME || '').trim(),
-  overheard: [],      // 旁听暂存队列（@了别人的公屏消息，下次自然任务/事件触发时附带读取并清空）
-  overheardSeqs: new Set(),
-  log: (m) => { try { console.log('[terrabind-tools] ' + m); } catch {} },
-};
+// 通过 Proxy 透明转发到当前异步调用槽位（AsyncLocalStorage），无上下文时回退到 defaultState。
+const ended = new Proxy(new Set(), {
+  get(_t, prop) {
+    const target = getState().ended;
+    const v = Reflect.get(target, prop, target);
+    return typeof v === 'function' ? v.bind(target) : v;
+  },
+});
+const ev = new Proxy({}, {
+  get(_t, prop) {
+    if (HOST_EV_KEYS.has(prop)) return hostEv[prop];
+    const target = getState().ev;
+    const v = Reflect.get(target, prop, target);
+    return typeof v === 'function' ? v.bind(target) : v;
+  },
+  set(_t, prop, value) {
+    if (HOST_EV_KEYS.has(prop)) { hostEv[prop] = value; return true; }
+    return Reflect.set(getState().ev, prop, value);
+  },
+  has(_t, prop) {
+    return HOST_EV_KEYS.has(prop) || (prop in getState().ev);
+  },
+  ownKeys() {
+    return [...new Set([...Object.keys(hostEv), ...Object.keys(getState().ev)])];
+  },
+  getOwnPropertyDescriptor(_t, prop) {
+    if (HOST_EV_KEYS.has(prop)) return Object.getOwnPropertyDescriptor(hostEv, prop);
+    return Object.getOwnPropertyDescriptor(getState().ev, prop);
+  },
+});
 
 const OVERHEARD_MAX = 15;
 const MENTION_ALL_ALIASES = new Set(['all', '所有人', '大家', '全体']);
@@ -254,7 +520,6 @@ const _envRepeatMax = process.env.TB_REPEAT_MAX;
 let REPEAT_MAX = (_envRepeatMax !== undefined && _envRepeatMax !== '' && Number.isFinite(Number(_envRepeatMax)))
   ? Number(_envRepeatMax)
   : 3;
-let EXPECTED_NAME = (process.env.AITERRA_EXPECTED_NAME || '').trim();
 const SANDBOX_WRITE_TOOLS = new Set(['write_file', 'edit_file', 'create_file', 'file_write', 'file_edit', 'replace_file_content', 'multi_replace_file_content']);
 const SANDBOX_READ_TOOLS = new Set(['read_file', 'view_file', 'file_read']);
 const SANDBOX_ALLOWED_DOCS = new Set(['capabilities.md', 'skill.md', 'manual.md', 'dispatcher.md', 'runner.md']);
@@ -316,32 +581,29 @@ function exemptChatWait(agentId) {
 // ---- 接力棒模式（Relay Meter）：三端（DSH / AntigravityAPP / AntigravitySDK）共享的战场感知计数器 ----
 // 默认开启（APP/DSH 默认接力棒模式；SDK 单上下文模式通过 AITERRA_RELAY=0 显式关闭）。
 // 仅在安全态（无活跃 Boss 且血量安全）弹出软提醒/强收敛，高危战斗自动静默延寿，绝不硬中断。
-function parseBoolEnv(val) {
-  if (typeof val === 'boolean') return val;
-  const s = String(val ?? '').trim().toLowerCase();
-  if (!s) return undefined;
-  if (/^(1|true|on|yes)$/.test(s)) return true;
-  if (/^(0|false|off|no)$/.test(s)) return false;
-  return undefined;
-}
-function parsePosInt(val, fallback) {
-  const n = Number(val);
-  return Number.isFinite(n) && n > 0 ? Math.round(n) : fallback;
-}
 const RELAY_BLOCK_AT_HARD = new Set([
   'tb_nav', 'tb_mine_item', 'tb_mine_vein', 'tb_chop', 'tb_fish', 'tb_catch_bait', 'tb_angler',
   'tb_build_house', 'tb_storage_room', 'tb_fish_farm', 'tb_gem_farm', 'tb_template', 'tb_design',
   'tb_dd2', 'tb_summon', 'tb_mimic_summon', 'tb_smash_orb', 'tb_bomb_orb',
 ]);
-const relay = {
-  enabled: parseBoolEnv(process.env.AITERRA_RELAY) ?? true,
-  soft: parsePosInt(process.env.AITERRA_RELAY_SOFT, 80),
-  hard: parsePosInt(process.env.AITERRA_RELAY_HARD, 130),
-  calls: 0,
-  inBoss: false,
-  hpPct: null,
-  hpSeenAt: 0,
-};
+const relay = new Proxy({}, {
+  get(_t, prop) {
+    const target = getState().relay;
+    return Reflect.get(target, prop, target);
+  },
+  set(_t, prop, value) {
+    return Reflect.set(getState().relay, prop, value);
+  },
+  has(_t, prop) {
+    return prop in getState().relay;
+  },
+  ownKeys() {
+    return Object.keys(getState().relay);
+  },
+  getOwnPropertyDescriptor(_t, prop) {
+    return Object.getOwnPropertyDescriptor(getState().relay, prop);
+  },
+});
 function configureRelay(opts = {}) {
   if (typeof opts.enabled === 'boolean') relay.enabled = opts.enabled;
   if (Number.isFinite(Number(opts.soft)) && Number(opts.soft) > 0) relay.soft = Math.round(Number(opts.soft));
@@ -349,6 +611,8 @@ function configureRelay(opts = {}) {
   if (relay.hard < relay.soft) relay.hard = relay.soft;
   if (opts.reset === true) {
     relay.calls = 0;
+    relay.lastTipTier = 0;
+    relay.lastTipCalls = -1;
   }
 }
 function observeRelayEvents(list) {
@@ -382,25 +646,76 @@ function relayGuard(exec) {
     return `[必须交棒] 本棒已调用 ${relay.calls} 次（达强收敛阈值 ${relay.hard}），当前无活跃 Boss 且血量安全。禁止开启新的长任务 ${name}，请立即收尾/回城（允许 tb_recall / tb_stash / tb_halt / tb_observe / tb_call /chat），更新任务清单后输出 STATUS: HANDOFF 交棒。`;
   } catch { return undefined; }
 }
+function relayTipFor(calls, soft, hard, lastTipTier, lastTipCalls) {
+  if (calls >= hard) {
+    return {
+      tier: 5,
+      text: `[必须交棒] 本棒已调用 ${calls}/${hard} 次，当前无活跃 Boss 且血量安全。请立即收尾、更新任务清单并输出 STATUS: HANDOFF 交棒，禁止开启新任务。`,
+    };
+  }
+  if (calls < soft) return null;
+  const gap = Math.max(1, hard - soft);
+  const t2 = soft + Math.ceil(gap * 0.4);
+  const t3 = soft + Math.ceil(gap * 0.7);
+  const t4 = soft + Math.ceil(gap * 0.85);
+  const rem = hard - calls;
+  if (calls >= t4) {
+    if (lastTipTier >= 4 && calls - lastTipCalls < 3) return null;
+    return {
+      tier: 4,
+      text: `[接力紧催] 本棒已调用 ${calls}/${hard} 次（仅剩 ${rem} 步到硬上限），当前安全。请尽快完成收尾并输出 STATUS: HANDOFF 交棒。`,
+    };
+  }
+  if (calls >= t3 && lastTipTier < 3) {
+    return {
+      tier: 3,
+      text: `[接力提醒] 本棒已调用 ${calls}/${hard} 次（剩 ${rem} 步到硬上限），当前安全。请准备收尾、整理清单后输出 STATUS: HANDOFF 交棒。`,
+    };
+  }
+  if (calls >= t2 && lastTipTier < 2) {
+    return {
+      tier: 2,
+      text: `[接力提醒] 本棒已调用 ${calls}/${hard} 次（剩 ${rem} 步到硬上限），当前安全。若当前阶段已收尾，可整理清单并输出 STATUS: HANDOFF 交棒。`,
+    };
+  }
+  if (lastTipTier < 1) {
+    return {
+      tier: 1,
+      text: `[接力提示] 本棒已调用 ${calls}/${hard} 次（已达软阈值 ${soft}），当前无活跃 Boss 且血量安全。手头这一小段做完后可在安全点整理清单并输出 STATUS: HANDOFF 交棒（未完可继续收尾，靠近硬上限会再提醒）。`,
+    };
+  }
+  return null;
+}
 function noteRelayCall(toolName, out) {
   if (!relay.enabled || !toolName || !toolName.startsWith('tb_') || toolName === 'tb_connect') return out;
   relay.calls++;
   if (!out || typeof out.text !== 'string' || !isRelaySafe()) return out;
-  if (relay.calls >= relay.hard) {
-    return {
-      ...out,
-      text: `${out.text}\n\n[必须交棒] 本棒已调用 ${relay.calls}/${relay.hard} 次，当前无活跃 Boss 且血量安全。请立即收尾、更新任务清单并输出 STATUS: HANDOFF 交棒，禁止开启新任务。`,
-    };
-  }
-  if (relay.calls >= relay.soft) {
-    return {
-      ...out,
-      text: `${out.text}\n\n[接力提示] 本棒已调用 ${relay.calls} 次（软阈值 ${relay.soft}），当前无活跃 Boss 且血量安全。建议完成当前手头动作后整理清单并输出 STATUS: HANDOFF 交棒。`,
-    };
-  }
-  return out;
+  const tip = relayTipFor(relay.calls, relay.soft, relay.hard, relay.lastTipTier || 0, relay.lastTipCalls ?? -1);
+  if (!tip) return out;
+  relay.lastTipTier = tip.tier;
+  relay.lastTipCalls = relay.calls;
+  return {
+    ...out,
+    text: `${out.text}\n\n${tip.text}`,
+  };
 }
 export const _relayTestApi = { relay, configureRelay, observeRelayEvents, isRelaySafe, relayGuard, noteRelayCall };
+export const _clientTestApi = {
+  runWithClient,
+  resolveClientBase,
+  resolveCallClient,
+  bindSession,
+  isMultiMode,
+  stripRoutingArgs,
+  resetTestSessionRouter,
+  sessionBindings,
+  seenBases,
+  getCurrentBase,
+  getClientState: getState,
+  repeatGuard,
+  clients,
+  defaultState,
+};
 
 // 宿主 list() 里每个会话带 running:true 在跑、false 空着。问不到（老版本没有、超时）返回 null，按老办法直接推
 async function sessionRunning() {
@@ -457,7 +772,7 @@ async function fetchEvents({ since = null, timeoutMs = 0, limit = 100, signal } 
   const onAbort = () => ctl.abort();
   if (signal) { if (signal.aborted) onAbort(); else signal.addEventListener('abort', onAbort, { once: true }); }
   try {
-    const res = await fetch(`${BASE}/events?${q}`, { signal: ctl.signal });
+    const res = await fetch(`${getState().base}/events?${q}`, { signal: ctl.signal });
     const text = await res.text();
     if (!res.ok) throw new Error(`/events -> HTTP ${res.status}: ${text.slice(0, 200)}`);
     const data = JSON.parse(text);
@@ -667,7 +982,7 @@ const FOLD_KEEP = new Set(['died', 'respawned', 'boss_spawned', 'boss_gone', 'bo
 const THREAT_EXPAND = 20;       // 同时超过这么多只才展开来怪明细
 const HURT_EXPAND_HIT = 150;    // 单次掉血超过这么多才展开
 const HURT_EXPAND_PCT = 0.3;    // 或者累计掉血超过血上限的这么多
-let moveAdviceAt = 0;   // tb_wait 位移提示里「tb_wait 不会停人」上次说的时间
+// moveAdviceAt 已收拢进每个 ClientState（getState().moveAdviceAt）
 // 真人玩家在游戏里的角色名(正则,插件配置 humanNames 或环境变量 TB_HUMAN_NAMES)。
 // tb_wait types=boss_end 时只有这些人的游戏聊天能打断(联机时另一个 AI 在 boss 战里说话不叫醒你);没配就谁说话都打断
 let HUMAN_RE = humanRe(process.env.TB_HUMAN_NAMES);
@@ -1224,7 +1539,7 @@ async function whereNow() {
 
 // 联机:队友一行。【只在队友情况变了才附】(远近分档、血低没低、在干什么/打算/死活),
 // 没变就不附,省 token。单机或读不到 /team 就什么都不加
-let lastMateSig = '';
+// lastMateSig 已收拢进每个 ClientState（getState().lastMateSig）
 async function mateLine() {
   let team;
   try { team = await tb('/team', null, 3000); } catch { return ''; }
@@ -1236,8 +1551,9 @@ async function mateLine() {
   const band = (d) => (d < 50 ? '近' : d < 200 ? '中' : '远');
   const doingSig = (d) => String(d || '').split(/;\s*/).filter((x) => x && !/^寻路|^在打怪/.test(x)).join(';').replace(/\d+/g, '#');
   const sig = mates.map((m) => [m.name, m.dead, band(m.dist), m.hp * 10 < Math.max(1, m.max_hp) * 3, doingSig(m.doing), m.intent].join('|')).join(';');
-  if (sig === lastMateSig) return '';
-  lastMateSig = sig;
+  const st = getState();
+  if (sig === st.lastMateSig) return '';
+  st.lastMateSig = sig;
   return '\n' + mates.map((m) => `队友「${m.name}」${m.dead ? '死了，等复活' : `(${m.feet[0]}, ${m.feet[1]}) 离你 ${m.dist} 格 血 ${m.hp}/${m.max_hp}`}`
     + `${m.doing ? `，在干：${m.doing}` : ''}${m.intent ? `，打算：${m.intent}` : ''}`).join('\n');
 }
@@ -1374,10 +1690,11 @@ function gridLine(g, f) {
 
 // tb_loadout 30 分钟内再调只回和上次比变了的几项。按「【xx】」一行一项比,一项里是「、」分开的清单就只列增减
 const LOADOUT_DIFF_MS = 30 * 60000;
-let lastLoadout = null;   // {text, t}
+// lastLoadout 已收拢进每个 ClientState（getState().lastLoadout）
 function loadoutDiff(text, full) {
-  const prev = lastLoadout;
-  lastLoadout = { text, t: Date.now() };
+  const st = getState();
+  const prev = st.lastLoadout;
+  st.lastLoadout = { text, t: Date.now() };
   if (full || !prev || Date.now() - prev.t > LOADOUT_DIFF_MS) return text;
   const split = (t) => {
     const m = new Map();
@@ -1567,12 +1884,52 @@ function parseMpClients(text) {
   while ((m = re.exec(String(text || '').replace(/\r/g, '')))) list.push({ k: Number(m[1]), name: m[2], base: m[3].replace(/\/+$/, '') });
   return list;
 }
-// 换连接的游戏:换 BASE、清事件状态,再问一下 /team 确认那边有人在世界里
+// 换连接的游戏:先探测目标端口是否在线，失败时不污染 defaultState/clients/seenBases；
+// 成功后再重置该槽位事件状态并返回探测结果。
 async function switchBase(base) {
-  BASE = base.replace(/\/+$/, '');
+  const next = normalizeBase(base);
+  const active = callStore.getStore();
+  if (active || (clients.size > 1 && next !== defaultState.base)) {
+    const existed = clients.has(next);
+    // 并发多 AI 路由模式下：绝不覆盖 defaultState.base，仅重置并探测目标槽位
+    const res = await runWithClient(next, async () => {
+      resetEventState();
+      const st = getState();
+      st.lastMateSig = '';
+      st.lastLoadout = null;
+      st.lastProgress.clear();
+      return probeBase();
+    });
+    const ok = !String(res || '').includes('：连不上（');
+    if (ok) seenBases.add(next);
+    else if (next !== defaultState.base && !seenBases.has(next)) clients.delete(next);
+    return res;
+  }
+  const prevBase = defaultState.base;
+  if (prevBase !== next) {
+    // 单会话模式下先用临时槽位探测；连不上就原样保留 prevBase，绝不误升级 multiMode
+    const existed = clients.has(next);
+    const probeRes = await runWithClient(next, () => probeBase());
+    const ok = !String(probeRes || '').includes('：连不上（');
+    if (!ok) {
+      if (!existed) clients.delete(next);
+      return probeRes;
+    }
+    if (clients.get(prevBase) === defaultState) {
+      clients.delete(prevBase);
+      defaultState.expectedName = '';
+      defaultState.ev.myName = '';
+    }
+    if (!existed) clients.delete(next);
+    defaultState.base = next;
+    clients.set(next, defaultState);
+    seenBases.delete(prevBase);
+    seenBases.add(next);
+  }
   resetEventState();
-  lastMateSig = '';
-  lastLoadout = null;
+  defaultState.lastMateSig = '';
+  defaultState.lastLoadout = null;
+  defaultState.lastProgress.clear();
   return probeBase();
 }
 function resolvePlayDir() {
@@ -1638,27 +1995,45 @@ async function probeBase() {
     const f = Array.isArray(me.feet) ? me.feet : null;
     const inWorld = f && f[0] > 10 && f[1] > 10;
     const mates = Array.isArray(t && t.teammates) ? t.teammates.length : 0;
-    const isMismatch = Boolean(inWorld && EXPECTED_NAME && me.name && me.name.toLowerCase() !== EXPECTED_NAME.toLowerCase());
+    const st = getState();
+    const expectedName = st.expectedName;
+    const isMismatch = Boolean(inWorld && expectedName && me.name && me.name.toLowerCase() !== expectedName.toLowerCase());
     const createdFiles = inWorld && !isMismatch ? ensurePlayerFilesExist(me.name) : [];
     const mismatch = isMismatch
-      ? ` ⚠️ 注意：当前端口角色「${me.name}」与预期「${EXPECTED_NAME}」不一致，请检查端口或用 tb_connect 切换`
+      ? ` ⚠️ 注意：当前端口角色「${me.name}」与预期「${expectedName}」不一致，请检查端口或用 tb_connect 切换`
       : '';
-    return `${BASE}：${inWorld ? `连上了，角色「${me.name || '?'}」在 (${f[0]}, ${f[1]})` : '模组在线，但角色还没进世界（在主菜单或正在加入）'}${mates ? `，世界里还有 ${mates} 个队友` : ''}${createdFiles.length ? `；已自动初始化：${createdFiles.join('、')}` : ''}${mismatch}`;
+    return `${st.base}：${inWorld ? `连上了，角色「${me.name || '?'}」在 (${f[0]}, ${f[1]})` : '模组在线，但角色还没进世界（在主菜单或正在加入）'}${mates ? `，世界里还有 ${mates} 个队友` : ''}${createdFiles.length ? `；已自动初始化：${createdFiles.join('、')}` : ''}${mismatch}`;
   } catch (e) {
-    return `${BASE}：连不上（${String((e && e.message) || e).slice(0, 120)}）。游戏没开、没进世界，或者这个端口不是开了「AI 客户端」的那个窗口`;
+    return `${getState().base}：连不上（${String((e && e.message) || e).slice(0, 120)}）。游戏没开、没进世界，或者这个端口不是开了「AI 客户端」的那个窗口`;
   }
 }
 
 export function apply(ctx, config = {}) {
   // 插件配置(cordis.patch.yml 里这个插件那一行的 config:),都可以不写,见 README
   config = config || {};
-  BASE = baseFrom(config);
+  syncHostCaps(config);
+  const nextBase = baseFrom(config);
+  const prevDefaultBase = defaultState.base;
+  if (prevDefaultBase && prevDefaultBase !== nextBase && clients.get(prevDefaultBase) === defaultState) {
+    clients.delete(prevDefaultBase);
+  }
+  defaultState.base = nextBase;
+  clients.set(nextBase, defaultState);
+  if (seenBases.size <= 1) {
+    seenBases.clear();
+    seenBases.add(nextBase);
+  } else {
+    seenBases.add(nextBase);
+  }
   if (config.humanNames) HUMAN_RE = humanRe(config.humanNames);
   ev.watch = config.push === true || /^(1|true|on|yes)$/i.test(String(process.env.AITERRA_PUSH || ''));
   if (Number.isFinite(Number(config.repeatMax)) && config.repeatMax !== undefined && config.repeatMax !== null) REPEAT_MAX = Number(config.repeatMax);
   if (typeof config.mpScript === 'string' && config.mpScript.trim()) mp.script = config.mpScript.trim();
   if (typeof config.mpRoot === 'string' && config.mpRoot.trim()) mp.root = config.mpRoot.trim();
-  if (typeof config.expectedName === 'string' && config.expectedName.trim()) EXPECTED_NAME = config.expectedName.trim();
+  if (typeof config.expectedName === 'string' && config.expectedName.trim()) {
+    defaultState.expectedName = config.expectedName.trim();
+    defaultState.ev.myName = config.expectedName.trim();
+  }
   if (typeof config.defaultSessionId === 'string' && config.defaultSessionId.trim() && !ev.sessionId) ev.sessionId = config.defaultSessionId.trim();
   const cfgRelay = parseBoolEnv(config.relay);
   const envRelay = parseBoolEnv(process.env.AITERRA_RELAY);
@@ -1675,7 +2050,7 @@ export function apply(ctx, config = {}) {
   }
   if (typeof config.persona === 'string' && config.persona.trim()) personaParts.push(config.persona.trim());
   const personaText = personaParts.filter(Boolean).length ? `## 角色性格与人设\n\n${personaParts.filter(Boolean).join('\n\n')}` : '';
-  ev.log(`连 ${BASE}${ev.watch ? '，自动推送开' : ''}${sandboxOn ? '，沙箱开' : ''}${relay.enabled ? `，接力棒开(${relay.soft}/${relay.hard})` : '，单上下文'}`);
+  ev.log(`连 ${defaultState.base}${ev.watch ? '，自动推送开' : ''}${sandboxOn ? '，沙箱开' : ''}${relay.enabled ? `，接力棒开(${relay.soft}/${relay.hard})` : '，单上下文'}`);
 
   // 会话控制器:有它才能把事件推进收件箱。没有也行,事件照样附在工具结果里、tb_wait 照样能等
   try {
@@ -1752,11 +2127,32 @@ export function apply(ctx, config = {}) {
     if (sandboxOn) {
       try { tctx.tools.guard(sandboxGuard); } catch (e) { ev.log('沙箱守卫挂不上：' + (e && e.message)); }
     }
+    // 统一路由包装：DSH 直接调用与 AG APP 经 server.mjs 调用共用同一套 SessionRouter。
+    // 若外层已进入 callStore（如 server.mjs），则直接透传，避免重复校验或剥离。
+    const origRegister = tctx.tools.register.bind(tctx.tools);
+    const registerTool = (def) => {
+      if (!def || typeof def.execute !== 'function') return origRegister(def);
+      const origExec = def.execute;
+      return origRegister({
+        ...def,
+        async execute(args, exec) {
+          if (callStore.getStore()) return origExec.call(this, args, exec);
+          const sid = exec && exec.sessionId !== undefined
+            ? String(exec.sessionId || '')
+            : (exec && exec.agent && exec.agent.id ? String(exec.agent.id) : '');
+          const route = resolveCallClient(def.name, args, sid);
+          if (route.error) return TEXT(route.error);
+          return runWithClient(route.targetBase, () => origExec.call(this, route.cleanArgs, exec));
+        },
+      });
+    };
+    const scopedTools = { ...tctx.tools, register: registerTool };
+    tctx = { ...tctx, tools: scopedTools };
     // ---- 事件循环三件:等、看、开关 ----
     // 等点名的宏任务时,隔一阵读一次它的 /<任务>_status:超时返回带一行进度(心跳),
     // 两次心跳数字没动就说可能卡了;状态接口说已经结束、却没收到 task_done(事件被挤掉)就直接返回。
     // 长任务几分钟没消息时分不清是活着还是卡了;有条进度心跳就能一边等一边判断要不要停掉重发
-    const lastProgress = new Map();   // 任务 → {sig, since}:这组数字从什么时候起就没变过
+    // lastProgress 已收拢进每个 ClientState（getState().lastProgress）
     const PROGRESS_POLL_MS = Number(process.env.TB_PROGRESS_POLL_MS) || 30000;   // 环境变量只给离线测试用
     const STUCK_MS = Number(process.env.TB_STUCK_MS) || 60000;                    // 这么久数字一点没动才算可能卡了
     async function progressOf(task) {
@@ -1781,6 +2177,7 @@ export function apply(ctx, config = {}) {
       for (const k of ['seconds', 'elapsed', 'elapsed_s', 'age_s', 'time', 'tick', 'stall_s', 'idle_s', 'minutes', 'left_s']) delete sigObj[k];
       const sig = JSON.stringify(sigObj);
       const now = Date.now();
+      const lastProgress = getState().lastProgress;
       let prev = lastProgress.get(task);
       if (!prev || prev.sig !== sig || now - prev.seen > PROGRESS_POLL_MS * 2 + 10000) lastProgress.set(task, prev = { sig, since: now, seen: now });
       prev.seen = now;
@@ -1791,30 +2188,34 @@ export function apply(ctx, config = {}) {
       return { running, text: `${head}${pct !== undefined ? `，进度 ${pct}%` : ''}${phase ? `，${phase}` : ''}${nums.length ? `，${nums.join('、')}` : ''}${log}${stuck}` };
     }
 
+    const { maxLong: waitMaxLong, maxShort: waitMaxShort } = waitLimitHint();
+    const waitInboxNote = hostCaps.supportsInboxInterrupt ? '、用户发新消息' : '';
+    const waitPushNote = hostCaps.supportsInboxInterrupt ? '，用户发来新消息也会马上打断' : '';
     tctx.tools.register(defineTool({
       name: 'tb_wait',
-      description: '【boss 战用 types=boss_end：一直等到这场 boss 打完/跑了（boss_fight_end）才回，seconds 默认也是最多 300，一场 boss 一两次就够；期间只有你自己死了、真人玩家在游戏里说话、用户发新消息会提前叫醒，队友血低、boss 换位、保命反射、护士回城这些都折进摘要】等游戏里下一件值得处理的事：任务结束、导航到达或失败、死亡、Boss 出现或消失、血低、背包满、天黑、NPC 入住、游戏停了一分钟以上又回来…；来怪、掉血、捡东西、战斗日志、任务内部的小步骤不会叫醒你，只汇总带回。发出 noWait=true 的动作后用它等结果，代替任何 Start-Sleep 轮询。没等到最多等 seconds 秒（默认 60，最多 120；types 写了 boss_end 或任务名时最多 300）。游戏暂停或失焦时立刻返回并说明，别继续等。types 可选，逗号分隔，写事件类型（task_done、nav_done、died…）或任务名（arena_build、gem_farm、harvest…，等那个任务结束）；只有这些到了才返回，但死亡、Boss 出现/打完/消失、血低、危险、游戏里有人说话总会提前打断，用户发来新消息也会马上打断。写了任务名时，到时间还没结束会带一行进度（百分比、阶段、已放/已挖、最后一条日志），一分钟以上没进展会提醒可能卡了。一般用 60~90，最多 120。期间别的事件折成摘要一并带回（捡东西只列稀有的、钱合成一个数；来怪、掉血不多时各一行；战斗日志不列，要看用 tb_combat_log；full=true 给全量摘要）。同一个只读/等待工具连着调 3 次后第 4 次会被拒，先换个动作（tb_grid、tb_nav、在游戏里说句话…）。',
+      description: `【boss 战用 types=boss_end：一直等到这场 boss 打完/跑了（boss_fight_end）才回，seconds 默认与上限都是 ${waitMaxLong} 秒（未结束就再调一次接着等）；期间只有你自己死了、真人玩家在游戏里说话${waitInboxNote}会提前叫醒，队友血低、boss 换位、保命反射、护士回城这些都折进摘要】等游戏里下一件值得处理的事：任务结束、导航到达或失败、死亡、Boss 出现或消失、血低、背包满、天黑、NPC 入住、游戏停了一分钟以上又回来…；来怪、掉血、捡东西、战斗日志、任务内部的小步骤不会叫醒你，只汇总带回。发出 noWait=true 的动作后用它等结果，代替任何 Start-Sleep 轮询。没等到最多等 seconds 秒（默认 60，最多 ${waitMaxShort}；types 写了 boss_end 或任务名时最多 ${waitMaxLong}）。游戏暂停或失焦时立刻返回并说明，别继续等。types 可选，逗号分隔，写事件类型（task_done、nav_done、died…）或任务名（arena_build、gem_farm、harvest…，等那个任务结束）；只有这些到了才返回，但死亡、Boss 出现/打完/消失、血低、危险、游戏里有人说话总会提前打断${waitPushNote}。写了任务名时，到时间还没结束会带一行进度（百分比、阶段、已放/已挖、最后一条日志），一分钟以上没进展会提醒可能卡了。一般用 60~90，最多 ${waitMaxShort}。期间别的事件折成摘要一并带回（捡东西只列稀有的、钱合成一个数；来怪、掉血不多时各一行；战斗日志不列，要看用 tb_combat_log；full=true 给全量摘要）。同一个只读/等待工具连着调 3 次后第 4 次会被拒，先换个动作（tb_grid、tb_nav、在游戏里说句话…）。`,
       parameters: {
         // 写死 integer 时模型偶尔发成 '45' 或 45.0 被宿主拦下,只能重发。数字、数字字符串都认,下面取整
-        seconds: { oneOf: [{ type: 'number' }, { type: 'string' }], description: '最多等多少秒，默认 60，最多 120；types=boss_end 时默认 300；写了任务名时最多 300' },
+        seconds: { oneOf: [{ type: 'number' }, { type: 'string' }], description: `最多等多少秒，默认 60，最多 ${waitMaxShort}；types=boss_end 时默认 ${waitMaxLong}；写了任务名时最多 ${waitMaxLong}` },
         types: { type: 'string', description: '只等这些事件类型或任务名，逗号分隔，可选，例如 nav_done、arena_build；boss 战写 boss_end（打完/跑了才回）' },
         full: { type: 'boolean', description: '期间事件给全量摘要（捡到的杂物、战斗日志计数、来怪/掉血明细），默认 false' },
       },
-      timeoutMs: 330000,
+      timeoutMs: (waitMaxLong + 30) * 1000,
       output: TEXT_OUT,
       async execute(args, exec) {
         const runWait = async () => {
         if (exec && exec.agent && exec.agent.id) ev.sessionId = exec.agent.id;
         try { await ensureCursor(); }
-        catch (e) { return TEXT(`游戏接口连不上（${BASE}，${String((e && e.message) || e).slice(0, 80)}）。游戏开着、进了世界才有事件可等`); }
+        catch (e) { return TEXT(`游戏接口连不上（${getState().base}，${String((e && e.message) || e).slice(0, 80)}）。游戏开着、进了世界才有事件可等`); }
         const want = new Set(String(args.types || '').split(',').map((s) => s.trim()).filter(Boolean));
         // boss 战里 tb_wait 每次几秒就被「队友血低 / boss 换位 / 保命反射」叫醒,连发十来次回包几乎一样,输出容易退化。
-        // types=boss_end:一直等到这场打完(boss_fight_end)才回,上限 300 秒,这些都折进摘要
+        // types=boss_end:一直等到这场打完(boss_fight_end)才回,上限按宿主 maxWaitSec（DSH 300 / AG APP 150）
         const bossEnd = want.has('boss_end') || want.has('boss');
         if (bossEnd) { want.delete('boss_end'); want.delete('boss'); }
         const longOk = bossEnd || [...want].some((k) => MACRO_TASKS.has(k));
-        const secs = Math.round(Number(args.seconds ?? (bossEnd ? 300 : 60)));
-        const total = Math.min(Math.max(Number.isFinite(secs) ? secs : 60, 1), longOk ? 300 : 120) * 1000;
+        const { maxLong, maxShort } = waitLimitHint();
+        const secs = Math.round(Number(args.seconds ?? (bossEnd ? maxLong : 60)));
+        const total = Math.min(Math.max(Number.isFinite(secs) ? secs : 60, 1), longOk ? maxLong : maxShort) * 1000;
         const deadline = Date.now() + total;
         const fullEv = args.full === true || args.full === 'true';
         // tb_wait 只是等事件,不会停人。地下狩猎/护卫/没停的导航这些后台的东西照样带着人走,
@@ -1861,8 +2262,9 @@ export function apply(ctx, config = {}) {
             // 这段里自己发的导航到了/失败了:人是自己那趟导航带走的,不算「人自己走了」
             const ownNav = collected.some((e) => e._pend && e.type === 'nav_done');
             if (moved > 20 && !inBoss && !ownNav) {
-              const advise = Date.now() - moveAdviceAt > 600000;
-              if (advise) moveAdviceAt = Date.now();
+              const st = getState();
+              const advise = Date.now() - st.moveAdviceAt > 600000;
+              if (advise) st.moveAdviceAt = Date.now();
               note = `**等的时候人自己从 (${pos0.x}, ${pos0.y}) 走到了 (${f.x}, ${f.y})**——${bgAll ? `后台：${bgAll}` : '没看到后台任务（多半是之前发的导航还在走）'}${tasksTxt}${advise ? '。tb_wait 不会停人，要原地等先 tb_halt（狩猎用 tb_call path=/hunt body={"on":false} 关）' : ''}\n`;
             }
             else if (normDoing(doing).length) note = `（后台：${doing}${tasksTxt}）\n`;
@@ -2021,7 +2423,8 @@ ${await whereW()}`);
           if (p) beats.push(`进度：${p.text}`);
         }
         const evBlock = evText();
-        return TEXT(`${bossHead()}${Math.round(total / 1000)} 秒内没有${bossEnd ? ' boss 战结束' : want.size ? '等的那类' : '值得处理的'}事件。${beats.length ? '\n' + beats.join('\n') : ''}${evBlock ? '\n期间其它事件：\n' + evBlock : ''}\n${await whereW()}`);
+        const contHint = bossEnd && bossSeen ? '（boss 仍在场，再调一次 tb_wait types=boss_end 接着等）' : '';
+        return TEXT(`${bossHead()}${Math.round(total / 1000)} 秒内没有${bossEnd ? ' boss 战结束' : want.size ? '等的那类' : '值得处理的'}事件。${contHint}${beats.length ? '\n' + beats.join('\n') : ''}${evBlock ? '\n期间其它事件：\n' + evBlock : ''}\n${await whereW()}`);
         };
         return noteRelayCall('tb_wait', await runWait());
       },
@@ -2464,15 +2867,19 @@ ${await whereW()}`);
         // 现在每轮:重读 NPC 位置(它会走动)→ 寻路到它旁边(reach:够得着就停)→ 开店;开店失败记下原因再来一轮
         let shop = null;
         let lastErr = '';
+        const buyDeadline = Date.now() + Math.min(Math.max(30000, hostCaps.maxWaitSec * 1000), 150000);
         for (let tries = 0; tries < 4 && !shop; tries++) {
           if (exec.signal?.aborted) return TEXT(`买东西：已取消，${await whereNow()}`);
+          const remMs = buyDeadline - Date.now();
+          if (remMs <= 2000) { lastErr = '已达单次寻路开店耗时上限'; break; }
           const now = ((await tb('/state')).town_npcs || []).find((n) => n.who === npc.who);
           if (!now) { lastErr = `${args.npc} 不见了（死了或搬走了）`; break; }
           const gx = Math.floor(now.pos.x / 16), gy = Math.floor(now.pos.y / 16);
           try {
             await tb('/nav_recede', { gx, gy, reach: true });
-            const nd = await waitDone('/nav_recede_done', 90000, exec.signal);
+            const nd = await waitDone('/nav_recede_done', Math.min(90000, remMs), exec.signal);
             if (nd.aborted) return TEXT(`买东西：已取消，${await whereNow()}`);
+            if (nd.timeout) { lastErr = `走过去超时（剩 ${Math.round(Math.min(90000, remMs) / 1000)}s）`; break; }
           } catch (e) { lastErr = `走过去失败：${String((e && e.message) || e).slice(0, 300)}`; continue; }
           try {
             await tb('/shop_open', { who: npc.who });
@@ -3328,7 +3735,7 @@ ${await whereNow()}`);
           try { r = await tb('/dd2_start', body); } catch (e) { return TEXT(`撒旦军队：没开始（${dd2Err(e)}）`); }
           ev.pending.add('dd2');
           const s = r.status || {};
-          return TEXT(`撒旦军队：已开始，在后台打（一场约 10 分钟）。${(s.log || []).slice(-2).join('；')}\n每波开始、水晶血掉到一半/四分之一、人死了会推 dd2 事件；打完推 dd2 的 task_done，用 tb_wait types=dd2 seconds=280 等。中途看 tb_dd2 action=status。`);
+          return TEXT(`撒旦军队：已开始，在后台打（一场约 10 分钟）。${(s.log || []).slice(-2).join('；')}\n每波开始、水晶血掉到一半/四分之一、人死了会推 dd2 事件；打完推 dd2 的 task_done，用 tb_wait types=dd2 seconds=${Math.min(280, hostCaps.maxWaitSec)} 等。中途看 tb_dd2 action=status。`);
         }
         if (act === 'status') {
           let s;
@@ -3459,7 +3866,10 @@ ${await whereNow()}`);
         relay_hard: { type: 'integer', description: '可选：覆写强收敛阈值（默认 130）' },
       },
       output: TEXT_OUT,
-      async execute(args) {
+      async execute(args, exec) {
+        const sid = exec && exec.sessionId !== undefined
+          ? String(exec.sessionId || '')
+          : (exec && exec.agent && exec.agent.id ? String(exec.agent.id) : '');
         configureRelay({
           enabled: typeof args.relay === 'boolean' ? args.relay : undefined,
           reset: args.relay_reset === true,
@@ -3471,16 +3881,34 @@ ${await whereNow()}`);
           : '；接力计数已关闭（单上下文模式）';
         let target = null;
         if (args.base) target = String(args.base).trim();
-        else if (Number.isFinite(args.port)) target = `http://127.0.0.1:${args.port}`;
-        else if (Number.isFinite(args.ai)) {
+        else if (Number.isFinite(Number(args.port)) && args.port !== '' && args.port !== null && args.port !== undefined) target = `http://127.0.0.1:${Number(args.port)}`;
+        else if (Number.isFinite(Number(args.ai)) && args.ai !== '' && args.ai !== null && args.ai !== undefined) {
+          const aiK = Number(args.ai);
           const last = readMpLast();
-          const a = last && last.Ai.find((x, i) => (Number(String(x.Dir || '').replace(/\D/g, '')) || i + 1) === args.ai);
-          if (!a) return TEXT(`没找到第 ${args.ai} 个 AI 客户端：${last ? `上次开联机只有 ${last.Ai.map((x) => `${x.Dir}(${x.Http})`).join('、')}` : `${mpRootDir()} 里没有 mp-last.json，还没用 tb_mp_start 开过联机`}${relayNote}`);
+          const a = last && last.Ai.find((x, i) => (Number(String(x.Dir || '').replace(/\D/g, '')) || i + 1) === aiK);
+          if (!a) return TEXT(`没找到第 ${aiK} 个 AI 客户端：${last ? `上次开联机只有 ${last.Ai.map((x) => `${x.Dir}(${x.Http})`).join('、')}` : `${mpRootDir()} 里没有 mp-last.json，还没用 tb_mp_start 开过联机`}${relayNote}`);
           target = `http://127.0.0.1:${a.Http}`;
         }
-        if (!target) return TEXT(`现在连 ${await probeBase()}${relayNote}`);
+        if (!target) {
+          const res = await probeBase();
+          return TEXT(`现在连 ${res}${relayNote}`);
+        }
         if (!/^https?:\/\//i.test(target)) target = `http://${target}`;
-        return TEXT(`改连 ${await switchBase(target)}${relayNote}`);
+        target = normalizeBase(target);
+        const res = await switchBase(target);
+        const ok = !String(res || '').includes('：连不上（');
+        let bindNote = '';
+        if (sid) {
+          if (ok) {
+            bindSession(sid, target);
+            bindNote = isMultiMode()
+              ? `（已绑定会话 ${sid.slice(0, 8)} → ${target}，后续 tb_* 无需传 port）`
+              : '';
+          } else {
+            bindNote = '（连接失败，未绑定会话）';
+          }
+        }
+        return TEXT(`改连 ${res}${relayNote}${bindNote}`);
       },
     }));
 
@@ -3530,7 +3958,7 @@ ${await whereNow()}`);
         if (!clients.length) { const last = readMpLast(); if (last) clients = last.Ai.map((a, i) => ({ k: i + 1, name: a.Name, base: `http://127.0.0.1:${a.Http}` })); }
         const k = Number.isFinite(args.connect) ? args.connect : 1;
         const pick = k > 0 ? clients.find((c) => c.k === k) : null;
-        const conn = pick ? `\n本插件改连 AI${k}：${await switchBase(pick.base)}` : (k > 0 ? `\n没认出第 ${k} 个 AI 的地址，本插件还连 ${BASE}` : '');
+        const conn = pick ? `\n本插件改连 AI${k}：${await switchBase(pick.base)}` : (k > 0 ? `\n没认出第 ${k} 个 AI 的地址，本插件还连 ${getState().base}` : '');
         const others = clients.filter((c) => c !== pick).map((c) => `${c.name} ${c.base}`);
         const head = already ? '开联机：已经开着了，没有重开（要重开先 tb_mp_stop）'
           : notIn.length ? `开联机：服务器开好了，但 ${notIn.join('、')} 没进世界（看它的窗口：多人模式 → 通过 IP 加入 → 127.0.0.1 和服务器端口；也可以 tb_mp_stop 后重开）`
@@ -3551,7 +3979,8 @@ ${await whereNow()}`);
       isConcurrencySafe: () => true,
       async execute(args, exec) {
         const r = await runMpScript([[args.save === true ? '-Save' : '-Status', true], ['-Root', args.root]], { timeoutMs: 90000, signal: exec && exec.signal });
-        return TEXT(`${tailLines(r.out, 30) || '（没有输出）'}${r.ok ? '' : `\n（脚本退出码 ${r.code}）`}\n本插件现在连 ${BASE}`);
+        const slotNote = clients.size > 1 ? `（活跃槽位：${[...clients.keys()].join('、')}）` : '';
+        return TEXT(`${tailLines(r.out, 30) || '（没有输出）'}${r.ok ? '' : `\n（脚本退出码 ${r.code}）`}\n本插件现在连 ${getState().base}${slotNote}`);
       },
     }));
 
@@ -3566,7 +3995,11 @@ ${await whereNow()}`);
       output: TEXT_OUT,
       async execute(args, exec) {
         const r = await runMpScript([['-Stop', true], ['-Force', args.force === true], ['-Root', args.root]], { timeoutMs: 150000, signal: exec && exec.signal });
-        if (r.ok) resetEventState();
+        if (r.ok) {
+          for (const st of clients.values()) {
+            runWithClient(st.base, () => resetEventState());
+          }
+        }
         return TEXT(`${r.ok ? '关联机：' : `关联机没跑完（退出码 ${r.code}）：`}\n${tailLines(r.out, 30) || '（没有输出）'}`);
       },
     }));

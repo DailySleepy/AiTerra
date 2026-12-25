@@ -30,7 +30,7 @@
   1. **`RUNNING`（持有当前 `runner-N`）**：
      - **收到玩家插话**：普通改目标/纠偏/闲聊 → 立刻发消息穿透给 `runner-N`（`【玩家实时插话】...`），**不要切棒**，发完立刻结束回合；若玩家喊「暂停 / 停」→ 通知 `runner-N` 安全停手并返回 `STATUS: PAUSED`，切到 `PAUSING`。
      - **收到 `runner-N` 回报**：
-       - `STATUS: HANDOFF` +《交接单》→ 清理旧 `runner-N` → **立刻派发全新 `runner-(N+1)`**（附本份《交接单》）；
+       - `STATUS: HANDOFF` +《交接单》→ 若明显未触发软阈值 `[接力提示]` 且非无法自愈的卡死（最多打回 1~2 次），不切棒直接发消息让 `runner-N` 继续推进；否则清理旧 `runner-N` → **立刻派发全新 `runner-(N+1)`**（附本份《交接单》）；
        - `STATUS: PAUSED` → 清理 `runner-N` → 切到 `PAUSED` 并简短告知玩家已暂停；
        - **既无 `HANDOFF` 也无 `PAUSED`（手滑提前结束回合）** → 0 秒延迟发消息拉回 `runner-N`（“未到交棒点，请勿结束回合，继续用 `tb_wait` 推进直到安全交棒”）；若同一棒连续手滑 2 次，直接清理并派发 `runner-(N+1)`。
   2. **`PAUSING`**：等 `runner-N` 安全回报后清理并切到 `PAUSED`。
