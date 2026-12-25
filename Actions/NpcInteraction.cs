@@ -22,7 +22,9 @@ namespace AiTerra
             NPCID.BartenderUnconscious => NPCID.DD2Bartender,   // 昏迷的酒馆老板(11-12 补)
             _ => -1
         };
-        public static bool HasShop(NPC npc) => NPCShopDatabase.TryGetNPCShop(NPCShopDatabase.GetShopName(npc.type, "Shop"), out _);
+        public static bool HasShop(NPC npc) =>
+            NPCShopDatabase.TryGetNPCShop(NPCShopDatabase.GetShopName(npc.type, "Shop"), out _)
+            || BotShop.GetRegisteredShops(npc.type).Count > 0;
         static bool CanTalk(NPC npc) => npc != null && npc.active
             && (NPCLoader.CanChat(npc) ?? (npc.townNPC || npc.type == NPCID.OldMan || RescueTarget(npc.type) >= 0));
 
@@ -121,29 +123,39 @@ namespace AiTerra
             Main.npcChatText = npc.GetChat();
         }
 
-        public static (int Status, string Body) Talk(NPC npc, bool shop = false)
+        public static (int Status, string Body) Talk(NPC npc, bool shop = false, string shopName = null)
         {
             string why = Check(npc);
             if (why == "npc_unavailable") return Day2Http.Fail(why, 409, FailDetail(npc));
             if (why != null) return Day2Http.Fail(why, 409, npc == null ? null : new { npc_id = npc.whoAmI, npc_type = npc.type, name = npc.FullName, x = (int)(npc.Center.X / 16), y = (int)(npc.Center.Y / 16),
                     dist = Main.LocalPlayer == null ? -1 : (int)(Microsoft.Xna.Framework.Vector2.Distance(Main.LocalPlayer.Center, npc.Center) / 16),
-                    hint = why == "out_of_reach" ? "离 NPC 太远:先走到它身边(/nav_recede {\"gx\":它的 x,\"gy\":它的 y,\"reach\":true})再发;NPC 会走动,走到后再看一眼 /state town_npcs" : null, note = _lastNote.Length > 0 ? _lastNote : null });
+                    hint = why == "out_of_reach" ? "离 NPC 太远:先走到它身边(/nav_recede {\"gx\":它的 x,\"gy\":它的 y,\"mode\":\"interact\"})再发;NPC 会走动,走到后再看一眼 /state town_npcs" : null, note = _lastNote.Length > 0 ? _lastNote : null });
             var p = Main.LocalPlayer;
             if (!Main.mouseItem.IsAir && BotShop.Settle().Remaining > 0) return Day2Http.Fail("cursor_occupied", 409);
             if (shop)
             {
                 if (RescueTarget(npc.type) >= 0) return Day2Http.Fail("rescue_required",409,new { npc_id=npc.whoAmI, note="POST /npc_talk first; retry the shop once rescue_pending is false" });
-                bool opened = BotShop.Open(npc.whoAmI);
+                bool opened = BotShop.Open(npc.whoAmI, shopName);
                 HttpServerSystem.ShopLast = opened ? "opened" : "open_failed:" + BotShop.Why;
-                if (opened) return Day2Http.Ok(new { ok = true, accepted = true, npc_id = npc.whoAmI, name = npc.FullName, shop = ShopState() });
+                if (opened)
+                {
+                    var shops = BotShop.GetRegisteredShops(npc.type);
+                    if (shops.Count > 1)
+                        return Day2Http.Ok(new { ok = true, accepted = true, npc_id = npc.whoAmI, name = npc.FullName, shop = ShopState(), available_shops = shops.Select(s => s.Name).ToArray() });
+                    return Day2Http.Ok(new { ok = true, accepted = true, npc_id = npc.whoAmI, name = npc.FullName, shop = ShopState() });
+                }
+                int ptx = (int)(p.Center.X / 16), pty = (int)(p.Center.Y / 16);
+                int ntx = (int)(npc.Center.X / 16), nty = (int)(npc.Center.Y / 16);
                 string hint = BotShop.Why.StartsWith("mod_npc_custom_shop")
                     ? "该模组NPC使用自定义对话/多商店机制，无法直接 /shop_open；可先 /npc_talk 查看对话按钮或改用其它NPC"
+                    : BotShop.Why.StartsWith("shop_not_found")
+                    ? "指定的商店名不存在，请从可用商店名中选择或省略 shop 参数"
                     : BotShop.Why.StartsWith("no_shop")
                     ? $"{npc.FullName} 本身不是商店NPC，无需反复开店"
                     : BotShop.Why == "out_of_range"
                     ? "离NPC太远，请先走近后重试"
                     : "确认存活、在对话距离内且未被其他界面占用";
-                return Day2Http.Fail("shop_open_failed", 409, new { reason = BotShop.Why, npc_id = npc.whoAmI, name = npc.FullName, is_mod_npc = npc.ModNPC != null, hint, help = "GET /help?op=shop_open" });
+                return Day2Http.Fail("shop_open_failed", 409, new { reason = BotShop.Why, npc_id = npc.whoAmI, name = npc.FullName, is_mod_npc = npc.ModNPC != null, player_tile = new[] { ptx, pty }, npc_tile = new[] { ntx, nty }, dx = ntx - ptx, dy = nty - pty, hint, help = "GET /help?op=shop_open" });
             }
             _lifeAtTalk = p.statLife; _lifeAtTalkNpc = npc.whoAmI;
             OpenTalk(p, npc);

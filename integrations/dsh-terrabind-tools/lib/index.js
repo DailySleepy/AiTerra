@@ -3050,11 +3050,12 @@ ${await whereW()}`);
 
     tctx.tools.register(tool({
       name: 'tb_buy',
-      description: '找 NPC 买东西：自己走到 NPC 身边（NPC 会走动；开店失败会重读它的位置再走，最多 4 轮，失败时写最后一次原因），打开商店，按名字买，买完关掉。npc 写 NPC 的职业名，比如 商人、爆破专家、渔夫。不写 item 时只列出货物和价格。虫网在商人这里买。背包满了买不进来，先 tb_stash。',
+      description: '找 NPC 买东西：自己走到 NPC 身边（NPC 会走动；开店失败会重读它的位置并切换贴近策略再走，最多 4 轮，失败时写最后一次原因），打开商店，按名字买，买完关掉。npc 写 NPC 的职业名，比如 商人、爆破专家、渔夫。不写 item 时只列出货物和价格。多商店模组 NPC 可用 shop 指定商店名。虫网在商人这里买。背包满了买不进来，先 tb_stash。',
       parameters: {
         npc: { type: 'string', required: true, description: 'NPC 职业名或名字，包含就算' },
         item: { oneOf: [{ type: 'string' }, { type: 'integer' }], description: '物品名、英文名或数字 ID，不写就只看货；优先精确匹配，命中多个候选会拒买并列出' },
         amount: { type: 'integer', description: '买几个（兼容 count/qty），默认 1' },
+        shop: { type: 'string', description: '可选，多商店模组 NPC 指定的商店短名或全名' },
       },
       timeoutMs: NAV_WAIT_MS + 30000,
       output: TEXT_OUT,
@@ -3062,6 +3063,8 @@ ${await whereW()}`);
         const npcQuery = String(pickArg(args, ['npc', 'npc_name']) ?? '').trim();
         if (!npcQuery) return TEXT('买东西：缺少 NPC 名字 npc（如 商人、爆破专家）。');
         const wantItemRaw = pickArg(args, ['item', 'name', 'item_name', 'id']);
+        const shopNameRaw = pickArg(args, ['shop', 'shop_name']);
+        const shopName = shopNameRaw != null && String(shopNameRaw).trim() ? String(shopNameRaw).trim() : '';
         const rawAmt = pickArg(args, ['amount', 'count', 'qty']);
         let wantAmount = 1;
         if (rawAmt !== undefined) {
@@ -3084,18 +3087,24 @@ ${await whereW()}`);
           const now = ((await tb('/state')).town_npcs || []).find((n) => n.who === npc.who);
           if (!now) { lastErr = `${npcQuery} 不见了（死了或搬走了）`; break; }
           const gx = Math.floor(now.pos.x / 16), gy = Math.floor(now.pos.y / 16);
+          // 第 1 轮用 interact（不叠工具 tileBoost），失败后切换 stand / 地面附近避免原地重复同一参数
+          const navBody = tries === 0
+            ? { gx, gy, mode: 'interact' }
+            : tries === 2
+              ? { gx, gy }
+              : { gx, gy, stand: true };
           try {
-            await tb('/nav_recede', { gx, gy, reach: true });
+            await tb('/nav_recede', navBody);
             const nd = await waitDone('/nav_recede_done', Math.min(90000, remMs), exec.signal);
             if (nd.aborted) return TEXT(`买东西：已取消，${await whereNow()}`);
             if (nd.timeout) { lastErr = `走过去超时（剩 ${Math.round(Math.min(90000, remMs) / 1000)}s）`; break; }
           } catch (e) { lastErr = `走过去失败：${String((e && e.message) || e).slice(0, 300)}`; continue; }
           try {
-            await tb('/shop_open', { who: npc.who });
+            await tb('/shop_open', shopName ? { who: npc.who, shop: shopName } : { who: npc.who });
           } catch (e) {
             const msg = String((e && e.message) || e).slice(0, 400);
             lastErr = `开店失败（第 ${tries + 1} 次，NPC 在 (${gx},${gy})）：${msg}`;
-            if (/mod_npc_custom_shop|no_shop/.test(msg)) break;   // 模组/无商店NPC无需白走4轮
+            if (/mod_npc_custom_shop|no_shop|shop_not_found/.test(msg)) break;   // 模组/无商店/商店名不存在无需白走4轮
             continue;
           }
           await new Promise((r) => setTimeout(r, 400));

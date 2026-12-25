@@ -13,6 +13,7 @@ const recorded = [];
 let seq = 10;
 let queuedEvents = [];
 let shopOpenFail = null;
+let shopOpenFailCount = 0;
 let shopBuyReply = null;
 // 严格对齐 Actions/NpcInteraction.cs 真实回包字段（无 internal 字段）
 let mockOffers = [
@@ -61,7 +62,11 @@ const mockServer = http.createServer((req, res) => {
     if (p === '/nav_recede_done') return send(200, { done: true, outcome: 'arrived', reason: '' });
     if (p === '/arena_build_status') return send(200, { done: true, running: false, outcome: 'done', reason: 'finished_old' });
     if (p === '/shop_open') {
-      if (shopOpenFail) return send(409, shopOpenFail);
+      if (shopOpenFailCount > 0) {
+        shopOpenFailCount--;
+        return send(409, shopOpenFail || { error: 'shop_open_failed', detail: { reason: 'out_of_range' } });
+      }
+      if (shopOpenFailCount === 0 && shopOpenFail) return send(409, shopOpenFail);
       shopOpen = true;
       return send(200, { ok: true, accepted: true });
     }
@@ -241,6 +246,38 @@ await test('tb_buy fails fast on mod NPC without 4 wasted retries', async () => 
     const txt = await call('tb_buy', { npc: '模组商人', item: '治疗药水' });
     const opens = recorded.filter((r) => r.path === '/shop_open');
     assert(opens.length === 1 && txt.includes('mod_npc_custom_shop'), `expected 1 try, got ${opens.length}: ${txt}`);
+  } finally {
+    shopOpenFail = null;
+  }
+});
+
+await test('tb_buy uses mode:interact first, switches to stand:true on failure, and forwards optional shop', async () => {
+  shopOpenFail = null;
+  shopOpenFailCount = 1;
+  try {
+    const txt = await call('tb_buy', { npc: '商人', item: '治疗药水', qty: 1, shop: 'Potions' });
+    const navs = recorded.filter((r) => r.path === '/nav_recede').map((r) => r.body);
+    const opens = recorded.filter((r) => r.path === '/shop_open').map((r) => r.body);
+    assert(navs.length === 2, `expected 2 nav attempts, got ${navs.length}: ${JSON.stringify(navs)}`);
+    assert(navs[0].mode === 'interact' && !navs[0].reach, `first nav should use mode:interact without reach: ${JSON.stringify(navs[0])}`);
+    assert(navs[1].stand === true && !navs[1].mode, `second nav should switch to stand:true: ${JSON.stringify(navs[1])}`);
+    assert(opens.length === 2 && opens[0].shop === 'Potions' && opens[1].shop === 'Potions', `shop arg not forwarded: ${JSON.stringify(opens)}`);
+    assert(txt.includes('治疗药水 x1'), `buy should succeed on 2nd try: ${txt}`);
+  } finally {
+    shopOpenFail = null;
+    shopOpenFailCount = 0;
+  }
+
+  recorded.length = 0;
+  shopOpenFail = { error: 'shop_open_failed', detail: { reason: 'out_of_range' } };
+  try {
+    await call('tb_buy', { npc: '商人', item: '治疗药水' });
+    const navs = recorded.filter((r) => r.path === '/nav_recede').map((r) => r.body);
+    assert(navs.length === 4, `expected 4 nav attempts, got ${navs.length}`);
+    assert(navs[0].mode === 'interact', `try1 mismatch: ${JSON.stringify(navs[0])}`);
+    assert(navs[1].stand === true, `try2 mismatch: ${JSON.stringify(navs[1])}`);
+    assert(!navs[2].mode && !navs[2].stand && !navs[2].reach, `try3 mismatch: ${JSON.stringify(navs[2])}`);
+    assert(navs[3].stand === true, `try4 mismatch: ${JSON.stringify(navs[3])}`);
   } finally {
     shopOpenFail = null;
   }

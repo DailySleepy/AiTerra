@@ -64,7 +64,7 @@ namespace AiTerra
                         var p = Main.LocalPlayer;
                         if (Main.gameMenu || p == null || !p.active || p.dead) return Day2Http.Fail("no_player", 409);
                         if (gx < 0 || gy < 0 || gx >= Main.maxTilesX || gy >= Main.maxTilesY) return Day2Http.Fail("out_of_bounds");
-                        RecedingNav.Mode selected = mode switch { "surface" => RecedingNav.Mode.Surface, "exact" or "stand" => RecedingNav.Mode.Stand, "reach" => RecedingNav.Mode.Reach, "mine" => RecedingNav.Mode.Mine, "snap" => RecedingNav.Mode.Snap, "near" or "" => RecedingNav.Mode.Near, _ => (RecedingNav.Mode)(-1) };
+                        RecedingNav.Mode selected = mode switch { "surface" => RecedingNav.Mode.Surface, "exact" or "stand" => RecedingNav.Mode.Stand, "reach" => RecedingNav.Mode.Reach, "interact" => RecedingNav.Mode.Interact, "mine" => RecedingNav.Mode.Mine, "snap" => RecedingNav.Mode.Snap, "near" or "" => RecedingNav.Mode.Near, _ => (RecedingNav.Mode)(-1) };
                         if ((int)selected < 0) return Day2Http.Fail("bad_mode");
                         bool precise = stand || reach || mine || snap || mode.Length > 0;
                         if (mode.Length == 0) selected = stand ? RecedingNav.Mode.Stand : reach ? RecedingNav.Mode.Reach : mine ? RecedingNav.Mode.Mine : snap ? RecedingNav.Mode.Snap : path == "/nav2/go" ? RecedingNav.Mode.Stand : RecedingNav.Mode.Near;
@@ -79,7 +79,7 @@ namespace AiTerra
                         {
                             RecedingNav.Stop(); int job = NavRunner.ReserveId(); NavRunner.MarkTravel(job);
                             var tile = new Nav.Core.TilePos(gx.Value, gy.Value);
-                            Nav.Core.NavGoal goal = selected == RecedingNav.Mode.Mine ? new Nav.Core.MineTile(tile) : selected == RecedingNav.Mode.Reach ? new Nav.Core.ReachTile(tile) : new Nav.Core.StandAt(tile);
+                            Nav.Core.NavGoal goal = selected == RecedingNav.Mode.Mine ? new Nav.Core.MineTile(tile) : selected == RecedingNav.Mode.Interact ? new Nav.Core.ReachTile(tile, Interaction: true) : selected == RecedingNav.Mode.Reach ? new Nav.Core.ReachTile(tile) : new Nav.Core.StandAt(tile);
                             NavRunner.Go(job, goal, nearRow: selected == RecedingNav.Mode.Near, rangeBoost: selected == RecedingNav.Mode.Reach ? rangeBoostIn ?? ToolBoost(p, reachTool) : 0, noDig: noBuild, noMine: noMine, surface: selected == RecedingNav.Mode.Surface, corridor: corridor);
                             return Day2Http.Ok(new { ok = true, accepted = true, id = job, mode = selected.ToString().ToLowerInvariant(), corridor = corridor && NavRunner.CorridorAuto, pylon_hint = pylonHint });
                         }

@@ -236,7 +236,13 @@ namespace AiTerra
                 // 对话中的那个 NPC(npc_choose / npc_reforge 不给参数时);给了名字就按名字找
                 NPC Pick() => !who.HasValue && npcName != null ? NpcInteraction.Select(null, type, false, npcName) : NpcInteraction.Select(who ?? Main.LocalPlayer.talkNPC, type, checkAmbiguous: who.HasValue);
                 if (path is "/npc_talk" or "/open_shop" or "/shop_open")
-                    return Game(() => NpcInteraction.Talk(NpcInteraction.Select(who, type, path != "/npc_talk", npcName), path != "/npc_talk"));
+                {
+                    string shopName = null;
+                    foreach (var k in new[] { "shop", "shop_name" })
+                        if (obj.TryGetProperty(k, out var sv) && sv.ValueKind == JsonValueKind.String && !string.IsNullOrWhiteSpace(sv.GetString()))
+                        { shopName = sv.GetString().Trim(); break; }
+                    return Game(() => NpcInteraction.Talk(NpcInteraction.Select(who, type, path != "/npc_talk", npcName), path != "/npc_talk", shopName));
+                }
                 bool quote = Flag(obj, "quote"); int? maxPrice = Number(obj, "max_price");
                 if (maxPrice is < 0) return Fail("bad_price");
                 if (path == "/npc_reforge")

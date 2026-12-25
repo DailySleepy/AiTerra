@@ -1,4 +1,6 @@
 using System;
+using System.Collections.Generic;
+using System.Linq;
 using Microsoft.Xna.Framework;
 using Terraria;
 using Terraria.DataStructures;
@@ -8,6 +10,70 @@ public static class BotShop
 {
     public readonly record struct SettleResult(int Moved, int Remaining, string Why);
     public readonly record struct BuyResult(int Bought, int Stored, int Unsettled, string Why);
+    public readonly record struct ShopEntry(string FullName, string Name);
+
+    // 枚举指定 NPC 类型在 NPCShopDatabase 中注册的全部商店
+    public static List<ShopEntry> GetRegisteredShops(int npcType)
+    {
+        var list = new List<ShopEntry>();
+        foreach (var shop in NPCShopDatabase.AllShops)
+        {
+            if (shop != null && shop.NpcType == npcType)
+                list.Add(new ShopEntry(shop.FullName, shop.Name));
+        }
+        return list;
+    }
+
+    // 解析目标商店全名：显式指定时按全名/标准拼接名/短名忽略大小写匹配；未指定时优先 "Shop"，否则回退到首个已注册商店
+    static string ResolveShopName(int npcType, string shopName, List<ShopEntry> shops)
+    {
+        if (!string.IsNullOrWhiteSpace(shopName))
+        {
+            string q = shopName.Trim();
+            if (NPCShopDatabase.TryGetNPCShop(q, out var exact) && exact.NpcType == npcType)
+                return exact.FullName;
+
+            string candidate = NPCShopDatabase.GetShopName(npcType, q);
+            if (NPCShopDatabase.TryGetNPCShop(candidate, out var byFull) && byFull.NpcType == npcType)
+                return byFull.FullName;
+
+            foreach (var s in shops)
+            {
+                if (s.Name.Equals(q, StringComparison.OrdinalIgnoreCase)
+                    || s.FullName.Equals(q, StringComparison.OrdinalIgnoreCase))
+                    return s.FullName;
+            }
+            return null;
+        }
+
+        string defaultName = NPCShopDatabase.GetShopName(npcType, "Shop");
+        if (NPCShopDatabase.TryGetNPCShop(defaultName, out _))
+            return defaultName;
+
+        return shops.Count > 0 ? shops[0].FullName : null;
+    }
+
+    // 安全读取模组 NPC 的对话按钮名，用于无标准商店时的诊断提示
+    static string TryGetChatButtons(NPC npc)
+    {
+        try
+        {
+            string first = "", second = "";
+            if (npc.ModNPC != null)
+                npc.ModNPC.SetChatButtons(ref first, ref second);
+            else if (Main.LocalPlayer?.talkNPC == npc.whoAmI)
+                NPCLoader.SetChatButtons(ref first, ref second);
+
+            var btns = new List<string>(2);
+            if (!string.IsNullOrWhiteSpace(first)) btns.Add(first.Trim());
+            if (!string.IsNullOrWhiteSpace(second)) btns.Add(second.Trim());
+            return string.Join(" / ", btns);
+        }
+        catch
+        {
+            return "";
+        }
+    }
 
     // Matches the rectangle used by Player.Update to keep NPC chat open.
     public static bool InTalkRange(Player player, NPC npc)
@@ -48,8 +114,8 @@ public static class BotShop
     }
 
     // Run on the game thread. npcWho is Main.npc's index, not an NPC type.
-    // shopName is the registered short name; most shops use "Shop".
-    public static bool Open(int npcWho, string shopName = "Shop")
+    // shopName 为空时优先打开 "Shop"，不存在则自动回退到该 NPC 在 NPCShopDatabase 注册的首个商店。
+    public static bool Open(int npcWho, string shopName = null)
     {
         Why = "";
         if (Main.gameMenu) { Why = "game_menu"; return false; }
@@ -63,12 +129,25 @@ public static class BotShop
         if (!npc.active) { Why = "npc_inactive"; return false; }
         if (!InTalkRange(p, npc)) { Why = "out_of_range"; return false; }
 
-        string fullName = NPCShopDatabase.GetShopName(npc.type, shopName);
-        if (!NPCShopDatabase.TryGetNPCShop(fullName, out _))
+        var shops = GetRegisteredShops(npc.type);
+        string fullName = ResolveShopName(npc.type, shopName, shops);
+        if (fullName == null)
         {
-            Why = npc.ModNPC != null
-                ? $"mod_npc_custom_shop({npc.FullName} 是模组NPC且未注册标准NPCShopDatabase商店,无法通过 /shop_open 直接打开)"
-                : $"no_shop({npc.FullName} 没有商店功能)";
+            if (shops.Count > 0 && !string.IsNullOrWhiteSpace(shopName))
+            {
+                string avail = string.Join(", ", shops.Select(s => s.Name));
+                Why = $"shop_not_found({npc.FullName} 没有名为 {shopName.Trim()} 的商店，可用商店: {avail})";
+            }
+            else if (npc.ModNPC != null)
+            {
+                string buttons = TryGetChatButtons(npc);
+                string btnInfo = buttons.Length > 0 ? $"，对话按钮: {buttons}" : "";
+                Why = $"mod_npc_custom_shop({npc.FullName} 是模组NPC且未注册标准NPCShopDatabase商店,无法通过 /shop_open 直接打开{btnInfo})";
+            }
+            else
+            {
+                Why = $"no_shop({npc.FullName} 没有商店功能)";
+            }
             return false;
         }
 
