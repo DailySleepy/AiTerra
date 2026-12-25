@@ -326,6 +326,26 @@ namespace AiTerra
 			["土块"] = ItemID.DirtBlock,
 			["泥土"] = ItemID.DirtBlock,
 			["石头"] = ItemID.StoneBlock,
+			// 常见 Wiki/旧译/俗名(均已核对 tML 1.4.4 zh_Hans 无正名冲突;星旋机枪/日耀喷发剑/星尘之龙法杖/原版永夜刃已是官方正名,无需冗余登记)
+			["幻象弓"] = ItemID.Phantasm,                  // 3540,正名「幻影弓」
+			["星旋发射器"] = ItemID.VortexBeater,          // 3475,正名「星旋机枪」
+			["烈日喷发"] = ItemID.SolarEruption,           // 3473,正名「日耀喷发剑」
+			["破晓"] = ItemID.DayBreak,                    // 3543,正名「破晓之光」
+			["星尘龙法杖"] = ItemID.StardustDragonStaff,   // 3531,正名「星尘之龙法杖」
+			["最终棱镜"] = ItemID.LastPrism,               // 3541,正名「终极棱镜」
+			["泰拉之刃"] = ItemID.TerraBlade,              // 757,正名「泰拉刃」
+			["永夜之刃"] = ItemID.NightsEdge,              // 273,正名「永夜刃」
+			["真永夜之刃"] = ItemID.TrueNightsEdge,        // 675,正名「原版永夜刃」
+			["真断钢剑"] = ItemID.TrueExcalibur,           // 674,正名「原版断钢剑」
+			["代弓"] = ItemID.DaedalusStormbow,            // 3029,正名「代达罗斯风暴弓」
+			["风暴弓"] = ItemID.DaedalusStormbow,
+			["大鲨鱼"] = ItemID.Megashark,                 // 533,正名「巨兽鲨」
+			["黑曜石皮肤药水"] = ItemID.ObsidianSkinPotion, // 288,正名「黑曜石皮药水」
+			["铁皮肤药水"] = ItemID.IronskinPotion,        // 292,正名「铁皮药水」
+			["生命再生药水"] = ItemID.RegenerationPotion,  // 289,正名「再生药水」
+			["探矿药水"] = ItemID.SpelunkerPotion,         // 296,正名「洞穴探险药水」
+			["月明锭"] = ItemID.LunarBar,                  // 3467,正名「夜明锭」
+			["月亮锭"] = ItemID.LunarBar,
 		};
 
 		// 写死在文件里的名字(武器优先表、GearAdvice)只认精确匹配:Port145 没加载时 1.4.5 的物品名本来就认不出,
