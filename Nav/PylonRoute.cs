@@ -20,6 +20,8 @@ namespace AiTerra
 	public static class PylonRoute
 	{
 		const float MinTiles = 250f, Ratio = 0.7f, PylonOverheadTiles = 40f;
+		internal const float TowerDangerTiles = 220f;
+		const float TowerPenaltyTiles = 1500f;
 		const float UndergroundRows = 20f;
 		// 【估路程按路况算】(11-28 G3,11-27 直播克去附魔剑冢 (4876,384)):克在家门口(地表、会飞),传到队友算的是"鱼到剑冢的直线 542 格",
 		// 可鱼在丛林地下 (5336,650)/(5229,722),丛林晶塔也在地下 (5344,660);传过去以后在地下挖着走,两次都比从家沿地表飞过去慢得多,
@@ -91,10 +93,10 @@ namespace AiTerra
 			// 11-20 长距离寻路分析 ③:以前把"为什么不能用"丢了,日志里只看到这一句,查不出是 NPC 不够还是别的
 			else if (Pylons.NearestUsable(goal) is not { } t) pylonWhy = "目标附近没有塔";
 			else if (!Pylons.Usable(t, out string tWhy)) pylonWhy = $"目标附近的塔不能用({tWhy})";
+			else if (Pylons.InReach(p, t)) pylonWhy = "人已经在目标塔旁边";
 			else if (noNear)
 			{
-				if (Pylons.InReach(p, t)) pylonWhy = "人已经在目标塔旁边";
-				else { to = t; viaPylon = Leg(Pylons.World(t), goal) + PylonOverheadTiles; }
+				to = t; viaPylon = Leg(Pylons.World(t), goal) + PylonOverheadTiles;
 			}
 			else if (Pylons.NearestUsable(p.Center, t) is not { } f || !Pylons.Usable(f, out _)) pylonWhy = "身边没有能用的塔";
 			else if (f.Equals(t)) pylonWhy = "两头是同一座塔";
@@ -113,6 +115,11 @@ namespace AiTerra
 				&& Pylons.NearestUsable(Recall.HomeWorld(p), tg) is { } hf && Pylons.Usable(hf, out _) && !hf.Equals(tg))
 				viaHomePylon = MirrorOverheadTiles + Leg(Recall.HomeWorld(p), Pylons.World(hf)) + Leg(Pylons.World(tg), goal) + PylonOverheadTiles;
 
+			string hitTower = HitLunarTower(p.Center, goal);
+			bool hasSafeAlt = viaHome != float.MaxValue || viaHomePylon != float.MaxValue || viaPylon != float.MaxValue;
+			float towerPenalty = hitTower.Length > 0 && hasSafeAlt ? TowerPenaltyTiles : 0f;
+			if (towerPenalty > 0f) direct += towerPenalty;
+
 			float best = System.Math.Min(System.Math.Min(viaHome, viaHomePylon), System.Math.Min(viaPylon, viaMate));
 			string Fmt(float v) => v == float.MaxValue ? "-" : v.ToString("0");
 			// 【人在地下,直接走按慢算】(11-20 长距离寻路分析 ③b:鱼 #967 从 (3692,764) 去 (1700,800),直线 1993、回城 1566,比值 0.79 没过 0.7,
@@ -120,7 +127,8 @@ namespace AiTerra
 			// 11-28 起这件事并进 LegCost:人在地下时直接走按"先上地表再走/在地下走"里快的那个算(以前固定 ×1.6)
 			// 表里的数都是等效地表走路格(见 LegCost),直接走后面括号里是直线格数
 			int depthHere = DepthRows(p.Center);
-			string table = $"直接走 {direct:0}(直线 {directRaw:0} 格{(depthHere > 0 ? $",人在地下 {depthHere} 行" : "")}{(surfMul < 1f ? $",会飞 地表×{surfMul:0.##}" : "")}),回城 {Fmt(viaHome)}{(mirrorWhy.Length > 0 ? "(" + mirrorWhy + ")" : "")},回城再坐塔 {Fmt(viaHomePylon)},"
+			string towerNote = towerPenalty > 0f ? $",直线穿{hitTower}+{towerPenalty:0}" : (hitTower.Length > 0 ? $",直线穿{hitTower}" : "");
+			string table = $"直接走 {direct:0}(直线 {directRaw:0} 格{(depthHere > 0 ? $",人在地下 {depthHere} 行" : "")}{(surfMul < 1f ? $",会飞 地表×{surfMul:0.##}" : "")}{towerNote}),回城 {Fmt(viaHome)}{(mirrorWhy.Length > 0 ? "(" + mirrorWhy + ")" : "")},回城再坐塔 {Fmt(viaHomePylon)},"
 				+ $"坐塔 {Fmt(viaPylon)}{(pylonWhy.Length > 0 ? "(" + pylonWhy + ")" : "")}{(to is { } tp0 && DepthRows(Pylons.World(tp0)) is int td && td > 0 ? $"(那头的塔在地下 {td} 行)" : "")},"
 				+ $"传到队友 {Fmt(viaMate)}{(mateWhy.Length > 0 ? "(" + mateWhy + ")" : "")}{(mate != null && DepthRows(mate.Center) is int md && md > 0 ? $"({mate.name} 在地下 {md} 行)" : "")}";
 			if (best == float.MaxValue || best > direct * Ratio)
@@ -176,6 +184,28 @@ namespace AiTerra
 			Last = from is { } f0 ? $"{Pylons.Name(f0.TypeOfPylon)}→{Pylons.Name(to.Value.TypeOfPylon)}" : $"原地→{Pylons.Name(to.Value.TypeOfPylon)}";
 			DiagLog.Write($"[pylon-route] 坐塔 {Last} 目标({gx},{gy}):{table}");
 			return true;
+		}
+
+		// 点到线段最短距离(格)
+		static float PointToSegmentTiles(Vector2 pt, Vector2 a, Vector2 b)
+		{
+			Vector2 ab = b - a;
+			float lenSq = ab.LengthSquared();
+			float t = lenSq > 1e-4f ? System.Math.Clamp(Vector2.Dot(pt - a, ab) / lenSq, 0f, 1f) : 0f;
+			return Vector2.Distance(pt, a + ab * t) / 16f;
+		}
+
+		// 检查直线段 a→b 是否穿过任意活天界柱危险范围;命中返回柱子名,否则空串
+		internal static string HitLunarTower(Vector2 a, Vector2 b, float dangerTiles = TowerDangerTiles)
+		{
+			foreach (var k in LunarTowers.Kinds)
+			{
+				var n = LunarTowers.Find(k.Type);
+				if (n == null) continue;
+				if (PointToSegmentTiles(n.Center, a, b) <= dangerTiles)
+					return k.Name;
+			}
+			return "";
 		}
 
 		// 能传过去的队友里到目标最省事的(11-28 起按 LegCost 比,不按直线:在地下的队友直线近也不一定快)。传不了/不该传的写原因

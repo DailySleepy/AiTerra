@@ -104,19 +104,34 @@ namespace AiTerra
 			{
 				if (Pylons.AnyDanger()) { Finish("failed", "附近有危险（Boss 或入侵），原版不让传"); return; }
 				_before = p.Center;
+				bool mp = Main.netMode == Terraria.ID.NetmodeID.MultiplayerClient;
+				int maxWait = mp ? 180 : 60;
 				Main.PylonSystem.RequestTeleportation(_to, p);
+				DiagLog.Write($"[pylon] 发送传送请求到{Pylons.Name(_to.TypeOfPylon)}({_to.PositionInTiles.X},{_to.PositionInTiles.Y}) 出发({(int)(_before.X / 16)},{(int)(_before.Y / 16)}) 模式={(mp ? "联机" : "单机")} 等待上限={maxWait}帧");
 				_ph = Ph.Check; _wait = 0;
 				return;
 			}
 
-			// Check:人到没到目标塔旁边
-			if (Pylons.TilesBetween(p.Center, Pylons.World(_to)) < 20)
+			// Check:人到没到目标塔旁边(联机跨图区块同步慢，放宽等待上限)
+			var targetPos = Pylons.World(_to);
+			float beforeDist = Pylons.TilesBetween(_before, targetPos);
+			float nowDist = Pylons.TilesBetween(p.Center, targetPos);
+			float moved = Pylons.TilesBetween(_before, p.Center);
+			int waitLimit = Main.netMode == Terraria.ID.NetmodeID.MultiplayerClient ? 180 : 60;
+			int bx = (int)(_before.X / 16), by = (int)(_before.Y / 16);
+			int nx = (int)(p.Center.X / 16), ny = (int)(p.Center.Y / 16);
+			if (nowDist < 25f || (moved > 40f && nowDist < beforeDist - 20f))
 			{
-				Last = $"从({(int)(_before.X / 16)},{(int)(_before.Y / 16)})传到了{Pylons.Name(_to.TypeOfPylon)}";
+				Last = $"从({bx},{by})传到了{Pylons.Name(_to.TypeOfPylon)}({nx},{ny})";
+				DiagLog.Write($"[pylon] 传送成功 {Pylons.Name(_to.TypeOfPylon)} ({bx},{by})->({nx},{ny}) 等待 {_wait}/{waitLimit} 帧 距塔 {nowDist:0.#} 格 位移 {moved:0.#} 格");
 				Finish("done", "");
 				return;
 			}
-			if (++_wait > 30) Finish("failed", "传送请求发了但人没过去（原版拒绝了，看聊天框）");
+			if (++_wait > waitLimit)
+			{
+				DiagLog.Write($"[pylon] 传送超时 {Pylons.Name(_to.TypeOfPylon)} ({bx},{by})->({nx},{ny}) 等待 {_wait}/{waitLimit} 帧 距塔 {nowDist:0.#} 格 位移 {moved:0.#} 格");
+				Finish("failed", $"传送请求发了但人没过去（等待 {_wait} 帧，原版拒绝了或联机回包超时，看聊天框）");
+			}
 		}
 
 		public static string StatusJson()

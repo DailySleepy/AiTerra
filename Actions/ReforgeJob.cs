@@ -17,9 +17,10 @@ namespace AiTerra
 	// 饰品最好的一档有好几个价值一样的(守护/险恶/幸运/迅速/狂暴/奥秘),不给目标就是这几个哪个都算
 	public static class ReforgeJob
 	{
-		enum Ph { Idle, Walk, Roll, Done }
+		enum Ph { Idle, Pylon, Walk, Roll, Done }
 		static Ph _ph = Ph.Idle;
-		static int _who = -1, _tries, _walks, _wait, _maxTries, _startPrefix;
+		static int _who = -1, _tries, _walks, _pylonTries, _wait, _maxTries, _startPrefix;
+		static bool _pylonStarted;
 		static long _budget, _spent;
 		static Item _item;
 		static string _where = "", _name = "";
@@ -29,11 +30,13 @@ namespace AiTerra
 		static readonly List<string> _history = new();
 		const int RollEvery = 30;     // 半秒一下,观众看得见每次刷出来什么
 		const int MaxWalks = 4;       // 哥布林会走动,最多重新走过去这么多趟
+		const int MaxPylonTries = 2;  // 跨图重铸显式坐晶塔最多尝试次数
+		const float PylonDirectMinTiles = 250f;
 		const int DefaultMaxTries = 30;
 
 		public static string Outcome = "idle";
 		public static string Reason = "";
-		public static bool IsRunning => _ph is Ph.Walk or Ph.Roll;
+		public static bool IsRunning => _ph is Ph.Pylon or Ph.Walk or Ph.Roll;
 
 		// ── 前缀名字 ──
 		public static string PrefixName(int id)
@@ -338,12 +341,62 @@ namespace AiTerra
 			_second.Clear(); foreach (int s in second) if (!targets.Contains(s)) _second.Add(s);
 			_secondHits = 0;
 			_budget = budget; _maxTries = maxTries > 0 ? maxTries : DefaultMaxTries;
-			_tries = 0; _walks = 0; _wait = 0; _spent = 0; _history.Clear();
+			_tries = 0; _walks = 0; _pylonTries = 0; _pylonStarted = false; _wait = 0; _spent = 0; _history.Clear();
 			_shimmerTip = shimmerTip; _firstPrice = 0; _maxPrice = 0;
 			Outcome = "running"; Reason = "";
-			_ph = Ph.Walk;
-			DiagLog.Write($"[reforge] 开始:{ItemNames.Full(item)}({where}) 目标 {string.Join("/", targets.Select(PrefixName))} 一次 {Money(price)} 预算 {(budget > 0 ? Money(budget) : "不限")} 最多 {_maxTries} 次");
+			var goblin = Main.npc[who];
+			if (ShouldUsePylon(p, goblin, out string pylonWhy))
+			{
+				_ph = Ph.Pylon;
+				DiagLog.Write($"[reforge] 开始前先坐晶塔:{pylonWhy}");
+			}
+			else
+			{
+				_ph = Ph.Walk;
+			}
+			DiagLog.Write($"[reforge] 开始:{ItemNames.Full(item)}({where}) 目标 {string.Join("/", targets.Select(PrefixName))} 一次 {Money(price)} 预算 {(budget > 0 ? Money(budget) : "不限")} 最多 {_maxTries} 次 初始阶段 {_ph}");
 			return true;
+		}
+
+		// 跨图找哥布林时判断是否应显式进入 Ph.Pylon 先坐晶塔
+		static bool ShouldUsePylon(Player p, NPC npc, out string why)
+		{
+			why = "";
+			float distDirect = Pylons.TilesBetween(p.Center, npc.Center);
+			if (distDirect <= PylonDirectMinTiles) return false;
+			if (DamageMeter.AnyBoss() || Pylons.AnyDanger()) return false;
+			bool noNear = ImproveBags.PylonNoNear();
+			if (Pylons.All.Count < (noNear ? 1 : 2)) return false;
+			if (Pylons.NearestUsable(npc.Center) is not { } to || !Pylons.Usable(to, out _)) return false;
+			if (Pylons.InReach(p, to)) return false;
+			float distToFrom = 0f;
+			if (!noNear)
+			{
+				if (Pylons.NearestUsable(p.Center, to) is not { } from || !Pylons.Usable(from, out _) || from.Equals(to)) return false;
+				distToFrom = Pylons.TilesBetween(p.Center, Pylons.World(from));
+			}
+			float distFromToGoblin = Pylons.TilesBetween(Pylons.World(to), npc.Center);
+			float via = distToFrom + distFromToGoblin + 40f;
+			bool shorter = via < distDirect * 0.7f;
+			string hitTower = PylonRoute.HitLunarTower(p.Center, npc.Center);
+			if (!shorter && hitTower.Length == 0) return false;
+			why = hitTower.Length > 0 && !shorter
+				? $"直线穿{hitTower}(距哥布林 {distDirect:0} 格),先坐{Pylons.Name(to.TypeOfPylon)}"
+				: $"直线 {distDirect:0} 格,经{Pylons.Name(to.TypeOfPylon)}约 {via:0} 格";
+			return true;
+		}
+
+		static void FailOrFallbackToWalk(Player p, NPC npc, string reason)
+		{
+			float distDirect = Pylons.TilesBetween(p.Center, npc.Center);
+			string hitTower = PylonRoute.HitLunarTower(p.Center, npc.Center);
+			if (distDirect > 600f && hitTower.Length > 0)
+			{
+				Finish("failed", $"坐晶塔 {MaxPylonTries} 次未成({reason})，且直线 {distDirect:0} 格穿过{hitTower}危险区，已中止避免徒步送死。请先清怪/避开{hitTower}，或手动 /pylon_go 到哥布林附近晶塔后重试");
+				return;
+			}
+			DiagLog.Write($"[reforge] 坐晶塔 {MaxPylonTries} 次未成({reason})，退回直接寻路");
+			_ph = Ph.Walk;
 		}
 
 		public static void Stop(string why = "外部叫停")
@@ -351,6 +404,7 @@ namespace AiTerra
 			if (!IsRunning) return;
 			if (_ph == Ph.Walk && RecedingNav.Active) RecedingNav.Stop();
 			if (_ph == Ph.Walk && PylonRoute.IsRunning) PylonRoute.Stop("重铸叫停");
+			else if (_ph is Ph.Pylon or Ph.Walk && PylonTravel.IsRunning) PylonTravel.Stop("重铸叫停");
 			Finish("stopped", why);
 		}
 
@@ -380,6 +434,47 @@ namespace AiTerra
 				_who = FindGoblin(p);
 				if (_who < 0) { Finish("failed", "哥布林工匠不见了"); return; }
 				npc = Main.npc[_who];
+			}
+
+			if (_ph == Ph.Pylon)
+			{
+				if (_pylonStarted)
+				{
+					if (PylonTravel.IsRunning) return;
+					_pylonStarted = false;
+					if (PylonTravel.Outcome == "done")
+					{
+						DiagLog.Write($"[reforge] 坐晶塔到位({PylonTravel.Last}),转走近哥布林");
+						_ph = Ph.Walk;
+						return;
+					}
+					DiagLog.Write($"[reforge] 第 {_pylonTries}/{MaxPylonTries} 次坐晶塔未成({PylonTravel.Outcome}:{PylonTravel.Reason})");
+					if (_pylonTries >= MaxPylonTries)
+					{
+						FailOrFallbackToWalk(p, npc, PylonTravel.Reason);
+						return;
+					}
+				}
+				if (BotShop.InTalkRange(p, npc)) { _ph = Ph.Walk; return; }
+				int nx = (int)(npc.Center.X / 16f), ny = (int)(npc.Center.Y / 16f);
+				if (PylonTravel.Start(null, nx, ny, out string pwhy))
+				{
+					_pylonStarted = true;
+					_pylonTries++;
+					DiagLog.Write($"[reforge] 第 {_pylonTries}/{MaxPylonTries} 次启动坐晶塔前往哥布林附近({nx},{ny})");
+					return;
+				}
+				if (pwhy.StartsWith("already_there"))
+				{
+					DiagLog.Write($"[reforge] 已在目标晶塔旁边,直接走近哥布林:{pwhy}");
+					_ph = Ph.Walk;
+					return;
+				}
+				_pylonTries++;
+				DiagLog.Write($"[reforge] 第 {_pylonTries}/{MaxPylonTries} 次启动坐晶塔失败:{pwhy}");
+				if (_pylonTries >= MaxPylonTries)
+					FailOrFallbackToWalk(p, npc, pwhy);
+				return;
 			}
 
 			if (_ph == Ph.Walk)
