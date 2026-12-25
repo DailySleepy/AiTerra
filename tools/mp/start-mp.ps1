@@ -199,14 +199,19 @@ function PrepareDir($dir, [bool]$aiClient, [bool]$mute) {
 		$t = Join-Path $srcMods "$m.tmod"
 		if (Test-Path $t) { Copy-Item $t (Join-Path $dir "Mods\$m.tmod") -Force }
 	}
-	# game settings (language, controls): copy yours once, then mute AI windows
+	# game settings (language, controls): copy yours once, then mute AI windows and suppress blocking mod-update popups
 	$cfg = Join-Path $dir "config.json"
 	if (-not (Test-Path $cfg) -and (Test-Path (Join-Path $SourceDir "config.json"))) { Copy-Item (Join-Path $SourceDir "config.json") $cfg }
-	if ($mute -and (Test-Path $cfg)) {
+	if (Test-Path $cfg) {
 		$t = [IO.File]::ReadAllText($cfg, [Text.Encoding]::UTF8)
-		$t = [regex]::Replace($t, '"(VolumeSound|VolumeAmbient|VolumeMusic)"\s*:\s*[0-9.eE+-]+', '"$1": 0.0')
+		if ($mute) {
+			$t = [regex]::Replace($t, '"(VolumeSound|VolumeAmbient|VolumeMusic)"\s*:\s*[0-9.eE+-]+', '"$1": 0.0')
+		}
+		if ($t -match '"ShowNewUpdatedModsInfo"\s*:') { $t = [regex]::Replace($t, '"ShowNewUpdatedModsInfo"\s*:\s*(true|false)', '"ShowNewUpdatedModsInfo": false') }
+		else { $t = ([regex]'^\s*\{').Replace($t, "{`r`n  `"ShowNewUpdatedModsInfo`": false,", 1) }
 		[IO.File]::WriteAllText($cfg, $t, $utf8)
 	}
+	else { [IO.File]::WriteAllText($cfg, "{`r`n  `"ShowNewUpdatedModsInfo`": false`r`n}", $utf8) }
 	# Ai terra settings: start from yours, then set AiClient for this window
 	$mc = Join-Path $dir "ModConfigs\AiTerra_Config.json"
 	$srcMc = Join-Path $SourceDir "ModConfigs\AiTerra_Config.json"
