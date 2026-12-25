@@ -271,7 +271,7 @@ namespace AiTerra
 				if (_mateWait++ == 0)
 				{
 					DiagLog.Write($"[navblast] #{_jobId} 落点 ({_throw.HitX},{_throw.HitY}) {OrbBomb.Bombs[_bombIdx].radius + MateExtra} 格内有 {BlastSafety.Names(near)},先不扔");
-					BlastSafety.Warn("navblast", $"{string.Join("、", near.Select(o => o.name))},我要在 ({_throw.HitX},{_throw.HitY}) 用炸弹开路,你在爆炸范围里,请先离开 {OrbBomb.Bombs[_bombIdx].radius + MateExtra} 格以外", 20000);
+					BlastSafety.Warn("navblast", $"{BlastSafety.Mentions(near)} 我要在 ({_throw.HitX},{_throw.HitY}) 用炸弹开路,你在爆炸范围里,请先离开 {OrbBomb.Bombs[_bombIdx].radius + MateExtra} 格以外", 20000);
 				}
 				if (_mateWait > MateWaitTicks) { _mateWait = 0; GiveUp($"有人站在爆炸范围里({BlastSafety.Names(near)}),等了 {MateWaitTicks / 60} 秒没走开,不炸"); }
 				return;

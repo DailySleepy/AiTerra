@@ -47,6 +47,9 @@ namespace AiTerra
 		public static string Names(IEnumerable<Player> ps) =>
 			string.Join("、", ps.Select(o => o.name + (IsHuman(o) ? "(真人)" : "")));
 
+		public static string Mentions(IEnumerable<Player> ps) =>
+			string.Join(" ", ps.Select(o => "@" + o.name));
+
 		// 离 p 最近、cells 格内的爆炸兔;非 FTW 或身上有「小动物友谊指南」(打不到小动物)时不算
 		public static NPC ExplosiveBunnyNear(Player p, float cells)
 		{

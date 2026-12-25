@@ -496,7 +496,7 @@ namespace AiTerra
 				var humansIn = BlastSafety.OthersInRect(_b.Left, _b.Top, _b.Right, _b.Bottom, 2).Where(BlastSafety.IsHuman).ToList();
 				if (humansIn.Count > 0)
 				{
-					BlastSafety.Warn("arena-inside", $"{string.Join("、", humansIn.Select(o => o.name))},我要开工建{Name(_b)}(x {_b.Left}~{_b.Right}, y {_b.Top}~{_b.Bottom}),你站在施工范围里,清地形会挖方块、FTW 爆炸兔被打死会炸到人,先站到场地外面吧", HumanWarnMs);
+					BlastSafety.Warn("arena-inside", $"{BlastSafety.Mentions(humansIn)} 我要开工建{Name(_b)}(x {_b.Left}~{_b.Right}, y {_b.Top}~{_b.Bottom}),你站在施工范围里,清地形会挖方块、FTW 爆炸兔被打死会炸到人,先站到场地外面吧", HumanWarnMs);
 					string hw = $"{BlastSafety.Names(humansIn)} 站在场地范围里,已在游戏聊天里提醒站出去(清地形挥镐打死爆炸兔会炸到人)";
 					warn = warn.Length > 0 ? warn + ";" + hw : hw;
 				}
@@ -1313,8 +1313,8 @@ namespace AiTerra
 		// 查 Nek 窗口日志是「弹幕爆炸兔」835 伤害:FTW 的爆炸兔(NPC 614)被打死就爆炸,FTW 下炸所有玩家。建场地本身不放炸药,
 		// 是挥镐清地形(鱼没带小动物友谊指南)顺手打死了旁边的爆炸兔。现在:
 		//   · 离我 BunnySwingCells 格内有爆炸兔(身上有小动物友谊指南就打不到小动物,不算):停手等它走开(寻路/爬绳/放绳那几步不停,
-		//     停了会掉下去),不算看门狗;它旁边 BunnyBlastCells 格内有别的玩家就在游戏聊天里叫人走开;停了 30 秒推一条 arena_blocked;
-		//   · 真人(没报过 TeamStatus 的,主播窗口)站在场地范围里:每 90 秒在游戏聊天里提醒一次站出去,推 blast_safety 事件
+		//     停了会掉下去),不算看门狗;它旁边 BunnyBlastCells 格内有别的玩家就在游戏聊天里 @ 叫人走开;停了 30 秒推一条 arena_blocked;
+		//   · 真人(没报过 TeamStatus 的,主播窗口)站在场地范围里:仅开工时 @ 提醒一次(不在施工循环里反复刷屏)
 		const float BunnySwingCells = 7f, BunnyBlastCells = 10f;
 		const int BunnyEventFrames = 30 * 60, HumanWarnMs = 90000;
 		static int _bunnyHold;
@@ -1327,12 +1327,6 @@ namespace AiTerra
 			{
 				if (_bunnyHold > 0) { _bunnyHold = 0; _bunnyEvent = false; _safetyNote = ""; }
 				return false;
-			}
-			if (_b != null && Main.GameUpdateCount % 60 == 0)
-			{
-				var inside = BlastSafety.OthersInRect(_b.Left, _b.Top, _b.Right, _b.Bottom, 2).Where(BlastSafety.IsHuman).ToList();
-				if (inside.Count > 0 && BlastSafety.Warn("arena-inside", $"{string.Join("、", inside.Select(o => o.name))},你站在{Name(_b)}的施工范围里(x {_b.Left}~{_b.Right}, y {_b.Top}~{_b.Bottom}),我在清地形挖方块,FTW 的爆炸兔被打死会炸到人,先站到场地外面吧", HumanWarnMs))
-					Note($"真人 {BlastSafety.Names(inside)} 站在场地范围里,游戏聊天里提醒了站出去");
 			}
 			var bunny = BlastSafety.ExplosiveBunnyNear(p, BunnySwingCells);
 			if (bunny == null)
@@ -1357,7 +1351,7 @@ namespace AiTerra
 				Note(_safetyNote);
 			}
 			if (near.Count > 0)
-				BlastSafety.Warn("arena-bunny", $"{string.Join("、", near.Select(o => o.name))},你旁边 ({bx},{by}) 有爆炸兔,我在建场地挥镐可能打死它炸到你,请离它 {(int)BunnyBlastCells} 格以上", 30000);
+				BlastSafety.Warn("arena-bunny", $"{BlastSafety.Mentions(near)} 你旁边 ({bx},{by}) 有爆炸兔,我在建场地挥镐可能打死它炸到你,请离它 {(int)BunnyBlastCells} 格以上", 30000);
 			if (_bunnyHold > BunnyEventFrames && !_bunnyEvent)
 			{
 				_bunnyEvent = true;
