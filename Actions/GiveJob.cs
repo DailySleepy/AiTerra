@@ -65,6 +65,27 @@ public class GiveJob : ModSystem
 	static int _rFrom = -1, _rId, _rCol, _rRow, _rType, _rCount, _rStart, _rFrames, _rNavFrame;
 	static bool _rReadySent;
 
+	// 寻路所有权追踪(收发两端独立):仅在仍持有且当前目标与发起目标一致时才 Stop,避免误杀外部任务寻路
+	static bool _ownsNav, _rOwnsNav;
+	static (int x, int y) _ownNavGoal, _rOwnNavGoal;
+
+	static void StartNav(int col, int row, ref bool ownsNav, ref (int x, int y) ownNavGoal)
+	{
+		ownsNav = true;
+		ownNavGoal = (col, row);
+		RecedingNav.Start(col, row);
+	}
+
+	static void StopNav(ref bool ownsNav, ref (int x, int y) ownNavGoal)
+	{
+		if (ownsNav && RecedingNav.Active && RecedingNav.RequestedWx == ownNavGoal.x && RecedingNav.RequestedWy == ownNavGoal.y)
+			RecedingNav.Stop();
+		ownsNav = false;
+	}
+
+	static void StartOwnNav(int col, int row) => StartNav(col, row, ref _ownsNav, ref _ownNavGoal);
+	static void StopOwnNav() => StopNav(ref _ownsNav, ref _ownNavGoal);
+
 	// 12-02 bug 4:对方背包满(给的一方)/我背包满有人要给我(收的一方)都是要紧事件
 	public override void OnModLoad()
 	{
@@ -74,6 +95,7 @@ public class GiveJob : ModSystem
 	public override void OnWorldUnload()
 	{
 		Outcome = "idle"; RecvOutcome = "idle"; _ph = Ph.Idle; _mate = -1; _rFrom = -1; _gifts.Clear(); _queue.Clear(); _queueWait = 0;
+		_ownsNav = false; _ownNavGoal = default; _rOwnsNav = false; _rOwnNavGoal = default; _waitBusyLogged = false;
 		if (_broomPaused) { _broomPaused = false; global::AiTerra.Nav.Game.NavSnapshot.UseBroom = true; }
 	}
 
@@ -171,7 +193,7 @@ public class GiveJob : ModSystem
 	// 寻路走完没到才重发,最多 MaxNavTries 次,试满 fail 给原因
 	// settles:这一单 SettleAt 超时过几次(11-28:坐骑悬停/冰面/被挤着时 SettleAt 永远等不到"居中+停住+脚踩地",
 	// 300 帧超时又重来,收的一方一直卡在 settle。超时 2 次以后,差 1 格以内、横向基本不动就算站好了)
-	static bool Arrive(Player p, int col, int row, ref int tries, ref int settles, out string fail)
+	static bool Arrive(Player p, int col, int row, ref int tries, ref int settles, ref bool ownsNav, ref (int x, int y) ownNavGoal, out string fail)
 	{
 		fail = null;
 		if (Math.Abs(Feet(p) - row) > 1 || Math.Abs(Col(p) - col) > 3)
@@ -180,11 +202,11 @@ public class GiveJob : ModSystem
 			if (!RecedingNav.Active)
 			{
 				if (++tries > MaxNavTries) { fail = $"走不到交易位置 ({col},{row}):{RecedingNav.LastStop}"; return false; }
-				RecedingNav.Start(col, row);
+				StartNav(col, row, ref ownsNav, ref ownNavGoal);
 			}
 			return false;
 		}
-		if (RecedingNav.Active) RecedingNav.Stop();
+		StopNav(ref ownsNav, ref ownNavGoal);
 		if (Col(p) == col && Math.Abs(p.velocity.X) < 0.5f && p.velocity.Y == 0f)
 		{
 			if (SettleAt.IsRunning) SettleAt.Stop();
@@ -350,7 +372,7 @@ public class GiveJob : ModSystem
 		// 整块空腔都拉黑:同一处换个格子多半还是不行
 		for (int xx = _digC; xx < _digC + Width; xx++) for (int k = -1; k < Height; k++) _badCells.Add((xx, _digY - k));
 		_digFails.Add($"({_digC}..{_digC + Width - 1},{_digY}){why}");
-		if (RecedingNav.Active) RecedingNav.Stop();
+		StopOwnNav();
 		if (_digFails.Count >= MaxDigSpots)
 		{
 			Finish("failed", $"交易的地方换了 {_digFails.Count} 处都没弄好:{string.Join(";", _digFails)}。可以让两人走到开阔的平地上再给");
@@ -601,6 +623,7 @@ public class GiveJob : ModSystem
 		_badCells.Clear(); _digFails.Clear(); _dropped = false; _busyWhy = ""; _dropX = _dropY = -1;
 		_humanMate = false; _reqFrame = -1; _tpTried = false; _tpOk = false;
 		_settles = 0; _mateGot = 0; _fullReplies = 0;
+		_ownsNav = false; _ownNavGoal = default; _waitBusyLogged = false;
 		// 11-28:开始时记下自己和队友身上各有几个(收藏的也算),失败时核对(见 Finish)
 		_startAll = Have(Main.LocalPlayer, type, true);
 		_mateStart = Have(Main.player[mate], type, true);
@@ -624,6 +647,10 @@ public class GiveJob : ModSystem
 	const int WaitRoomFrames = 60 * 90, RoomNoticeFrames = 60 * 20, MaxFullReplies = 3;
 	static Ph _roomResume = Ph.Find;
 	static int _roomNoticeAt, _fullReplies, _lastRoom, _lastFree;
+	static bool _waitBusyLogged;
+
+	static bool OtherTaskBusy() =>
+		(RecedingNav.Active && !_ownsNav) || Stash.IsRunning || HomeStash.IsRunning || SellJob.IsRunning || ReforgeJob.IsRunning;
 
 	// 对方放得下就 true;放不下转 WaitRoom(resume = 腾够了回到哪一步)
 	static bool RoomOk(Player m, Ph resume, bool force = false)
@@ -645,6 +672,8 @@ public class GiveJob : ModSystem
 			+ ",\"human\":" + (humanTag.Length > 0 ? "true" : "false") + ",\"wait_s\":" + WaitRoomFrames / 60
 			+ ",\"note\":\"" + HttpServerSystem.JsonEscPublic(msg + $"。我先不扔(扔脚边会被别人捡走),每半秒看一次它的背包,腾够了自动接着给;{WaitRoomFrames / 60} 秒还不够就报失败,东西留在我身上。/give_stop 取消,或者把 count 改成 {room} 先给一部分") + "\"}");
 		NotifyBagFull(need, room, free, slots);
+		StopOwnNav();
+		_waitBusyLogged = false;
 		Go(Ph.WaitRoom);
 		_roomNoticeAt = 0;
 		return false;
@@ -660,17 +689,27 @@ public class GiveJob : ModSystem
 
 	static void WaitRoomTick(Player p, Player m)
 	{
-		if (RecedingNav.Active) RecedingNav.Stop();
 		if (_phFrames % 30 != 0) return;
 		int need = _count - _given;
 		int room = RoomFor(m, _type, out int free, out int ms);
 		_lastRoom = room; _lastFree = free;
 		if (room >= need)
 		{
+			if (OtherTaskBusy())
+			{
+				if (!_waitBusyLogged)
+				{
+					_waitBusyLogged = true;
+					DiagLog.Write($"[trade] {m.name} 已腾出地方(还能放 {room} 个,要 {need}),但我正在执行其他寻路/存箱/买卖任务,暂缓恢复给东西");
+				}
+				return;
+			}
+			_waitBusyLogged = false;
 			DiagLog.Write($"[trade] {m.name} 腾出地方了(还能放 {room} 个,要 {need}),接着给(等了 {_phFrames / 60} 秒)");
 			Go(_roomResume);
 			return;
 		}
+		_waitBusyLogged = false;
 		int slots = (need - room + ms - 1) / ms;
 		if (_phFrames > WaitRoomFrames)
 		{
@@ -705,7 +744,8 @@ public class GiveJob : ModSystem
 	static void Finish(string outcome, string reason, bool noCountCheck = false)
 	{
 		_staleWarned = false;
-		if (RecedingNav.Active) RecedingNav.Stop();
+		_waitBusyLogged = false;
+		StopOwnNav();
 		if (SettleAt.IsRunning) SettleAt.Stop();
 		// 【报失败前核一次数量】(11-28 修 11-27 克 bug 5"接口报错但其实给到了"):东西已经扔出去(_given>0),
 		// 或者身上少了、队友身上多了,就按给成了/给了一部分报,把原来的失败原因附在后面。
@@ -749,7 +789,7 @@ public class GiveJob : ModSystem
 	{
 		if (RecedingNav.Active) return true;
 		if (++_navTries > MaxNavTries) return false;
-		RecedingNav.Start(col, row);
+		StartOwnNav(col, row);
 		return true;
 	}
 
@@ -771,8 +811,8 @@ public class GiveJob : ModSystem
 		++_frames;
 		if (_frames > MaxFrames && _ph != Ph.Drop && _ph != Ph.Confirm && _ph != Ph.WaitRoom || _frames > MaxFrames * 2) { Finish("failed", $"{_frames / 60} 秒没交易成({_ph},队友:{(_mateState.Length > 0 ? _mateState : "没回话")})"); return; }
 		_phFrames++;
-		// 飞行坐骑:骑着悬停站不稳,先下来(PauseBroom 已经关了模式,不会再骑上去)
-		OffBroom(p);
+		// 飞行坐骑:骑着悬停站不稳,先下来(PauseBroom 已经关了模式,不会再骑上去);等队友腾格期间不干扰玩家骑乘飞行去存箱/卖东西
+		if (_ph != Ph.WaitRoom) OffBroom(p);
 		// 【还没扔队友就说收到了】(11-28,鱼日志 376704~382259:鱼给克终极棱镜,主播先手动扔给了克,克那边回 got 收工,
 		// 鱼还站着等克到交易位,90 秒后报"队友没到")。东西已经到它手上了(不是我扔的),这单不用再给
 		if (_mateState.StartsWith("got") && _given == 0 && !_dropped)
@@ -809,7 +849,7 @@ public class GiveJob : ModSystem
 		{
 			_humanMate = true;
 			_busyWhy = "它没回话,多半是真人玩家(不会自己走过来),我走到它身边扔";
-			if (RecedingNav.Active) RecedingNav.Stop();
+			StopOwnNav();
 			int far = Tiles(p, m);
 			string tp = "";
 			if (far > TpFarCells && !_tpTried)
@@ -874,7 +914,7 @@ public class GiveJob : ModSystem
 				// 先等它的位置更新 StaleWaitFrames;一直不更新就不扔,报失败,东西留在身上
 				if (TeamStatus.PosStale(m.whoAmI))
 				{
-					if (RecedingNav.Active) RecedingNav.Stop();
+					StopOwnNav();
 					if (!_staleWarned) { _staleWarned = true; _staleFrame = _phFrames; DiagLog.Write($"[trade] {m.name} 的位置 {StaleText(m)} 没同步过来,先不跟不扔,等它位置更新"); }
 					if (_phFrames - _staleFrame > StaleWaitFrames)
 						Finish("failed", $"{m.name} 的位置 {StaleText(m)} 没同步过来(我看到它在 ({Col(m)},{Feet(m)}),可能是旧的),不知道它现在在哪,{_itemName} 没扔,还在我身上;让它走近点或用 /team 看它在哪再给");
@@ -907,11 +947,11 @@ public class GiveJob : ModSystem
 					{
 						if (++_navTries > MaxNavTries * (wanted ? 9 : 3)) { Finish("failed", $"{BusyText},走不到它身边({RecedingNav.LastStop} {RecedingNav.LastDetail})"); return; }
 						_dropX = tx; _dropY = ty; _navFrame = _phFrames;
-						RecedingNav.Start(tx, ty);
+						StartOwnNav(tx, ty);
 					}
 					return;
 				}
-				if (RecedingNav.Active) RecedingNav.Stop();
+				StopOwnNav();
 				// 12-02 bug 4:扔之前再看一眼它放不放得下(真人窗口也一样),放不下就先不扔,等它腾格子,腾够了回来接着扔
 				if (!RoomOk(m, Ph.Drop)) return;
 				var at = ThrowAt(p, m);
@@ -950,11 +990,11 @@ public class GiveJob : ModSystem
 						if (!RecedingNav.Active)
 						{
 							if (++_navTries > MaxNavTries) { DigFail(-1, -1, $"走不到要挖空腔的地方 ({mx},{_digY}):{RecedingNav.LastStop} {RecedingNav.LastDetail}"); return; }
-							RecedingNav.Start(mx, _digY);
+							StartOwnNav(mx, _digY);
 						}
 						return;
 					}
-					if (RecedingNav.Active) RecedingNav.Stop();
+					StopOwnNav();
 					_dug = true;
 					SiteWork.ClearTries();
 				}
@@ -988,7 +1028,7 @@ public class GiveJob : ModSystem
 			}
 
 			case Ph.Walk:
-				if (!Arrive(p, _col, _row, ref _navTries, ref _settles, out string wf)) { if (wf != null) Finish("failed", wf); return; }
+				if (!Arrive(p, _col, _row, ref _navTries, ref _settles, ref _ownsNav, ref _ownNavGoal, out string wf)) { if (wf != null) Finish("failed", wf); return; }
 				Go(Ph.WaitMate);
 				return;
 
@@ -1429,6 +1469,7 @@ public class GiveJob : ModSystem
 		// 11-28:捡到几个按全背包数(收藏的也算):自己有一叠收藏的同种东西时,捡起来会叠进那一叠,不算收藏格就永远数不出"捡到了"
 		_rStart = Have(Main.LocalPlayer, type, true); _rFrames = 0; _rNavFrame = 0; _rReadySent = false; _rBag = bagFirst;
 		_rBestFar = float.MaxValue; _rFarFrames = 0; _rSettles = 0;
+		_rOwnsNav = false; _rOwnNavGoal = default;
 		if (bagFirst) DiagLog.Write($"[trade] 背包满了,先存虚空袋再去收 {item}");
 		RecvOutcome = "running"; RecvReason = "";
 		PauseBroom();
@@ -1449,7 +1490,7 @@ public class GiveJob : ModSystem
 
 	static void RecvFinish(string outcome, string reason)
 	{
-		if (RecedingNav.Active) RecedingNav.Stop();
+		StopNav(ref _rOwnsNav, ref _rOwnNavGoal);
 		// 11-28:站位用的 SettleAt 一起停(以前留着接着跑,下一单来时 Busy 报"在忙(settle)"拒收)
 		if (SettleAt.IsRunning) SettleAt.Stop();
 		RecvOutcome = outcome; RecvReason = reason;
@@ -1493,7 +1534,7 @@ public class GiveJob : ModSystem
 		}
 		// 飞行坐骑悬停站不稳,先下来(11-27 鱼骑着 UFO 收星云碎片,SettleAt 5 分钟一直超时重来)
 		OffBroom(p);
-		if (!_rReadySent && !Arrive(p, _rCol, _rRow, ref _rNavFrame, ref _rSettles, out string rf))
+		if (!_rReadySent && !Arrive(p, _rCol, _rRow, ref _rNavFrame, ref _rSettles, ref _rOwnsNav, ref _rOwnNavGoal, out string rf))
 		{
 			if (rf != null) { Send(Ack, _rFrom, pk => { pk.Write(_rId); pk.Write("busy:走不到交易位置"); pk.Write(0); }); RecvFinish("failed", rf); }
 			return;
