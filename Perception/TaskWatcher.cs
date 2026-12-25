@@ -115,6 +115,9 @@ namespace AiTerra
 		static readonly Dictionary<int, BossOutcome.Track> _track = new();
 		static readonly List<BossOutcome.Gone> _fight = new();
 		static long _fightStartMs;
+		// 联机下发 boss_fight_end 前给 200ms 宽限,等队友在 Boss 消失帧补发的终场包 208 经服务器转发到达
+		static long _fightSyncWaitUntil;
+		const int FightEndSyncWaitMs = 200;
 		static readonly HashSet<int> _town = new();
 		static int _freeSlots = -1;
 		static Dictionary<int, int> _counts;
@@ -129,6 +132,7 @@ namespace AiTerra
 		{
 			_init = false;
 			_bosses.Clear(); _town.Clear(); _gained.Clear(); _fight.Clear(); _track.Clear(); BossOutcome.ResetDowned();
+			_fightStartMs = 0; _fightSyncWaitUntil = 0;
 			_counts = null; _freeSlots = -1; _dead = false; _duskWarned = false; _hpLow = false;
 		}
 
@@ -252,6 +256,7 @@ namespace AiTerra
 			}
 			long scanMs = EventBus.NowMs();
 			if (cur.Count > 0 || _bosses.Count > 0 || _fight.Count > 0) BossOutcome.ScanDowned(scanMs);
+			if (cur.Count > 0) _fightSyncWaitUntil = 0;
 			foreach (var kv in cur)
 			{
 				// 进世界时已经在场的(Init 里记进了 _bosses)也要有一份证据跟踪
@@ -295,8 +300,14 @@ namespace AiTerra
 			// 最后一只也没了、每只的 boss_gone 都发了:这一场打完了,发一条总结(给 agent 一个不用自己拼的"打完了/跑了")
 			if (_bosses.Count == 0 && _fight.Count > 0 && _fight.TrueForAll(g => g.Emitted))
 			{
+				if (Main.netMode == NetmodeID.MultiplayerClient)
+				{
+					if (_fightSyncWaitUntil == 0) { _fightSyncWaitUntil = scanMs + FightEndSyncWaitMs; return; }
+					if (scanMs < _fightSyncWaitUntil) return;
+				}
 				EventBus.Emit("boss_fight_end", BossOutcome.FightEndJson(_fight, _fightStartMs, p, Col(p), FeetRow(p)));
-				_fight.Clear(); _fightStartMs = 0;
+				DiagLog.Write("[boss] fight_end: " + DamageMeter.FightSummaryLog());
+				_fight.Clear(); _fightStartMs = 0; _fightSyncWaitUntil = 0;
 			}
 		}
 

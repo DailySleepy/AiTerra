@@ -217,7 +217,7 @@
 | `POST /quick_heal` | `force` | 手动喝治疗药 |
 | `POST /nurse_retreat` | `on`、`boss_auto`、`hp_pct`=50、`return_pct`=75、`go` | 残血回城找护士治疗再传回。`/nurse_retreat_status`、`/nurse_retreat_stop` |
 | `POST /auto_consume` | `on`、`drink_buffs`(true/false/auto) | 自动用消耗品 / 喝增益药开关 |
-| `POST /damage_meter` | `on`、`expanded` | 伤害统计开关,回这一场的数据 |
+| `POST /damage_meter` | `on`、`expanded`、`view`(damage/heal/tank)、`window`(all/30s) | 伤害统计开关与视图切换，不传参数只读查询，回本场每人伤害/占比 `pct`/DPS/承伤/奶量/仇恨/死亡、近 30 秒与 `boss_hp` |
 | `POST /combat_tune` | 大量布尔 / 数值调参键 | 战斗走位调参,不带参数回当前值。一般不需要动 |
 | `POST /prime_bomb` | `on` | 机械骷髅王的炸弹不炸方块(默认开) |
 | `POST /rescue_npc` | `op`(list/go/stop)、`who` | 列出或去解救被困 NPC |

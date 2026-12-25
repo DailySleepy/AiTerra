@@ -101,7 +101,13 @@ namespace AiTerra
 			if (p == null || !p.active) return;
 			bool boss = AnyBoss();
 			if (boss && !_fight) { _rows.Clear(); _bossHp.Clear(); _start = Main.GameUpdateCount; DiagLog.Write("[meter] boss 出现,伤害统计清零"); }
-			if (!boss && _fight) { _end = Main.GameUpdateCount; Snapshot(_end); }
+			if (!boss && _fight)
+			{
+				_end = Main.GameUpdateCount;
+				Snapshot(_end);
+				// 终场立即补发一次最终统计,避免最后 ≤0.5 秒(30 帧同步间隔内)的斩杀伤害没同步给队友
+				if (Main.netMode == NetmodeID.MultiplayerClient) Send(p);
+			}
 			_fight = boss;
 			if (!boss) return;
 			TrackBossHp();
@@ -283,15 +289,73 @@ namespace AiTerra
 			return false;
 		}
 
+		static int Pct(long val, long total) => total > 0 ? (int)System.Math.Round(val * 100.0 / total) : 0;
+
+		static long TotalBossLost()
+		{
+			long sum = 0;
+			foreach (var b in _bossHp.Values) sum += System.Math.Max(0, b.LifeMax - b.Life);
+			return sum;
+		}
+
+		static List<Row> SummaryRows(out float secs)
+		{
+			uint now = _fight ? Main.GameUpdateCount : _end;
+			if (now < _start) now = _start;
+			secs = System.Math.Max(1f, (now - _start) / 60f);
+			if (_rows.Count == 0) return null;
+			var list = _rows
+				.Where(kv => Main.player[kv.Key]?.active == true || kv.Key == Main.myPlayer || kv.Value.Dealt > 0 || kv.Value.Heal > 0 || kv.Value.Deaths > 0)
+				.OrderByDescending(kv => kv.Value.Dealt)
+				.Select(kv => kv.Value)
+				.ToList();
+			return list.Count > 0 ? list : null;
+		}
+
+		// 供 boss_fight_end 事件附带的轻量战后伤害摘要(只含复盘核心指标,不含 last30 和长 note)。无记录时返回 null
+		public static string FightSummaryJson()
+		{
+			var list = SummaryRows(out float secs);
+			if (list == null) return null;
+			long totalDealt = list.Sum(r => r.Dealt);
+			long bossLost = TotalBossLost();
+			var players = list.Select(r =>
+				"{\"name\":\"" + HttpServerSystem.JsonEscPublic(r.Name)
+				+ "\",\"dealt\":" + r.Dealt
+				+ ",\"pct\":" + Pct(r.Dealt, totalDealt)
+				+ ",\"dps\":" + (int)(r.Dealt / secs)
+				+ ",\"taken\":" + r.Taken
+				+ ",\"heal\":" + r.Heal
+				+ ",\"deaths\":" + r.Deaths + "}");
+			return "{\"seconds\":" + (int)secs
+				+ ",\"total_dealt\":" + totalDealt
+				+ ",\"boss_lost\":" + bossLost
+				+ ",\"players\":[" + string.Join(",", players) + "]}";
+		}
+
+		// 供 DiagLog(jump_trace.log)落盘的战后单行伤害核对摘要
+		public static string FightSummaryLog()
+		{
+			var list = SummaryRows(out float secs);
+			if (list == null) return "damage=none";
+			long totalDealt = list.Sum(r => r.Dealt);
+			long bossLost = TotalBossLost();
+			var parts = list.Select(r => $"{r.Name}={r.Dealt}({Pct(r.Dealt, totalDealt)}%,{(int)(r.Dealt / secs)}/s,承{r.Taken},奶{r.Heal},死{r.Deaths})");
+			return $"{(int)secs}秒 total={totalDealt} boss_lost={bossLost} | {string.Join(" ", parts)}";
+		}
+
 		public static string Json()
 		{
 			uint now = _fight ? Main.GameUpdateCount : _end;
+			if (now < _start) now = _start;
 			float secs = System.Math.Max(1f, (now - _start) / 60f);
+			long totalDealt = _rows.Values.Sum(r => r.Dealt);
+			long bossLost = TotalBossLost();
 			var rows = _rows.OrderByDescending(kv => kv.Value.Dealt).Select(kv =>
 			{
 				var r = kv.Value;
 				var w = Span(r, true, now, out float ws);
-				return "{\"name\":\"" + HttpServerSystem.JsonEscPublic(r.Name) + "\",\"dealt\":" + r.Dealt + ",\"dps\":" + (int)(r.Dealt / secs)
+				return "{\"name\":\"" + HttpServerSystem.JsonEscPublic(r.Name) + "\",\"dealt\":" + r.Dealt + ",\"pct\":" + Pct(r.Dealt, totalDealt) + ",\"dps\":" + (int)(r.Dealt / secs)
 					+ ",\"minion_dealt\":" + r.Minion
 					+ ",\"taken\":" + r.Taken + ",\"dtps\":" + (int)(r.Taken / secs) + ",\"aggro_seconds\":" + (r.AggroTicks / 60) + ",\"deaths\":" + r.Deaths
 					+ ",\"heal\":" + r.Heal + ",\"hps\":" + (int)(r.Heal / secs) + ",\"heal_to_others\":" + r.HealOthers + ",\"overheal\":" + r.Overheal
@@ -303,7 +367,7 @@ namespace AiTerra
 				+ ",\"life_max\":" + b.LifeMax + ",\"lost\":" + System.Math.Max(0, b.LifeMax - b.Life) + ",\"present\":" + (b.Gone ? "false" : "true") + "}");
 			return "{\"ok\":true,\"on\":" + (Enabled ? "true" : "false") + ",\"expanded\":" + (Expanded ? "true" : "false")
 				+ ",\"view\":\"" + ViewKeys[View] + "\",\"window\":\"" + (Last30 ? "30s" : "all") + "\",\"fight\":" + (_fight ? "true" : "false")
-				+ ",\"seconds\":" + (int)secs + ",\"rows\":[" + string.Join(",", rows) + "]"
+				+ ",\"seconds\":" + (int)secs + ",\"total_dealt\":" + totalDealt + ",\"boss_lost\":" + bossLost + ",\"rows\":[" + string.Join(",", rows) + "]"
 				+ ",\"boss_hp\":[" + string.Join(",", bossHp) + "]"
 				+ ",\"note\":\"dealt=打 boss 本体和部件(克眼本体、史王本体、骷髅王的手、世吞的节、石巨人的头和拳头)的伤害,minion_dealt=同一场打小怪(仆从、小史莱姆)的,不算进 dealt;"
 				+ "boss_hp 是 boss 自己实际掉的血(lost),所有人的 dealt 加起来应该和 lost 差不多;heal=有效治疗(喝药、吸血、心、治疗弹奶队友,不含溢出和护士、自然回血),"

@@ -1199,7 +1199,10 @@ function fmtEvent(e, inside = null) {
     case 'boss_defeated': return `${t} 【boss 打死了】${d.text || d.name}`;
     // 夜间 boss 估计天亮前打不完
     case 'boss_dawn_risk': return `${t} 【${d.final ? '天亮前最后提醒' : '天亮前可能打不完'}】${d.message}。${d.advice}`;
-    case 'boss_fight_end': return `${t} 【这场 boss 战结束】${d.result === 'killed' ? '全部打死' : d.result === 'fled' ? 'boss 跑了/脱战，没打死' : '打死了一部分'}（${(d.bosses || []).map((b) => `${b.name}${b.killed ? '✓' : '✗'}`).join('、')}，打了 ${d.duration_s} 秒${d.me_dead ? '，你现在是死的' : ''}）。${d.result === 'fled' ? '' : '等 boss_loot_dropped 去捡袋子。'}`;
+    case 'boss_fight_end': {
+      const dmgLine = fmtBossDamage(d.damage);
+      return `${t} 【这场 boss 战结束】${d.result === 'killed' ? '全部打死' : d.result === 'fled' ? 'boss 跑了/脱战，没打死' : '打死了一部分'}（${(d.bosses || []).map((b) => `${b.name}${b.killed ? '✓' : '✗'}`).join('、')}，打了 ${d.duration_s} 秒${d.me_dead ? '，你现在是死的' : ''}）。${d.result === 'fled' ? '' : '等 boss_loot_dropped 去捡袋子。'}${dmgLine ? `\n  ${dmgLine}` : ''}`;
+    }
     case 'supply_arrived': return `${t} 队友送的东西到了：${d.reason}${d.asked ? `（之前要的：${d.asked}）` : ''}，可以重做刚才缺料的事了`;
     case 'teammate_needs': return `${t} 队友「${d.from}」缺 ${(d.needs || []).map((x) => `${x.name}x${x.count}`).join('、')}，没自动送（${d.reason}）；你能给的：${(d.can_give || []).map((x) => `${x.name}x${x.count}`).join('、') || '无'}。要给就 tb_call path=/give`;
     case 'auto_supply': return `${t} 队友「${d.from}」缺东西，已经自动去送 ${(d.can_give || []).map((x) => `${x.name}x${x.count}`).join('、')}`;
@@ -1760,6 +1763,69 @@ function compactHunt(r) {
   const p = pruneZero(o) || {};
   return `${JSON.stringify(p).slice(0, 3000)}
 （零值字段、寻路失败明细、禁挖半径、刷怪框数字略了，要原样回包 tb_call path=/hunt full=true）`;
+}
+
+function fmtBossDamage(dmg) {
+  if (!dmg || typeof dmg !== 'object') return '';
+  const players = Array.isArray(dmg.players) ? dmg.players : [];
+  if (!players.length) return '';
+  const total = Number(dmg.total_dealt ?? players.reduce((s, p) => s + (Number(p.dealt) || 0), 0));
+  const bossLost = Number(dmg.boss_lost) || 0;
+  const pctOf = (p) => (typeof p.pct === 'number' ? p.pct : (total > 0 ? Math.round(((Number(p.dealt) || 0) * 100) / total) : 0));
+  const gap = bossLost > 0 && total < bossLost * 0.85 && (bossLost - total) >= 200
+    ? `；Boss 共掉血 ${bossLost}，其余 ${bossLost - total} 来自未统计来源`
+    : '';
+  if (players.length === 1) {
+    const p = players[0];
+    const dealt = Number(p.dealt) || 0;
+    const taken = Number(p.taken) || 0;
+    const deaths = Number(p.deaths) || 0;
+    if (!dealt && !taken && !deaths) return '';
+    return `本场输出 ${dealt}（${Number(p.dps) || 0}/秒）${taken ? `，承伤 ${taken}` : ''}${deaths ? `，死 ${deaths} 次` : ''}${gap}（详情 tb_call path=/damage_meter）`;
+  }
+  const parts = players.map((p) => {
+    const dealt = Number(p.dealt) || 0;
+    const dps = Number(p.dps) || 0;
+    const deaths = Number(p.deaths) || 0;
+    return `${p.name || '?'} ${dealt}（${pctOf(p)}%，${dps}/秒${deaths ? `，死${deaths}` : ''}）`;
+  });
+  return `输出占比：${parts.join('、')}${gap}（抗伤/奶量/仇恨见 tb_call path=/damage_meter）`;
+}
+
+function compactDamageMeter(r) {
+  if (!r || r.ok === false) return JSON.stringify(r);
+  const rows = Array.isArray(r.rows) ? r.rows : [];
+  const total = Number(r.total_dealt ?? rows.reduce((s, x) => s + (Number(x.dealt) || 0), 0));
+  const head = `伤害统计（${r.fight ? '战斗中' : '已结束'}，${r.seconds ?? 0} 秒，总输出 ${total}）`;
+  if (!rows.length) return `${head}\n（本场还没有 Boss 伤害记录）`;
+  const pctOf = (x) => (typeof x.pct === 'number' ? x.pct : (total > 0 ? Math.round(((Number(x.dealt) || 0) * 100) / total) : 0));
+  const lines = [head];
+  for (const x of rows) {
+    const dealt = Number(x.dealt) || 0;
+    const dps = Number(x.dps) || 0;
+    const taken = Number(x.taken) || 0;
+    const heal = Number(x.heal) || 0;
+    const healOthers = Number(x.heal_to_others) || 0;
+    const aggro = Number(x.aggro_seconds) || 0;
+    const deaths = Number(x.deaths) || 0;
+    const minion = Number(x.minion_dealt) || 0;
+    const segs = [
+      `输出 ${dealt}（${pctOf(x)}%，${dps}/秒）`,
+      `承伤 ${taken}`,
+      `奶量 ${heal}${healOthers ? `（给队友 ${healOthers}）` : ''}`,
+      `仇恨 ${aggro} 秒`,
+      `死 ${deaths} 次`,
+    ];
+    if (minion > 0) segs.push(`小怪 ${minion}`);
+    lines.push(`- ${x.name || '?'}：${segs.join('｜')}`);
+  }
+  const bossHp = Array.isArray(r.boss_hp) ? r.boss_hp : [];
+  if (bossHp.length) {
+    const bh = bossHp.map((b) => `${b.name || `#${b.type}`} 掉 ${b.lost ?? 0}/${b.life_max ?? 0}${b.present ? '（在场）' : ''}`);
+    lines.push(`Boss 掉血：${bh.join('、')}`);
+  }
+  lines.push('（已略去近 30 秒明细与 HUD 说明，要原样回包加 full=true）');
+  return lines.join('\n');
 }
 
 function summarize(st) {
@@ -4042,11 +4108,11 @@ ${await whereNow()}`);
 
     tctx.tools.register(tool({
       name: 'tb_call',
-      description: '直接调用 AiTerra 的任意 HTTP 原语（高级）。path 以 / 开头，body 可选 JSON 对象。/hunt 的回包默认精简（寻路失败只给总数和按原因分类、去掉固定配置），要明细加 full=true。',
+      description: '直接调用 AiTerra 的任意 HTTP 原语（高级）。path 以 / 开头，body 可选 JSON 对象。/hunt 与 /damage_meter 的回包默认精简，要原样 JSON 加 full=true。',
       parameters: {
         path: { type: 'string', required: true },
         body: { type: 'string', description: 'JSON 字符串，可选' },
-        full: { type: 'boolean', description: '回包原样给，不精简。默认 /hunt 的 nav_fail_log 只给失败总数和按原因分类，明细要 full=true' },
+        full: { type: 'boolean', description: '回包原样给，不精简。默认 /hunt 略去零值与明细、/damage_meter 给可读复盘摘要，原样 JSON 要 full=true' },
       },
       timeoutMs: 60000,
       output: TEXT_OUT,
@@ -4082,10 +4148,11 @@ ${await whereNow()}`);
         else if (!track && payload && r && r.accepted === true) ev.claim = { t0: callT0, path: pathName, used: false };
         const fullOut = args.full === true || args.full === 'true';
         if (!fullOut && pathName === 'hunt' && r && typeof r === 'object') return TEXT(compactHunt(r));
+        if (!fullOut && pathName === 'damage_meter' && r && typeof r === 'object') return TEXT(compactDamageMeter(r));
         return TEXT(JSON.stringify(r).slice(0, 3000));
       },
     }));
   });
 }
 
-export { WAKE_ALWAYS, STEER_TYPES, RESUME_WAKE_MS, LOOP_RULES, REPEAT_GUARDED, fmtEvents, fmtEvent, isOtherMentionChat, isItemLinkOnlyChat, isPassiveChat };
+export { WAKE_ALWAYS, STEER_TYPES, RESUME_WAKE_MS, LOOP_RULES, REPEAT_GUARDED, fmtEvents, fmtEvent, fmtBossDamage, compactDamageMeter, isOtherMentionChat, isItemLinkOnlyChat, isPassiveChat };

@@ -91,7 +91,7 @@
 - 会持续一段时间的动作（`tb_nav`、`tb_mine_item`、`tb_chop`、`tb_stash`、盖房、钓鱼……）**优先传 `noWait=true`** 发出，再用 `tb_wait` 等它结束。不传 `noWait` 时工具最多阻塞 20~30 秒，没完就转到后台继续，结束时照样有事件。
 - **不要**用 shell 的 `sleep` / `Start-Sleep` 干等，也不要自己反复拉 `/state`、`/nav2/status` 轮询。
 - `tb_wait types=任务名`（例如 `types=arena_build`、`types=fish`）只在那个任务结束时返回，比 `types=task_done` 准。死亡、boss 出现/打完、血低、有人在游戏里说话会提前打断（DSH 下用户发来新消息也会马上打断）。一般 `seconds=60~90`（`types` 写了具体任务名时 DSH 下最多 300，Antigravity APP 下最多 150，未结束就再调一次接着等）。
-- **boss 战用 `tb_wait types=boss_end`**：一直等到打完或 boss 跑了才回（单次上限同上，未打完再调一次接着等），中途小事都折进摘要。
+- **boss 战用 `tb_wait types=boss_end`**：一直等到打完或 boss 跑了才回（单次上限同上，未打完再调一次接着等），中途小事都折进摘要；结束时的 `boss_fight_end` 会自动带本场输出占比，要查抗伤、奶量、仇恨或近 30 秒明细用 `tb_call path=/damage_meter`（加 `full=true` 看原样 JSON）。
 - 每个 `tb_*` 结果末尾的「期间事件」是这段时间游戏里发生的事，**先看它再决定下一步**；背包空几格看结果末尾的「背包空 N 格」（`tb_observe` 也有），别自己数 `/state` 的 items。
 - 回包默认是短版。要全量加 `full=true`（`tb_wait`、`tb_grid`、`tb_observe`、`tb_loadout`、`tb_call` 都认）。
 - 只读/等待类工具（`tb_wait`、`tb_grid`、`tb_observe`……）连着调 3 次后第 4 次会被拒：不要草率结束回合，先穿插一个实质观察/动作（如 `tb_grid` / 移动 / 聊天）即可放行。

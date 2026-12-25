@@ -257,7 +257,10 @@ namespace AiTerra
 			}
 			sb.Append("],\"duration_s\":").Append(startMs > 0 ? (EventBus.NowMs() - startMs) / 1000 : 0)
 			  .Append(",\"me_dead\":").Append(p.dead ? "true" : "false")
-			  .Append(",\"pos\":[").Append(col).Append(',').Append(row).Append("]}");
+			  .Append(",\"pos\":[").Append(col).Append(',').Append(row).Append(']');
+			string dmg = DamageMeter.FightSummaryJson();
+			if (!string.IsNullOrEmpty(dmg)) sb.Append(",\"damage\":").Append(dmg);
+			sb.Append('}');
 			return sb.ToString();
 		}
 
