@@ -283,7 +283,7 @@ await test('tb_buy uses mode:interact first, switches to stand:true on failure, 
   }
 });
 
-// 7. tb_craft alias + rejects bad amount
+// 7. tb_craft alias + rejects bad amount + count schema & conflict guard
 await test('tb_craft accepts name/qty and rejects invalid amount', async () => {
   const bad = await call('tb_craft', { name: '工作台', qty: 0 });
   assert(bad.includes('参数错误') && !recorded.some((r) => r.path === '/craft'), `zero qty not rejected: ${bad}`);
@@ -291,6 +291,30 @@ await test('tb_craft accepts name/qty and rejects invalid amount', async () => {
   await call('tb_craft', { name: '工作台', qty: 2 });
   const req = recorded.find((r) => r.path === '/craft');
   assert(req && req.body.item_name === '工作台' && req.body.amount === 2, `bad craft body: ${JSON.stringify(req)}`);
+});
+
+await test('tb_craft schema exposes count, coerces count string, and rejects conflicting amount/count', async () => {
+  const { tools } = await client.listTools();
+  const craftTool = tools.find((t) => t.name === 'tb_craft');
+  assert(craftTool && craftTool.inputSchema && craftTool.inputSchema.properties && craftTool.inputSchema.properties.count,
+    `tb_craft inputSchema.properties missing count: ${JSON.stringify(craftTool && craftTool.inputSchema)}`);
+
+  recorded.length = 0;
+  await call('tb_craft', { item: '夜明锭', count: 25 });
+  const reqNum = recorded.find((r) => r.path === '/craft');
+  assert(reqNum && reqNum.body.item_name === '夜明锭' && reqNum.body.amount === 25,
+    `count=25 not forwarded as amount=25: ${JSON.stringify(reqNum)}`);
+
+  recorded.length = 0;
+  await call('tb_craft', { item: '夜明锭', count: '25' });
+  const reqStr = recorded.find((r) => r.path === '/craft');
+  assert(reqStr && reqStr.body.item_name === '夜明锭' && reqStr.body.amount === 25,
+    `count="25" not coerced to amount=25: ${JSON.stringify(reqStr)}`);
+
+  recorded.length = 0;
+  const conflict = await call('tb_craft', { item: '夜明锭', amount: 2, count: 5 });
+  assert(conflict.includes('冲突') && !recorded.some((r) => r.path === '/craft'),
+    `conflicting amount/count not rejected: ${conflict}`);
 });
 
 // 8. tb_catch_bait

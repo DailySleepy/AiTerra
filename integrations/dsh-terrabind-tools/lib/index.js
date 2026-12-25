@@ -3598,6 +3598,7 @@ ${await whereW()}`);
       parameters: {
         item: { oneOf: [{ type: 'string' }, { type: 'integer' }], description: '物品内部名、中文名或 ID（兼容 name）' },
         amount: { type: 'integer', description: '要几件（兼容 count/qty），默认 1' },
+        count: { type: 'integer', description: 'amount 的别名：要合成几件（1~999），与 amount 传其一即可' },
         source: { type: 'string', description: '可选：auto（默认，先原版，不行且在魔法制作单元旁/有便携制作核心则自动用仓库材料合）/ vanilla / magic_storage' },
         to_storage: { type: 'boolean', description: '可选：通过魔法存储合成时 true=产物直接存回核心，默认 false 放进背包' },
       },
@@ -3607,6 +3608,18 @@ ${await whereW()}`);
         const item = pickArg(args, ['item', 'name', 'item_name', 'id']);
         if (item == null || String(item).trim() === '') {
           return TEXT('tb_craft 缺少物品名 item（或 name）。用法：tb_craft(item="铁砧", amount=1)');
+        }
+        const rawAmount = pickArg(args, ['amount']);
+        const rawCount = pickArg(args, ['count']);
+        if (rawAmount !== undefined && rawCount !== undefined) {
+          const nAmt = parseStrictInt(rawAmount);
+          const nCnt = parseStrictInt(rawCount);
+          if (nAmt == null || nAmt < 1 || nAmt > 999 || nCnt == null || nCnt < 1 || nCnt > 999) {
+            return TEXT(`tb_craft 参数错误：amount/count 必须为 1~999 的正整数，收到 amount=${JSON.stringify(rawAmount)}, count=${JSON.stringify(rawCount)}`);
+          }
+          if (nAmt !== nCnt) {
+            return TEXT(`tb_craft 参数冲突：同时传入了 amount=${nAmt} 与 count=${nCnt} 且值不相等，请只传其一`);
+          }
         }
         const rawAmt = pickArg(args, ['amount', 'count', 'qty']);
         let amount = 1;
