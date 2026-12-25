@@ -47,10 +47,10 @@ namespace AiTerra
 		public static string Names(IEnumerable<Player> ps) =>
 			string.Join("、", ps.Select(o => o.name + (IsHuman(o) ? "(真人)" : "")));
 
-		// 离 p 最近、cells 格内的爆炸兔;身上有「小动物友谊指南」(打不到小动物)时不算
+		// 离 p 最近、cells 格内的爆炸兔;非 FTW 或身上有「小动物友谊指南」(打不到小动物)时不算
 		public static NPC ExplosiveBunnyNear(Player p, float cells)
 		{
-			if (p == null || p.dontHurtCritters) return null;
+			if (!Main.getGoodWorld || p == null || p.dontHurtCritters) return null;
 			NPC best = null;
 			float bd = cells * 16f;
 			for (int i = 0; i < Main.maxNPCs; i++)

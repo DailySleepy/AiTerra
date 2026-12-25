@@ -489,17 +489,17 @@ namespace AiTerra
 			SuspendFor = ""; _autoResume = false; SuspendArmed = false;   // 暂停着的那座被这次开工顶替(12-06 鱼 #5)
 			// 12-01 鱼 bug 2:场地里要留的床/箱子/家具先数一遍,写进日志和回包 warn
 			_keptNote = KeptSummary(_b).note;
-			// 12-06 克 K16:开工时真人站在场地里就提醒站出去;FTW 世界没带小动物友谊指南的提醒一句(挥镐会打死爆炸兔)
+			// 12-06 克 K16:FTW 世界且没带小动物友谊指南时(挥镐会打死爆炸兔),开工提醒真人站出去
 			_bunnyHold = 0; _bunnyEvent = false; _safetyNote = "";
-			var humansIn = BlastSafety.OthersInRect(_b.Left, _b.Top, _b.Right, _b.Bottom, 2).Where(BlastSafety.IsHuman).ToList();
-			if (humansIn.Count > 0)
-			{
-				BlastSafety.Warn("arena-inside", $"{string.Join("、", humansIn.Select(o => o.name))},我要开工建{Name(_b)}(x {_b.Left}~{_b.Right}, y {_b.Top}~{_b.Bottom}),你站在施工范围里,清地形会挖方块、FTW 爆炸兔被打死会炸到人,先站到场地外面吧", HumanWarnMs);
-				string hw = $"{BlastSafety.Names(humansIn)} 站在场地范围里,已在游戏聊天里提醒站出去(清地形挥镐打死爆炸兔会炸到人)";
-				warn = warn.Length > 0 ? warn + ";" + hw : hw;
-			}
 			if (Main.getGoodWorld && !p.dontHurtCritters)
 			{
+				var humansIn = BlastSafety.OthersInRect(_b.Left, _b.Top, _b.Right, _b.Bottom, 2).Where(BlastSafety.IsHuman).ToList();
+				if (humansIn.Count > 0)
+				{
+					BlastSafety.Warn("arena-inside", $"{string.Join("、", humansIn.Select(o => o.name))},我要开工建{Name(_b)}(x {_b.Left}~{_b.Right}, y {_b.Top}~{_b.Bottom}),你站在施工范围里,清地形会挖方块、FTW 爆炸兔被打死会炸到人,先站到场地外面吧", HumanWarnMs);
+					string hw = $"{BlastSafety.Names(humansIn)} 站在场地范围里,已在游戏聊天里提醒站出去(清地形挥镐打死爆炸兔会炸到人)";
+					warn = warn.Length > 0 ? warn + ";" + hw : hw;
+				}
 				string bw = "FTW 世界:挥镐会打死爆炸兔(炸所有人,400 血上下),施工时旁边 7 格有爆炸兔会停手等它走开;背包里放「小动物友谊指南」(动物学家卖)就打不到小动物";
 				warn = warn.Length > 0 ? warn + ";" + bw : bw;
 			}
@@ -1323,6 +1323,11 @@ namespace AiTerra
 
 		static bool SafetyHold(Player p)
 		{
+			if (!Main.getGoodWorld || p.dontHurtCritters)
+			{
+				if (_bunnyHold > 0) { _bunnyHold = 0; _bunnyEvent = false; _safetyNote = ""; }
+				return false;
+			}
 			if (_b != null && Main.GameUpdateCount % 60 == 0)
 			{
 				var inside = BlastSafety.OthersInRect(_b.Left, _b.Top, _b.Right, _b.Bottom, 2).Where(BlastSafety.IsHuman).ToList();
