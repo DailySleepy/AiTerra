@@ -350,6 +350,7 @@ namespace AiTerra
 				return;
 			}
 			string name = it.Name;
+			int type = it.type;
 			int before = it.stack;
 			if (TryOpen == null) { Finish("failed", "原版 ItemSlot.TryOpenContainer 找不到"); return; }
 			TryOpen.Invoke(null, new object[] { it, p });
@@ -359,6 +360,8 @@ namespace AiTerra
 				Finish(_opened > 0 ? "done" : "failed", $"{name} 开不了(锁箱要钥匙?)");
 				return;
 			}
+			if (type > 0 && type < ItemID.Sets.BossBag.Length && ItemID.Sets.BossBag[type])
+				BossLoot.NoteOpened(type);
 			_opened++;
 			_names[name] = _names.GetValueOrDefault(name) + 1;
 			_gotUntil = Main.GameUpdateCount + GotWindowTicks; _gotReported = false;

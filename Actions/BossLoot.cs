@@ -31,17 +31,56 @@ namespace AiTerra
 		static bool IsBag(Item it) => it != null && it.active && !it.IsAir && it.type > 0 && it.type < ItemID.Sets.BossBag.Length && ItemID.Sets.BossBag[it.type];
 
 		// 11-21:报过的袋子(按 Main.item 下标)。lost 非空 = 本机看不到了
+		const string MpInstancedRule = "联机宝藏袋每人独立生成(DropItemInstanced),队友看不见也绝不可能捡走你的宝藏袋(除非你自己捡起后再丢出)";
+		const uint RecentOpenedTicks = 60 * 60;
 		class Known
 		{
-			public int type, tx, ty, held;
+			public int type, tx, ty, held, ms = -1;
 			public string name = "", lost = "";
 			public uint first, lastSeen, lostAt;
 			public bool warned;
 			public HashSet<int> near = new();
 		}
 		static readonly Dictionary<int, Known> _known = new();
+		static readonly Dictionary<int, uint> _recentOpened = new();
 
 		static bool Mp => Main.netMode == NetmodeID.MultiplayerClient;
+
+		// 供 OpenBags 在成功开启/消耗宝藏袋时调用:清除同类型追踪/消失记录,并记下时间戳防止 30 帧扫描误报 gone
+		public static void NoteOpened(int itemType)
+		{
+			if (itemType <= 0) return;
+			_recentOpened[itemType] = Main.GameUpdateCount;
+			var remove = _known.Where(kv => kv.Value.type == itemType).Select(kv => kv.Key).ToList();
+			if (remove.Count == 0) return;
+			foreach (int who in remove) _known.Remove(who);
+			DiagLog.Write($"[bossloot] {Lang.GetItemNameValue(itemType)} 已由本机开启,清除 {remove.Count} 条追踪/消失记录");
+		}
+
+		static bool RecentlyOpened(int type, uint sinceTick) =>
+			_recentOpened.TryGetValue(type, out uint at) && at >= sinceTick && Main.GameUpdateCount - at < RecentOpenedTicks;
+
+		// 轻量只读查询 MagicStorage 非阻塞缓存(绝不在主线程发包阻塞)
+		static int MsCachedCount(int type)
+		{
+			if (!MagicStorageCompat.Loaded || type <= 0) return -1;
+			var snap = MagicStorageNet.CachedSnapshot;
+			if (snap?.Hearts == null) return -1;
+			return MagicStorageOps.CountStored(type, snap);
+		}
+
+		static int MsCachedTotalBags()
+		{
+			if (!MagicStorageCompat.Loaded) return 0;
+			var snap = MagicStorageNet.CachedSnapshot;
+			if (snap?.Hearts == null) return 0;
+			int sum = 0;
+			foreach (var h in snap.Hearts)
+				foreach (var it in h.Items)
+					if (it.Type > 0 && it.Type < ItemID.Sets.BossBag.Length && ItemID.Sets.BossBag[it.Type])
+						sum += it.Stack;
+			return sum;
+		}
 
 		// 身上这种袋子有几个:背包 0~57、虚空袋、宠物存钱罐
 		static int Held(Player p, int type)
@@ -89,6 +128,7 @@ namespace AiTerra
 			}
 			k.tx = tx; k.ty = ty; k.lastSeen = Main.GameUpdateCount;
 			k.held = Held(p, it.type);
+			k.ms = MsCachedCount(it.type);
 			foreach (var n in Near(it)) if (Worth(n)) k.near.Add(n.type);
 			int age = (int)((Main.GameUpdateCount - k.first) / 60);
 			if (Mp && !k.warned && age >= WarnAfterSec)
@@ -100,7 +140,7 @@ namespace AiTerra
 			}
 		}
 
-		// 记着的袋子看不到了:分清捡了 / 那一格被换成别的 / 不明原因没了
+		// 记着的袋子看不到了:分清刚由本机开启 / 捡进背包虚空袋宠物或魔法存储 / 槽位被占用 / 槽位失效
 		static void CheckKnown(Player p)
 		{
 			var drop = new List<int>();
@@ -113,12 +153,16 @@ namespace AiTerra
 				}
 				var cur = Main.item[who];
 				if (IsBag(cur) && cur.type == k.type) continue;
+				if (RecentlyOpened(k.type, k.first)) { DiagLog.Write($"[bossloot] {k.name} 刚由本机开启,不记消失"); drop.Add(who); continue; }
 				int held = Held(p, k.type);
 				if (held > k.held) { DiagLog.Write($"[bossloot] {k.name} 捡到了(身上 {k.held}→{held},背包/虚空袋/宠物)"); drop.Add(who); continue; }
+				int msNow = MsCachedCount(k.type);
+				if (k.ms >= 0 && msNow > k.ms) { DiagLog.Write($"[bossloot] {k.name} 已存入魔法存储(缓存 {k.ms}→{msNow}),不记消失"); drop.Add(who); continue; }
 				int ageMin = (int)((Main.GameUpdateCount - k.first) / 3600);
 				k.lost = cur != null && cur.active && !cur.IsAir
-					? $"slot_reused: 本机那一格被换成了 {cur.Name}(掉了 {ageMin} 分钟;联机宝藏袋服务器只锁这一格 15 分钟,过了就会被新掉的东西占掉),袋子真没了"
-					: $"gone: 本机看不到了,也不是我捡的(掉了 {ageMin} 分钟{(Mp ? ";联机袋子只有本机一份,最长 15 分钟,人走远/传送后也可能没(11-25 实测 7 分钟)" : "")})";
+					? $"slot_reused: 本机槽位被换成了 {cur.Name}(存在 {ageMin} 分钟;超过 400 物品上限挤占或 15 分钟格位锁定过期)。{MpInstancedRule}"
+					: $"gone: 本机槽位已失效(存在 {ageMin} 分钟;可能因远离/传送清槽、400 物品上限挤刷、击杀时未造成伤害/未在线未下发、或已自动进包并被开掉/存入存储)。{MpInstancedRule}";
+				if (msNow > 0) k.lost += $"。提示:魔法存储缓存中现有 {msNow} 个同类宝藏袋";
 				k.lostAt = Main.GameUpdateCount;
 				int dist = (int)(Vector2.Distance(p.Center, new Vector2(k.tx * 16f + 8f, k.ty * 16f + 8f)) / 16f);
 				DiagLog.Write($"[bossloot] {k.name} 最后在 ({k.tx},{k.ty}) 不见了:{k.lost}");
@@ -132,7 +176,7 @@ namespace AiTerra
 					_known.Remove(who);
 		}
 
-		public override void OnWorldUnload() { _round = null; _seen.Clear(); _fullSeen.Clear(); _roomTries.Clear(); _known.Clear(); _leftover = null; _bossGoneAt = 0; }
+		public override void OnWorldUnload() { _round = null; _seen.Clear(); _fullSeen.Clear(); _roomTries.Clear(); _known.Clear(); _recentOpened.Clear(); _leftover = null; _bossGoneAt = 0; }
 
 		// 【背包满了捡不起宝藏袋:报出来 + 腾一格】(11-18 联机第四天:史莱姆皇后的袋子掉在地上,克背包满了捡不起来,
 		// 只有一条 boss_loot_dropped,没人提醒也没腾格子,主播看见了说"你装备满了,袋子没捡",回家存了杂物才捡回来)。
@@ -298,8 +342,10 @@ namespace AiTerra
 			}
 			if (slots.Count == 0) return false;
 			HeldJson(p, out int inVoid, out int inPet, out _);
-			string extra = (inVoid > 0 ? $";虚空袋里还有 {inVoid} 个(/void_bag withdraw 取出来)" : "") + (inPet > 0 ? $";宠物里还有 {inPet} 个(/pet_bank withdraw 取出来)" : "");
-			json = "{\"ok\":true,\"already_held\":true,\"bags\":[" + string.Join(",", slots) + "],\"void_bag\":" + inVoid + ",\"pet\":" + inPet
+			int msBags = MsCachedTotalBags();
+			string extra = (inVoid > 0 ? $";虚空袋里还有 {inVoid} 个(/void_bag withdraw 取出来)" : "") + (inPet > 0 ? $";宠物里还有 {inPet} 个(/pet_bank withdraw 取出来)" : "")
+				+ (msBags > 0 ? $";魔法存储缓存里还有 {msBags} 个" : "");
+			json = "{\"ok\":true,\"already_held\":true,\"bags\":[" + string.Join(",", slots) + "],\"void_bag\":" + inVoid + ",\"pet\":" + inPet + ",\"magic_storage\":" + msBags
 				+ ",\"next\":\"/open_bags\",\"detail\":\"" + HttpServerSystem.JsonEscPublic("地上没有宝藏袋,袋子已经在背包里:" + string.Join("、", names) + extra + "。下一步 POST /open_bags 开袋") + "\"}";
 			DiagLog.Write("[bossloot] go:袋子已经在背包里 " + string.Join("、", names));
 			return true;
@@ -476,30 +522,51 @@ namespace AiTerra
 			EventBus.Emit("boss_loot_full", "{\"left\":" + full + ",\"free_slots\":" + ThrowItems.FreeSlots() + ",\"why\":\"" + HttpServerSystem.JsonEscPublic(why)
 				+ "\",\"hint\":\"" + HttpServerSystem.JsonEscPublic("boss_loot 还剩 " + full + " 件装不下;/home_stash 回家存箱,或 /drop 扔掉没用的再 /boss_loot {\"op\":\"go\"}") + "\"}");
 
-		// 11-21 D4/G1:地上看不到袋子。先看身上(虚空袋/宠物里有就说去取),再看记着的:旁边那批还在就去捡那批,
-		// 袋子本身说清最后在哪、为什么没了;一件都看不到就直接报 boss_bag_gone(联机客户端看不到的,走过去也不会出来)
+		// 11-21 D4/G1:地上看不到袋子。先兜底核查背包本身、再看虚空袋/宠物,再看记着的:旁边那批还在就去捡那批,
+		// 袋子本身说清最后在哪、为什么没了,并明确排除“被队友捡走”
 		static bool GoLost(Player p, int seconds, out string why, out string note)
 		{
 			note = "";
-			HeldJson(p, out int inVoid, out int inPet, out string heldNames);
-			if (inVoid > 0 || inPet > 0)
+			int inInv = 0;
+			var invNames = new List<string>();
+			for (int i = 0; i < 58 && i < p.inventory.Length; i++)
 			{
-				// 12-05 鱼 #7:鱼看到 no_boss_bag 以为袋子被克抢了。联机宝藏袋原版按人掉(NPC.DropItemInstanced,每人一份、别人看不见捡不走),
-				// 当晚两边日志都是各自捡到自己那份(身上 0→1)。在宠物/虚空袋里时把这句放最前面
-				why = $"no_boss_bag_on_ground: 你的袋子已经在你自己的宠物/虚空袋里了(不是被队友捡走:联机宝藏袋每人一份,别人捡不走你的):{heldNames}。" + (inVoid > 0 ? "虚空袋里的先 /void_bag withdraw 取出来," : "") + (inPet > 0 ? "宠物里的先 /pet_bank withdraw 取出来," : "") + "再 /open_bags";
+				var it = p.inventory[i];
+				if (IsBagType(it)) { inInv += it.stack; invNames.Add($"第 {i} 格 {it.Name}x{it.stack}"); }
+			}
+			HeldJson(p, out int inVoid, out int inPet, out string heldNames);
+			if (inInv > 0)
+			{
+				string extra = (inVoid > 0 ? $";虚空袋里还有 {inVoid} 个(/void_bag withdraw)" : "") + (inPet > 0 ? $";宠物里还有 {inPet} 个(/pet_bank withdraw)" : "");
+				why = $"no_boss_bag_on_ground: 地上没有宝藏袋,袋子已经在你自己的背包里了({string.Join("、", invNames)}{extra})。{MpInstancedRule}。下一步 POST /open_bags 开袋";
 				return false;
 			}
+			if (inVoid > 0 || inPet > 0)
+			{
+				why = $"no_boss_bag_on_ground: 你的袋子已经在你自己的宠物/虚空袋里了:{heldNames}。{MpInstancedRule}。" + (inVoid > 0 ? "虚空袋里的先 /void_bag withdraw 取出来," : "") + (inPet > 0 ? "宠物里的先 /pet_bank withdraw 取出来," : "") + "再 /open_bags";
+				return false;
+			}
+			int msTotal = MsCachedTotalBags();
 			var k = _known.Values.Where(x => x.lost.Length > 0).OrderByDescending(x => x.lostAt).FirstOrDefault();
-			if (k == null) { why = "no_boss_bag: 世界里看不到你的宝藏袋,身上也没有,也没有记着掉过、后来不见的(联机宝藏袋每人一份,队友捡的是他自己那份;看看是不是已经开过了)"; return false; }
+			if (k == null)
+			{
+				string msTip = msTotal > 0 ? $";但魔法存储缓存中现有 {msTotal} 个宝藏袋,请先核查魔法存储" : "";
+				why = $"no_boss_bag: 世界里看不到你的宝藏袋,背包/虚空袋/宠物里也没有,也没有记着掉过、后来失效的{msTip}。{MpInstancedRule}。建议:检查背包/虚空袋/宠物/魔法存储,确认击杀时是否未造成伤害/未在线或已开掉,必要时重新击杀";
+				return false;
+			}
+			int msCnt = MsCachedCount(k.type);
+			string msHint = msCnt > 0 ? $";魔法存储缓存中现有 {msCnt} 个 {k.name},可能已存入魔法存储"
+				: (msTotal > 0 ? $";魔法存储缓存中现有 {msTotal} 个其他宝藏袋" : "");
+			const string nextTip = "。建议:检查背包/虚空袋/宠物/魔法存储,确认是否未参战/已过期,必要时重新击杀";
 			int dist = (int)(Vector2.Distance(p.Center, TileCenter(k)) / 16f);
 			var left = NearAt(TileCenter(k)).Where(it => k.near.Contains(it.type) && Worth(it)).ToList();
 			if (left.Count == 0)
 			{
-				why = $"boss_bag_gone: {k.name} 最后在 ({k.tx},{k.ty}),离我 {dist} 格;{k.lost};旁边一起掉的也看不到了,走过去也捡不回来";
+				why = $"boss_bag_gone: {k.name} 最后在 ({k.tx},{k.ty}),离我 {dist} 格;{k.lost};旁边一起掉的也看不到了,走过去也捡不回来{msHint}{nextTip}";
 				return false;
 			}
 			var types = new HashSet<int>(left.Select(it => it.type));
-			if (!SweepRounds(k.tx, k.ty, NearCells, seconds, types, out why)) { why = $"boss_bag_gone: {k.name} 没了({k.lost});去捡旁边剩下的也没成:{why}"; return false; }
+			if (!SweepRounds(k.tx, k.ty, NearCells, seconds, types, out why)) { why = $"boss_bag_gone: {k.name} 没了({k.lost});去捡旁边剩下的也没成:{why}{msHint}{nextTip}"; return false; }
 			note = $"{k.name} 本身没了({k.lost}),去最后看到它的 ({k.tx},{k.ty}) 捡旁边剩下的 " + string.Join("、", types.Select(t => Lang.GetItemNameValue(t)));
 			DiagLog.Write("[bossloot] " + note);
 			return true;
