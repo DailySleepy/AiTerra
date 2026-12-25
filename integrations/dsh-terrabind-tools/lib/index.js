@@ -9,7 +9,7 @@
 import crypto from 'node:crypto';
 import { AsyncLocalStorage } from 'node:async_hooks';
 import { spawn } from 'node:child_process';
-import { existsSync, mkdirSync, readFileSync, writeFileSync } from 'node:fs';
+import { existsSync, lstatSync, mkdirSync, readFileSync, writeFileSync } from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
@@ -1943,14 +1943,48 @@ function resolvePlayDir() {
   return process.cwd();
 }
 
+function ensurePlayDocs(playDir) {
+  const synced = [];
+  try {
+    const repoRoot = path.resolve(PLUGIN_DIR, '..', '..');
+    const docs = [
+      [path.join(PLUGIN_DIR, 'MANUAL.md'), path.join(playDir, 'MANUAL.md')],
+      [path.join(PLUGIN_DIR, 'RUNNER.md'), path.join(playDir, 'RUNNER.md')],
+      [path.join(repoRoot, 'CAPABILITIES.md'), path.join(playDir, 'CAPABILITIES.md')],
+    ];
+    for (const [src, dst] of docs) {
+      if (!existsSync(src)) continue;
+      try {
+        if (existsSync(dst) && lstatSync(dst).isSymbolicLink()) continue;
+      } catch {
+        // dst 不存在或 lstat 失败时继续尝试同步
+      }
+      const next = readFileSync(src, 'utf8');
+      let same = false;
+      try {
+        same = existsSync(dst) && readFileSync(dst, 'utf8') === next;
+      } catch {}
+      if (!same) {
+        writeFileSync(dst, next, 'utf8');
+        synced.push(dst);
+      }
+    }
+  } catch {
+    // 同步手册失败不阻断连接
+  }
+  return synced;
+}
+
 function ensurePlayerFilesExist(charName) {
   const created = [];
   try {
+    const playDir = resolvePlayDir();
+    mkdirSync(playDir, { recursive: true });
+    created.push(...ensurePlayDocs(playDir));
+
     const clean = String(charName || '').trim();
     if (!clean || clean === '?') return created;
     const safeName = clean.replace(/[\\/:*?"<>|]/g, '_');
-    const playDir = resolvePlayDir();
-    mkdirSync(playDir, { recursive: true });
 
     const checklistPath = path.join(playDir, `aitrra-任务清单-${safeName}.md`);
     if (!existsSync(checklistPath)) {
@@ -1999,10 +2033,11 @@ async function probeBase() {
     const expectedName = st.expectedName;
     const isMismatch = Boolean(inWorld && expectedName && me.name && me.name.toLowerCase() !== expectedName.toLowerCase());
     const createdFiles = inWorld && !isMismatch ? ensurePlayerFilesExist(me.name) : [];
+    const playDirNote = inWorld && !isMismatch ? `；游玩目录：${resolvePlayDir()}` : '';
     const mismatch = isMismatch
       ? ` ⚠️ 注意：当前端口角色「${me.name}」与预期「${expectedName}」不一致，请检查端口或用 tb_connect 切换`
       : '';
-    return `${st.base}：${inWorld ? `连上了，角色「${me.name || '?'}」在 (${f[0]}, ${f[1]})` : '模组在线，但角色还没进世界（在主菜单或正在加入）'}${mates ? `，世界里还有 ${mates} 个队友` : ''}${createdFiles.length ? `；已自动初始化：${createdFiles.join('、')}` : ''}${mismatch}`;
+    return `${st.base}：${inWorld ? `连上了，角色「${me.name || '?'}」在 (${f[0]}, ${f[1]})` : '模组在线，但角色还没进世界（在主菜单或正在加入）'}${mates ? `，世界里还有 ${mates} 个队友` : ''}${playDirNote}${createdFiles.length ? `；已自动初始化：${createdFiles.join('、')}` : ''}${mismatch}`;
   } catch (e) {
     return `${getState().base}：连不上（${String((e && e.message) || e).slice(0, 120)}）。游戏没开、没进世界，或者这个端口不是开了「AI 客户端」的那个窗口`;
   }
@@ -2082,9 +2117,9 @@ export function apply(ctx, config = {}) {
           || (agent && (agent.parentId || agent.parent))
         );
         // 接力棒模式下严格拆分父子提示词：
-        // - 父代理（根代理）只背轻量的 DISPATCHER.md（不背 260 行 MANUAL.md），避免上下文冗余；
-        // - 子代理只背 persona + LOOP_RULES + MANUAL.md + RUNNER.md（不背 DISPATCHER.md），避免角色混淆与套娃；
-        // 单上下文模式（relay=false）下根代理照旧背 persona + LOOP_RULES + MANUAL.md。
+        // - 父代理（根代理）只背轻量的 DISPATCHER.md（不背完整 MANUAL.md），避免上下文冗余；
+        // - 子代理只背 persona + MANUAL.md + RUNNER.md（不背 DISPATCHER.md），避免角色混淆与套娃；
+        // 单上下文模式（relay=false）下根代理背 persona + MANUAL.md；仅在未挂载 MANUAL.md 时回退注入 LOOP_RULES。
         if (relay.enabled && !isSubagent) {
           if (personaText) {
             try { agent.ctx.systemPrompt.section({ name: 'terrablind-persona', order: LOOP_RULES_ORDER - 1, text: personaText }); } catch { /* 已挂过 */ }
@@ -2096,14 +2131,15 @@ export function apply(ctx, config = {}) {
           if (personaText) {
             try { agent.ctx.systemPrompt.section({ name: 'terrablind-persona', order: LOOP_RULES_ORDER - 1, text: personaText }); } catch { /* 已挂过 */ }
           }
-          try {
-            agent.ctx.systemPrompt.section({ name: 'terrablind-event-loop', order: LOOP_RULES_ORDER, text: LOOP_RULES });
-          } catch { /* 已挂过 */ }
           if (manualText) {
-            try { agent.ctx.systemPrompt.section({ name: 'terrablind-manual', order: LOOP_RULES_ORDER + 1, text: manualText }); } catch { /* 已挂过 */ }
+            try { agent.ctx.systemPrompt.section({ name: 'terrablind-manual', order: LOOP_RULES_ORDER, text: manualText }); } catch { /* 已挂过 */ }
+          } else {
+            try {
+              agent.ctx.systemPrompt.section({ name: 'terrablind-event-loop', order: LOOP_RULES_ORDER, text: LOOP_RULES });
+            } catch { /* 已挂过 */ }
           }
           if (relay.enabled && isSubagent && runnerText) {
-            try { agent.ctx.systemPrompt.section({ name: 'terrablind-runner', order: LOOP_RULES_ORDER + 2, text: runnerText }); } catch { /* 已挂过 */ }
+            try { agent.ctx.systemPrompt.section({ name: 'terrablind-runner', order: LOOP_RULES_ORDER + 1, text: runnerText }); } catch { /* 已挂过 */ }
           }
         }
         try {

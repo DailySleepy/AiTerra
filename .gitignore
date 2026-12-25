@@ -21,4 +21,5 @@ bin_*/
 obj_*/
 
 # 独立游玩工作区（供 Antigravity APP / DSH 游玩隔离源码）
-play/
+play/*
+!play/.gitkeep

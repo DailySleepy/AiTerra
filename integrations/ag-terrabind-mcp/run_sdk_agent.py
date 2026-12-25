@@ -71,25 +71,12 @@ SCAN_PORTS = list(range(17878, 17886))
 
 
 def load_manual_for_sdk() -> str:
-    """Load upstream MANUAL.md (single source of truth) and strip DSH-only 0.7 schedule_create section."""
+    """Load upstream MANUAL.md (single source of truth)."""
     if MANUAL_PATH.exists():
-        text = MANUAL_PATH.read_text(encoding="utf-8")
-        text = re.sub(
-            r"\r?\n### 0\.7 .*?(?=\r?\n### 0\.8 |\r?\n---|\Z)",
-            "\n",
-            text,
-            flags=re.S,
-        )
-        return text.strip()
+        return MANUAL_PATH.read_text(encoding="utf-8").strip()
     if SKILL_PATH.exists():
         text = SKILL_PATH.read_text(encoding="utf-8")
         text = re.sub(r"\A---\r?\n.*?\r?\n---\r?\n*", "", text, flags=re.S)
-        text = re.sub(
-            r"\r?\n### 0\.7 .*?(?=\r?\n### 0\.9 |\r?\n---|\Z)",
-            "\n",
-            text,
-            flags=re.S,
-        )
         return text.strip()
     return ""
 
@@ -121,7 +108,7 @@ def build_system_instructions(
     core_doc = load_dispatcher_for_sdk() if relay else load_manual_for_sdk()
     extra = [
         "\n\n---\n## Antigravity Python SDK 运行环境补充",
-        "- 你当前运行在 Antigravity Python SDK 宿主循环中，宿主会自动监听 `/events`（含 `player_chat`、`task_done`/`nav_done` 与紧急事件）并在空闲时唤醒你，无需自己创建定时任务或后台哨兵脚本。",
+        "- 你当前运行在 Antigravity Python SDK 宿主循环中，宿主会自动监听 `/events`（含 `player_chat`、`task_done`/`nav_done` 与紧急事件）并在空闲时唤醒你。",
     ]
     if name:
         extra.append(
@@ -745,7 +732,7 @@ async def run_agent(args: argparse.Namespace) -> None:
                 prompt_queue.task_done()
 
     async def heartbeat_loop() -> None:
-        if args.heartbeat <= 0:
+        if args.heartbeat <= 0 or args.relay:
             return
         while not stop_event.is_set():
             await asyncio.sleep(min(30, args.heartbeat))
