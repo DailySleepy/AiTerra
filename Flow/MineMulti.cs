@@ -33,6 +33,7 @@ namespace AiTerra
 		static bool _oresOut;           // 矿那部分已经挖不到了(not_found / 拉黑完 / 失败),剩下只开箱子
 		static string _oreWhy = "";
 		static readonly HashSet<(int, int)> _visited = new();
+		static readonly Dictionary<(int, int), int> _chestRescueTries = new();
 		static readonly List<string> _log = new();
 		static (int x, int y) _chestAt = (-1, -1);
 		static bool _chestDig, _quiet;
@@ -56,7 +57,7 @@ namespace AiTerra
 			_opt = opt ?? new MineTable.MineOpts();
 			_oresOut = _ores.Count == 0;
 			_oreWhy = "";
-			_visited.Clear(); _log.Clear();
+			_visited.Clear(); _chestRescueTries.Clear(); _log.Clear();
 			_chestAt = (-1, -1);
 			_holdUntil = 0; _rescueAt = 0;
 			Outcome = "running"; Reason = "";
@@ -78,9 +79,10 @@ namespace AiTerra
 			Finish("stopped", why);
 		}
 
-		// 氧气保护叫停时:开箱子那段被停了不算收工,等 HoldTicks 再从头挑(那个箱子放回去)
+		// 氧气保护叫停时:开箱子那段被停了不算收工,等 HoldTicks 再从头挑(同一箱子最多放回去重试 MaxChestRescueRetries 次)
 		static uint _rescueAt, _holdUntil;
 		const int HoldTicks = 60 * 6;
+		const int MaxChestRescueRetries = 1;
 		public static void OnRescue() { if (Active) _rescueAt = Main.GameUpdateCount; }
 
 		static int Have(Player p, int item)
@@ -134,11 +136,39 @@ namespace AiTerra
 					break;
 				case Ph.Chest:
 					if (TreasureGrab.IsRunning) return;
-					if (TreasureGrab.Outcome == "stopped" && Main.GameUpdateCount - _rescueAt < 120)
+					if (TreasureGrab.Outcome == "stopped" && _rescueAt > 0 && Main.GameUpdateCount - _rescueAt < 120)
 					{
-						_visited.Remove(_chestAt);
-						_holdUntil = Main.GameUpdateCount + HoldTicks;
-						_log.Add($"箱子({_chestAt.x},{_chestAt.y}) 被氧气保护打断,换完气再说");
+						_chestRescueTries.TryGetValue(_chestAt, out int tries);
+						if (tries < MaxChestRescueRetries)
+						{
+							_chestRescueTries[_chestAt] = tries + 1;
+							_visited.Remove(_chestAt);
+							_holdUntil = Main.GameUpdateCount + HoldTicks;
+							string msg = $"箱子({_chestAt.x},{_chestAt.y}) 被氧气保护打断(第{tries + 1}/{MaxChestRescueRetries}次),换完气再说";
+							_log.Add(msg);
+							DiagLog.Write($"[mine_multi] {msg}");
+							_ph = Ph.Pick;
+							return;
+						}
+						string skipMsg = $"箱子({_chestAt.x},{_chestAt.y}) 被氧气保护打断超过上限({MaxChestRescueRetries}次),跳过";
+						_log.Add(skipMsg);
+						DiagLog.Write($"[mine_multi] {skipMsg}");
+						_ph = Ph.Pick;
+						return;
+					}
+					if (TreasureGrab.Outcome == "stopped")
+					{
+						string stopMsg = $"箱子({_chestAt.x},{_chestAt.y}) stopped:{TreasureGrab.Reason}";
+						_log.Add(stopMsg);
+						DiagLog.Write($"[mine_multi] {stopMsg}");
+						Finish("stopped", "开箱子被叫停");
+						return;
+					}
+					if (TreasureGrab.Outcome is not ("done" or "partial"))
+					{
+						string failMsg = $"箱子({_chestAt.x},{_chestAt.y}) 走不过去/失败({TreasureGrab.Outcome}:{TreasureGrab.Reason}),跳过";
+						_log.Add(failMsg);
+						DiagLog.Write($"[mine_multi] {failMsg}");
 						_ph = Ph.Pick;
 						return;
 					}
@@ -148,7 +178,6 @@ namespace AiTerra
 					string r = $"箱子({_chestAt.x},{_chestAt.y}) {TreasureGrab.Outcome}:{TreasureGrab.Reason}{(dug ? " 挖回来了" : _chestDig ? " 没挖掉" : " 只开不挖")}";
 					_log.Add(r);
 					DiagLog.Write($"[mine_multi] {r}");
-					if (TreasureGrab.Outcome == "stopped") { Finish("stopped", "开箱子被叫停"); return; }
 					_ph = Ph.Pick;
 					break;
 			}

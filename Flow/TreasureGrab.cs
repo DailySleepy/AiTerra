@@ -26,8 +26,8 @@ namespace AiTerra
 		static bool _wet;
 		static (int x, int y) _home;
 		static string _endOutcome = "", _endReason = "";
-		static int _best, _stall;   // 离箱子最近到过多少格、多少帧没更近(打怪的帧不算)
-		const int GotoStall = 60 * 45, GotoHardCap = 60 * 600;
+		static int _best, _stall, _absBest, _absStall;   // 离箱子最近到过多少格、多少帧没更近(打怪的帧不算)、绝对无进展基准距离与帧数(打怪照常算)
+		const int GotoStall = 60 * 45, GotoAbsStall = 60 * 75, GotoHardCap = 60 * 600;
 		static Ph _ph;   // 默认 Idle
 
 		// _tx/_ty:调用方给的格(箱子四格里任意一格);_ax/_ay:归一后的左上角锚点;_idx:Main.chest 下标
@@ -74,6 +74,8 @@ namespace AiTerra
 			// 不按总时长判,按"多久没变近":45 秒(打怪的帧不算)没更近才算走不到,总兜底 10 分钟
 			_best = System.Math.Abs(_home.x - _ax) + System.Math.Abs(_home.y - _ay);
 			_stall = 0;
+			_absBest = _best;
+			_absStall = 0;
 
 			bool here = Reach.CanInteract(p, _ax, _ay);
 			if (!here)
@@ -405,11 +407,16 @@ namespace AiTerra
 			int dist = System.Math.Abs((int)(p.Center.X / 16f) - _ax) + System.Math.Abs((int)(p.Center.Y / 16f) - _ay);
 			if (dist < _best) (_best, _stall) = (dist, 0);
 			else if (!FightCoordinator.IsActive) _stall++;   // 打怪那几帧不算"没走近"
+			if (dist <= _absBest - 3) (_absBest, _absStall) = (dist, 0);
+			else if (!PylonRoute.IsRunning) _absStall++;     // 晶塔/回城传送期间不计入卡死,打怪照常计入
 			bool stalled = _stall > GotoStall;
-			if (stalled || _frames > GotoHardCap)
+			bool absStalled = _absStall > GotoAbsStall;
+			if (stalled || absStalled || _frames > GotoHardCap)
 			{
 				RecedingNav.Stop();
-				Fail(stalled ? $"{GotoStall / 60}秒没走近,最近到过离箱子{_best}格(nav={RecedingNav.LastStop})" : $"走了{_frames}帧还没到");
+				Fail(stalled ? $"{GotoStall / 60}秒没走近,最近到过离箱子{_best}格(nav={RecedingNav.LastStop})"
+					: absStalled ? $"{GotoAbsStall / 60}秒无明显进展(含战斗),距离未缩短至少3格,最近到过离箱子{_best}格(nav={RecedingNav.LastStop})"
+					: $"走了{_frames}帧还没到");
 				return;
 			}
 			if (RecedingNav.Active) return;
