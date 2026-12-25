@@ -32,6 +32,15 @@ public static class Program
             AutoLighting.OwnsControls=true; int before=AiTerra.Nav.Game.NavRunner.Cancelled;
             Halt.All(); Check(!AutoLighting.OwnsControls && AiTerra.Nav.Game.NavRunner.Cancelled==before+1);
         });
+        Test("active halt stops in-flight give jobs", () => {
+            Manual.On=false; OxygenRescue.Active=false; GiveJob.StopAllCalls=0;
+            Halt.All(); Check(GiveJob.StopAllCalls==1);
+        });
+        Test("oxygen rescue halt does not interrupt queued give jobs", () => {
+            Manual.On=false; OxygenRescue.Active=true; GiveJob.StopAllCalls=0;
+            try { Halt.All(); Check(GiveJob.StopAllCalls==0); }
+            finally { OxygenRescue.Active=false; }
+        });
         Console.WriteLine($"pass={pass} fail={fail}"); return fail==0?0:1;
     }
 }
@@ -55,20 +64,36 @@ namespace AiTerra
     public static class AgentNetwork { public static bool CanAutomate=true; }
     public static class DiagLog { public static void Write(string text) {} }
     public static class AutoLighting { public static bool OwnsControls; public static void Stop()=>OwnsControls=false; }
-    public class Subsystem { public static bool IsRunning, IsActive, Active; public static void Stop() {} public static void StopNav() {} public static void Reset() {} }
+    public static class OxygenRescue { public static bool Active; }
+    public class Subsystem { public static bool IsRunning, IsActive, Active; public static void Stop() {} public static void Stop(string why) {} public static void StopNav() {} public static void Reset() {} }
+    public class GiveJob : Subsystem { public static int QueueCount; public static bool RecvRunning; public static int StopAllCalls; public static void StopAll(string why = "") { StopAllCalls++; } }
+    public class MineMulti : Subsystem { public static void OnRescue() {} }
     public class NativeAgent:Subsystem {} public class StartRun:Subsystem {} public class Excavate:Subsystem {}
     public class SkyRoad:Subsystem {} public class StorageRoom:Subsystem {} public class HellBridge:Subsystem {}
     public class WofPrep:Subsystem {} public class DeckBuilder:Subsystem {} public class HellDeck:Subsystem {}
     public class HouseBuilder:Subsystem {} public class BridgeStart:Subsystem {} public class BridgeBuilder:Subsystem {}
-    public class TreasureGrab:Subsystem {} public class RecedingNav:Subsystem {} public class StateSpacePlanner:Subsystem {}
-    public class NavCoordinator:Subsystem {} public class PlaceAnywhere:Subsystem {} public class PlaceAction:Subsystem {}
-    public class PlaceWalls:Subsystem {} public class PillarUp:Subsystem {} public class PlatformDown:Subsystem {}
-    public class RopeLadder:Subsystem {} public class RopeDown:Subsystem {} public class SettleAt:Subsystem {}
-    public class HopUp:Subsystem {} public class DropDown:Subsystem {} public class WalkPlace:Subsystem {}
-    public class MineCoordinator:Subsystem {} public class ItemUseCoordinator:Subsystem {} public class SkillExecutor:Subsystem {}
-    public class ActExecutor:Subsystem {} public class AxisLock:Subsystem {} public class GreedPickup:Subsystem {}
+    public class TreasureGrab:Subsystem {} public class RecedingNav:Subsystem { public static bool Halting; public static void SuspendForRescue() {} }
+    public class StateSpacePlanner:Subsystem {} public class NavCoordinator:Subsystem {} public class PlaceAnywhere:Subsystem {}
+    public class PlaceAction:Subsystem {} public class PlaceWalls:Subsystem {} public class PillarUp:Subsystem {}
+    public class PlatformDown:Subsystem {} public class RopeLadder:Subsystem {} public class RopeDown:Subsystem {}
+    public class SettleAt:Subsystem {} public class HopUp:Subsystem {} public class DropDown:Subsystem {}
+    public class WalkPlace:Subsystem {} public class MineCoordinator:Subsystem {} public class ItemUseCoordinator:Subsystem {}
+    public class SkillExecutor:Subsystem {} public class ActExecutor:Subsystem {} public class AxisLock:Subsystem {}
+    public class GreedPickup:Subsystem {} public class WofArena:Subsystem {} public class WofSummon:Subsystem {}
+    public class Harvest:Subsystem {} public class CactusJob:Subsystem {} public class PumpkinFarm:Subsystem {}
+    public class Fishing:Subsystem {} public class BugCatch:Subsystem {} public class Stash:Subsystem {}
+    public class OrbBomb:Subsystem {} public class AnglerAuto:Subsystem {} public class AnglerRun:Subsystem {}
+    public class FishFarm:Subsystem {} public class HousePlan:Subsystem {} public class SellJob:Subsystem {}
+    public class ReforgeJob:Subsystem {} public class ShimmerReroll:Subsystem {} public class PylonBuy:Subsystem {}
+    public class PylonTravel:Subsystem {} public class StationPlace:Subsystem {} public class Arena:Subsystem {}
+    public class GemFarm:Subsystem {} public class TempleMode:Subsystem {} public class SleepJob:Subsystem {}
+    public class PlantTrees:Subsystem {} public class MagicStationJob:Subsystem {} public class SummonJob:Subsystem {}
+    public class MimicSummon:Subsystem {} public class LootSweep:Subsystem {} public class Clentaminate:Subsystem {}
+    public class TileUse:Subsystem {} public class Farm:Subsystem {} public class Guard:Subsystem {}
+    public class SkyClimb:Subsystem {} public class SkySide:Subsystem {} public class HookDig:Subsystem {}
+    public class TemplateBuild:Subsystem {} public class Recall:Subsystem {} public class NurseRetreat:Subsystem {}
 }
 namespace AiTerra.Nav.Game
 {
-    public static class NavRunner { public static int Cancelled; public static void Cancel()=>Cancelled++; }
+    public static class NavRunner { public static int Cancelled; public static void Cancel()=>Cancelled++; public static void CancelFromOutside(string why)=>Cancelled++; }
 }

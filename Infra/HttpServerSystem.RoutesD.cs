@@ -741,23 +741,18 @@ namespace AiTerra
 
 			static (int Status, string Body) HaltNow(string payload)
 			{
-				// 急停要停几十个原语、动控制权锁,只置位交给主线程。支持 {"all":true} 一并停 /give 队列与 /hunt
+				// 急停要停几十个原语、动控制权锁,只置位交给主线程。默认停在途/排队的 /give;传 {"all":true} 一并停 /hunt
 				bool haltAll = false;
 				if (JsonReq.TryParse(payload, out var req, out _))
 					haltAll = req.Bool("all") == true;
 				var stillActive = new List<string>();
-				if (!haltAll)
-				{
-					if (GiveJob.IsRunning || GiveJob.QueueCount > 0 || GiveJob.RecvRunning)
-						stillActive.Add($"give(运行中/排队{GiveJob.QueueCount}单{(GiveJob.RecvRunning ? "/收货中" : "")},用 /give_stop 或 /halt {{\"all\":true}} 停止)");
-					if (HuntMode.On)
-						stillActive.Add("hunt(狩猎开启中,用 /hunt {\"on\":false} 或 /halt {\"all\":true} 停止)");
-				}
+				if (!haltAll && HuntMode.On)
+					stillActive.Add("hunt(狩猎开启中,用 /hunt {\"on\":false} 或 /halt {\"all\":true} 停止)");
 				_haltAllPending = haltAll;
 				_haltPending = true;
 				var j = new JsonObj().Bool("ok", true).Bool("manual", true).Bool("combat_paused", true).Bool("all", haltAll)
-					.Str("note", haltAll ? "已请求全停(含 /give 队列与 /hunt),自动战斗已暂停,恢复用 POST /combat {\"on\":true}"
-						: "自动战斗和走位已暂停,恢复用 POST /combat {\"on\":true}");
+					.Str("note", haltAll ? "已请求全停(含在途 /give 与 /hunt),自动战斗已暂停,恢复用 POST /combat {\"on\":true}"
+						: "已请求急停(含在途 /give 队列与收货),自动战斗和走位已暂停,恢复用 POST /combat {\"on\":true}");
 				if (stillActive.Count > 0)
 					j.Raw("still_active", "[" + string.Join(",", stillActive.Select(s => "\"" + JsonEsc(s) + "\"")) + "]");
 				return Ok(j.Done());

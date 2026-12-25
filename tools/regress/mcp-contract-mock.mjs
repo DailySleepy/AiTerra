@@ -85,6 +85,8 @@ const mockServer = http.createServer((req, res) => {
     }
     if (p === '/stash_take' || p === '/stash') return send(200, { ok: true, started: true });
     if (p === '/stash_status') return send(200, { done: true, outcome: 'done', moved: { 铁锭: 5 }, chests: 1, free: 20 });
+    if (p === '/harvest_status') return send(200, { done: false, running: true, outcome: 'running', reason: '' });
+    if (p === '/chop') return send(200, { ok: true, accepted: true });
     if (p === '/home_stash') return send(200, { ok: true, accepted: true });
     if (p === '/home_stash_status') return send(200, { done: true, outcome: 'done', stash_rounds: 1, from_pet: 0 });
     if (p === '/craft') return send(200, { ok: true, crafted: body.amount || 1, item: body.item_name });
@@ -96,7 +98,7 @@ const mockServer = http.createServer((req, res) => {
         manual: true,
         combat_paused: true,
         all: !!body.all,
-        still_active: body.all ? [] : ['give(运行中/排队2单,用 /give_stop 或 /halt {"all":true} 停止)', 'hunt(狩猎开启中,用 /hunt {"on":false} 或 /halt {"all":true} 停止)'],
+        still_active: body.all ? [] : ['hunt(狩猎开启中,用 /hunt {"on":false} 或 /halt {"all":true} 停止)'],
       });
     }
     if (p === '/manual') return send(200, { ok: true, manual: !!body.on, changed: true });
@@ -347,14 +349,53 @@ await test('tb_wait rejects invalid event immediately and handles case-insensiti
 });
 
 // 10. tb_halt
-await test('tb_halt reports still_active queues and supports all:true', async () => {
+await test('tb_halt stops give by default, keeps hunt in still_active, and supports all:true', async () => {
   const t1 = await call('tb_halt', {});
-  assert(t1.includes('give') && t1.includes('hunt'), `missing still_active hint: ${t1}`);
+  assert(t1.includes('在途 /give') && t1.includes('hunt') && !t1.includes('give(运行中'), `unexpected halt text: ${t1}`);
 
   recorded.length = 0;
   const t2 = await call('tb_halt', { all: true });
   const req = recorded.find((r) => r.path === '/halt');
   assert(req && req.body.all === true && t2.includes('全停'), `all=true failed: ${t2}`);
+});
+
+// 11. 结束事件已随前次工具返回后，无 types 的 tb_wait() 不秒退；显式指定仍提示已结束
+await test('shown task_done does not short-circuit bare tb_wait() for pylon_go/stash/reforge, explicit types still does', async () => {
+  for (const [task, pathName] of [['pylon_go', '/pylon_go'], ['stash', '/stash'], ['reforge', '/reforge']]) {
+    await call('tb_call', { path: pathName, body: {} });
+    queuedEvents = [
+      { seq: ++seq, t: Date.now(), tick: 200, type: 'task_done', data: { task, outcome: 'done', reason: 'ok' } },
+    ];
+    // 任意工具调用把 task_done 附在「期间事件」中展示给模型
+    const carried = await call('tb_call', { path: '/health' });
+    assert(carried.includes(task), `expected ${task} task_done in tool result: ${carried}`);
+
+    recorded.length = 0;
+    const waited = await call('tb_wait', { seconds: 1 });
+    assert(!waited.includes('已经结束了') && recorded.some((r) => r.path === '/events'), `bare tb_wait short-circuited after shown ${task}: ${waited}`);
+  }
+
+  // 紧接着显式指定 reforge（最近一个任务），仍应短路提示已结束
+  recorded.length = 0;
+  const named = await call('tb_wait', { types: 'reforge', seconds: 5 });
+  assert(named.includes('你发的 reforge 已经结束了'), `explicit tb_wait(types=reforge) should short-circuit: ${named}`);
+});
+
+// 12. addPending('harvest') 清除旧 lastOwnDone 与 lastProgress
+await test('addPending(harvest) clears stale lastOwnDone and lastProgress', async () => {
+  // 先让旧 harvest 结束事件进入 lastOwnDone（通过 /chop noWait 登记 pending，再用 /health 带回）
+  await call('tb_chop', { noWait: true });
+  queuedEvents = [
+    { seq: ++seq, t: Date.now(), tick: 300, type: 'task_done', data: { task: 'harvest', outcome: 'stopped', reason: 'died' } },
+  ];
+  const carried = await call('tb_call', { path: '/health' });
+  assert(carried.includes('harvest') && carried.includes('died'), `expected stale harvest task_done: ${carried}`);
+
+  // 发出新的 harvest，addPending('harvest') 应清空旧 lastOwnDone 与 lastProgress
+  await call('tb_chop', { noWait: true });
+  recorded.length = 0;
+  const waited = await call('tb_wait', { types: 'harvest', seconds: 1 });
+  assert(!waited.includes('已经结束了') && !waited.includes('died') && recorded.some((r) => r.path === '/events'), `new harvest misread stale outcome: ${waited}`);
 });
 
 await client.close();

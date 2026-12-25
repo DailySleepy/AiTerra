@@ -49,6 +49,7 @@ namespace AiTerra
 			("放制作站", () => StationPlace.IsRunning),
 			("建场地", () => Arena.IsRunning),
 			("宝石农场", () => GemFarm.IsRunning),
+			("给东西", () => GiveJob.IsRunning || GiveJob.QueueCount > 0 || GiveJob.RecvRunning),
 		};
 
 		// 【从上往下停】:先停编排层再停原语。反过来的话,上层下一帧又把原语拉起来
@@ -87,6 +88,7 @@ namespace AiTerra
 			yield return () => CactusJob.Stop(why);     // 先于 Harvest:不然它接着砍下一棵
 			yield return () => PumpkinFarm.Stop(why);
 			yield return () => Harvest.Stop(why);
+			if (!rescue) yield return () => GiveJob.StopAll(why);   // 氧气保护上浮不打断排队交易,主动急停必停在途 /give
 			yield return () => PlantTrees.Stop();
 			// 11-08 直播:卖东西走去商人那边,tb_halt 停不掉白跑 5 分钟 —— 后加的任务都要进这张单。
 			// HomeStash 不进:它回城要调 Recall,Recall 开头就是 Halt.All,会把自己停掉

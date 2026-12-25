@@ -59,7 +59,7 @@ namespace AiTerra
 		public static void QueueTeleport(int x, int y) => _tpQueue.Enqueue((x, y));
 
 		static volatile bool _haltPending;        // /halt:下一帧急停
-		static volatile bool _haltAllPending;     // /halt {"all":true}:同时停 /give 队列与 /hunt
+		static volatile bool _haltAllPending;     // /halt {"all":true}:同时停 /hunt
 		static volatile string _haltLastReport = "";
 		static volatile bool _lootAllRequested;   // /loot_all:下一帧把开着的箱子掏空
 		// /interact 的结果。拒绝的原因也写在这里,调用方从 /state 的 last_interact 读
@@ -139,20 +139,10 @@ namespace AiTerra
 				_haltPending = false;
 				_haltAllPending = false;
 				string rep = Halt.AllAndPause();
-				if (haltAll)
+				if (haltAll && HuntMode.On)
 				{
-					var extra = new List<string>();
-					if (GiveJob.IsRunning || GiveJob.QueueCount > 0 || GiveJob.RecvRunning)
-					{
-						GiveJob.StopAll("halt(all)");
-						extra.Add("交易(/give)");
-					}
-					if (HuntMode.On)
-					{
-						HuntMode.SetOn(false);
-						extra.Add("狩猎(/hunt)");
-					}
-					if (extra.Count > 0) rep += "；已一并停止:" + string.Join("、", extra);
+					HuntMode.SetOn(false);
+					rep += "；已一并停止:狩猎(/hunt)";
 				}
 				_haltLastReport = rep;
 			}

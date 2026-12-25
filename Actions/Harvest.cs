@@ -2527,9 +2527,13 @@ namespace AiTerra
 			if (_label != null) sb.Append(",\"got\":").Append(Got(Main.LocalPlayer));
 			if (_goals != null) sb.Append(",\"targets\":").Append(GoalsJson(Main.LocalPlayer));
 			if (MineMulti.Active || MineMulti.Outcome != "idle") sb.Append(",\"multi\":").Append(MineMulti.StatusJson());
+			bool running = MineMulti.Active || IsRunning;
+			string outStr = MineMulti.Active ? "running" : Outcome;
+			string reasonStr = MineMulti.Active ? "" : Reason;
 			sb
-			  .Append(",\"outcome\":\"").Append(Outcome).Append('"')
-			  .Append(",\"done\":").Append(Outcome == "done" ? "true" : "false")
+			  .Append(",\"running\":").Append(running ? "true" : "false")
+			  .Append(",\"outcome\":\"").Append(outStr).Append('"')
+			  .Append(",\"done\":").Append(outStr == "done" ? "true" : "false")
 			  .Append(",\"phase\":\"").Append(_ph).Append('"')
 			  .Append(",\"finished\":").Append(_finished)
 			  .Append(",\"left\":").Append(_pool != null ? PoolLeft() : _vein.Count(Present))
@@ -2571,7 +2575,7 @@ namespace AiTerra
 				sb.Append(",\"smelt\":\"").Append(HttpServerSystem.JsonEscPublic(_smeltBar > 0 ? Lang.GetItemNameValue(_smeltBar) : "")).Append('"')
 				  .Append(",\"smelt_note\":\"").Append(HttpServerSystem.JsonEscPublic(_smeltNote)).Append('"');
 			sb
-			  .Append(",\"reason\":\"").Append(HttpServerSystem.JsonEscPublic(Reason)).Append('"')
+			  .Append(",\"reason\":\"").Append(HttpServerSystem.JsonEscPublic(reasonStr)).Append('"')
 			  .Append(",\"gained\":").Append(IsRunning ? GainedJson() : _gained);
 			return sb.Append('}').ToString();
 		}

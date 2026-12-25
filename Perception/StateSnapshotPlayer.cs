@@ -550,7 +550,17 @@ namespace AiTerra
 		public override void Kill(double damage, int hitDirection, bool pvp, Terraria.DataStructures.PlayerDeathReason damageSource)
 		{
 			// 11-27:定点狩猎死在中心附近,复活后先等血回满,连死两次就停(HuntAnchor.cs)
-			if (Player == Main.LocalPlayer && AgentNetwork.CanAutomate) HuntMode.OnDeath(Player, damageSource);
+			if (Player == Main.LocalPlayer && AgentNetwork.CanAutomate)
+			{
+				HuntMode.OnDeath(Player, damageSource);
+				// 死亡期间 SetControls 不运行，立即清理只在 SetControlsCore 里判死的任务
+				RescueNpc.OnPlayerDead();
+				if (ReforgeJob.IsRunning) ReforgeJob.Stop("player_dead");
+				if (PylonTravel.IsRunning) PylonTravel.Stop("player_dead");
+				if (SellJob.IsRunning) SellJob.Stop("player_dead");
+				if (TreasureGrab.IsRunning) TreasureGrab.Stop();
+				if (MineMulti.Active) MineMulti.Stop("player_dead");
+			}
 		}
 
 		public override void OnRespawn()
@@ -558,6 +568,7 @@ namespace AiTerra
 			if (Player != Main.LocalPlayer) return;
 			Nav.Game.NavRunner.OnRespawn();
 			RecedingNav.OnRespawn();
+			RescueNpc.OnPlayerDead();
 			Harvest.Stop("died");
 			PlantTrees.Stop();
 			Harvest.OnRespawn();

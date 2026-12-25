@@ -736,7 +736,7 @@ function notePending(list) {
     const d = e.data || {};
     if (e.type === 'task_done') {
       // 自己发的任务结束了：记下来。结束事件跟着别的工具结果先带回去了、模型没看见又去 tb_wait，开头直接告诉它（见 tb_wait）
-      if (e._pend) ev.lastOwnDone = { task: d.task, outcome: d.outcome, reason: d.reason || '', t: e.t || Date.now(), told: false };
+      if (e._pend) ev.lastOwnDone = { task: d.task, outcome: d.outcome, reason: d.reason || '', t: e.t || Date.now(), told: false, shown: false };
       ev.pending.delete(d.task); ev.pendingAt.delete(d.task);
     }
     else if (e.type === 'nav_done' && e._kind !== 'inner') ev.navPending = false;
@@ -861,7 +861,13 @@ const PENDING_TTL_MS = 30 * 60000;
 ev.pendingAt = new Map();   // 任务名 → 发出时间
 // tb_call 发了一个模组接单(accepted:true)、但插件不认识名字的任务:接下来 3 秒内第一个开始的顶层任务就是它
 ev.claim = null;
-function addPending(task) { ev.pending.add(task); ev.pendingAt.set(task, Date.now()); }
+function addPending(task) {
+  ev.pending.add(task);
+  ev.pendingAt.set(task, Date.now());
+  const st = getState();
+  if (st && st.lastProgress) st.lastProgress.delete(task);
+  if (ev.lastOwnDone && ev.lastOwnDone.task === task) ev.lastOwnDone = null;
+}
 const WAIT_EVENT_TYPES = new Set([
   'task_done', 'task_started', 'nav_done', 'boss_end', 'boss',
   'boss_spawned', 'boss_gone', 'boss_defeated', 'boss_fight_end', 'boss_loot_dropped',
@@ -1385,7 +1391,12 @@ function tool(opts) {
         const evText = evs.length ? fmtEvents(evs) : '';
         const overheardText = consumeOverheardSection();
         const extra = [evText ? `期间事件：\n${evText}` : '', overheardText].filter(Boolean).join('\n\n');
-        if (extra && out && typeof out.text === 'string') out = { ...out, text: `${out.text}\n\n${extra}` };
+        if (extra && out && typeof out.text === 'string') {
+          if (evText && ev.lastOwnDone && evs.some((e) => e.type === 'task_done' && (e.data || {}).task === ev.lastOwnDone.task)) {
+            ev.lastOwnDone.shown = true;
+          }
+          out = { ...out, text: `${out.text}\n\n${extra}` };
+        }
       } catch { /* 事件读不到不影响结果 */ }
       return noteRelayCall(opts.name, out);
     },
@@ -1531,7 +1542,15 @@ async function waitDone(path, timeoutMs, signal) {
     if (signal?.aborted) return { done: false, aborted: true };
     try {
       const d = await tb(path, null, 5000);
-      if (d.done || (d.outcome && d.outcome !== 'running')) return d;
+      if (d.done || (d.outcome && d.outcome !== 'running')) {
+        if (ev.lastOwnDone) {
+          const m = String(path || '').match(/^\/([a-z0-9_]+)(?:_status)?$/);
+          if ((m && m[1] === ev.lastOwnDone.task) || (path === '/design_build_status' && ev.lastOwnDone.task === 'build_template')) {
+            ev.lastOwnDone.shown = true;
+          }
+        }
+        return d;
+      }
     } catch { /* 接口短暂不可用，继续等 */ }
   }
   return { done: false, timeout: true };
@@ -1653,10 +1672,10 @@ async function runHarvest(path, payload, label, signal) {
   const { noWait, ...body } = payload || {};
   const r = await tb(path, body);
   if (r.ok === false) return TEXT(`${label}：没开始（${JSON.stringify(r)}）`);
-  if (noWait) { ev.pending.add('harvest'); return TEXT(`${label}：已开始，在后台干。结束时会来一条 harvest 的 task_done 事件（自动推送或 tb_wait 等），也可以 tb_call GET /harvest_status 看进度`); }
+  if (noWait) { addPending('harvest'); return TEXT(`${label}：已开始，在后台干。结束时会来一条 harvest 的 task_done 事件（自动推送或 tb_wait 等），也可以 tb_call GET /harvest_status 看进度`); }
   const d = await waitDone('/harvest_status', TASK_BLOCK_MS, signal);
   if (d.aborted) { try { await tb('/harvest_stop', {}); } catch {} return TEXT(`${label}：**已取消**，${await whereNow()}`); }
-  if (d.timeout) { ev.pending.add('harvest'); return TEXT(`${label}：${TASK_BLOCK_MS / 1000} 秒还没干完，${HANDOFF_NOTE('harvest', '/harvest_status')}，${await whereNow()}`); }
+  if (d.timeout) { addPending('harvest'); return TEXT(`${label}：${TASK_BLOCK_MS / 1000} 秒还没干完，${HANDOFF_NOTE('harvest', '/harvest_status')}，${await whereNow()}`); }
   const gained = Object.entries(d.gained || {}).map(([k, v]) => `${k}x${v}`).join(' · ') || '无';
   const lines = [
     `${label}：${d.done ? '完成' : '没完成'}（${d.outcome}${d.reason ? `，${d.reason}` : ''}）`,
@@ -2458,10 +2477,13 @@ export function apply(ctx, config = {}) {
           } catch {}
           return note + await whereNow();
         };
-        // 刚发的任务在上一个工具返回前就做完了(结束事件已经附在那个结果里),模型没注意又来等:
-        // 30 秒内又来 tb_wait:只有未指定 types 或指定的正好是这个任务时才直接返回（避免打断 boss_end / 其他类型）
+        // 刚发的任务在上一个工具返回前就做完了(结束事件已经附在那个结果里)：
+        // 未指定 types 时，若结束事件已随前次结果展示过（shown=true）则不秒退；显式指定了该任务仍短路提示
         const lo = ev.lastOwnDone;
-        if (lo && !lo.told && Date.now() - lo.t < 30000 && !ev.pending.size && !ev.navPending && ((!bossEnd && !want.size) || want.has(lo.task))) {
+        const freshLo = lo && !lo.told && Date.now() - lo.t < 30000;
+        const skipBare = freshLo && !lo.shown && !want.size && !bossEnd && !ev.pending.size && !ev.navPending;
+        const skipNamed = freshLo && want.has(lo.task) && !ev.pending.has(lo.task);
+        if (skipBare || skipNamed) {
           lo.told = true;
           return TEXT(`**你发的 ${lo.task} 已经结束了（${hhmmss(lo.t)}）：${lo.outcome}${lo.reason ? `（${String(lo.reason).slice(0, 120)}）` : ''}**，不用再等，${OK_OUTCOMES.has(lo.outcome) ? '接着做下一步' : '看原因决定重试还是换办法'}
 ${await whereW()}`);
@@ -2579,6 +2601,9 @@ ${await whereW()}`);
                 : got._pend && got.type === 'nav_done'
                   ? `**你发的导航结束了：${gd.done ? '到了' : `没到（${gd.result || gd.reason || '?'}）`}**\n` : '';
               const bossDone = bossEnd && got.type === 'boss_fight_end' ? '**这场 boss 战结束了**\n' : '';
+              if (ev.lastOwnDone && collected.some((e) => e.type === 'task_done' && (e.data || {}).task === ev.lastOwnDone.task)) {
+                ev.lastOwnDone.shown = true;
+              }
               return TEXT(`${bossHead()}${bossDone}${own}${early}${chatNote}${evText()}\n${await whereW()}`);
             }
             // 寻路规划这类重活一帧能卡 1~4 秒,主线程停一会儿不等于暂停,误报「游戏没在跑」会让模型白白停下。
@@ -4233,9 +4258,9 @@ ${await whereNow()}`);
 
     tctx.tools.register(tool({
       name: 'tb_halt',
-      description: '立即停止正在进行的动作（导航、挖掘、建造）。自动战斗不受影响，会继续还手。若还有排队的 /give 或开启中的 /hunt，会一并提示，传 all=true 可全部停止。',
+      description: '立即停止正在进行的动作（导航、挖掘、建造以及在途/排队的 /give 交易与收货）。自动战斗不受影响，会继续还手。若 /hunt 狩猎仍在开启，会一并提示，传 all=true 可连同 /hunt 全部停止。',
       parameters: {
-        all: { type: 'boolean', description: 'true 时连同排队中的 /give 与 /hunt 狩猎一并停止，默认 false' },
+        all: { type: 'boolean', description: 'true 时连同 /hunt 狩猎一并停止，默认 false' },
       },
       output: TEXT_OUT,
       isConcurrencySafe: () => true,
@@ -4248,7 +4273,7 @@ ${await whereNow()}`);
         const still = Array.isArray(r && r.still_active) && r.still_active.length > 0
           ? `\n注意：以下独立任务未受普通急停影响，仍在运行：${r.still_active.join('；')}`
           : '';
-        return TEXT((wantAll ? '已全停导航、挖掘、建造及 /give 队列与 /hunt，自动战斗还开着' : '已停止导航、挖掘和建造，自动战斗还开着') + still);
+        return TEXT((wantAll ? '已全停导航、挖掘、建造、在途 /give 及 /hunt，自动战斗还开着' : '已停止导航、挖掘、建造及在途 /give，自动战斗还开着') + still);
       },
     }));
 

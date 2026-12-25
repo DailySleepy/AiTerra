@@ -176,6 +176,13 @@ namespace AiTerra
 			Finish("stopped", why);
 		}
 
+		public static void OnPlayerDead()
+		{
+			if (!IsRunning) return;
+			if (RecedingNav.Active) RecedingNav.Stop();
+			Finish("failed", "player_dead");
+		}
+
 		static void Finish(string outcome, string reason)
 		{
 			_ph = Ph.Idle; Outcome = outcome; Reason = reason;
