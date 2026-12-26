@@ -425,6 +425,7 @@ namespace AiTerra
 			bool got = now.full > _water0.full || now.empty > _water0.empty || now.bottomless && !_water0.bottomless;
 			if (got)
 			{
+				Supply.CancelMyBucketOrders("直通车已拿到水桶续挖");
 				DiagLog.Write($"[hellevator] 等了 {_waterWait / 60} 秒,桶来了(水桶 {_water0.full}→{now.full} 空桶 {_water0.empty}→{now.empty} 无底 {now.bottomless}),续挖");
 				_ph = Ph.Travel; Outcome = "travel"; Reason = "";
 				_ropeNavTried = false; _ropeNavStage = 0; _arriveLoops = 0;
@@ -446,6 +447,8 @@ namespace AiTerra
 
 		static void Finish(string outcome, string reason)
 		{
+			if (_ph == Ph.WaitWater || outcome is "done" or "stopped")
+				Supply.CancelMyBucketOrders($"直通车结束({outcome})");
 			Outcome = outcome;
 			Reason = reason;
 			_ph = outcome == "done" ? Ph.Done : Ph.Idle;

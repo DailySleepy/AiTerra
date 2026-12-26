@@ -33,6 +33,132 @@ namespace AiTerra
 	{
 		public const byte Pk = 214;
 		const byte PkReq = 0, PkReply = 1, PkOpened = 2, PkStashList = 3, PkStashChests = 4, PkStashNote = 5;
+		const byte PkClaim = 6, PkRelease = 7, PkCheck = 8, PkUpdate = 9;
+		const long ClaimLeaseMs = 180 * 1000, ClientGoneKeepMs = 60 * 1000;
+
+		// 服务端权威箱子认领表: (x,y) -> (whoAmI, name, expireMs);以及服务端已知存活箱子集合(用于检测任意玩家挖走并实时广播)
+		static readonly Dictionary<(int x, int y), (int who, string name, long expireMs)> _serverClaims = new();
+		static HashSet<(int x, int y)> _serverLiveChests;
+		// 客户端缓存:队友正在前往的箱子 & 最近被挖走的箱子
+		static readonly Dictionary<(int x, int y), (string name, long expireMs)> _clientClaims = new();
+		static readonly Dictionary<(int x, int y), long> _clientGone = new();
+
+		public static void ClearRuntimeState()
+		{
+			_serverClaims.Clear();
+			_serverLiveChests = null;
+			_clientClaims.Clear();
+			_clientGone.Clear();
+			_replies.Clear();
+		}
+
+		public static bool SectionReadyPublic(int x, int y) => SectionReady(x, y);
+
+		public static bool IsClaimedByOther(int x, int y, out string who)
+		{
+			who = null;
+			if (_clientClaims.TryGetValue((x, y), out var c))
+			{
+				if (EventBus.NowMs() < c.expireMs) { who = c.name; return true; }
+				_clientClaims.Remove((x, y));
+			}
+			return false;
+		}
+
+		public static bool IsRecentlyGone(int x, int y)
+		{
+			if (_clientGone.TryGetValue((x, y), out long ms))
+			{
+				if (EventBus.NowMs() - ms < ClientGoneKeepMs) return true;
+				_clientGone.Remove((x, y));
+			}
+			return false;
+		}
+
+		public static void NotifyClaim(int x, int y)
+		{
+			if (Main.netMode != NetmodeID.MultiplayerClient) return;
+			var pk = ModContent.GetInstance<AiTerra>().GetPacket();
+			pk.Write(Pk); pk.Write(PkClaim); pk.Write(0); pk.Write(x + "," + y);
+			pk.Send();
+		}
+
+		public static void NotifyRelease(int x, int y, bool gone = false)
+		{
+			if (Main.netMode != NetmodeID.MultiplayerClient) return;
+			var pk = ModContent.GetInstance<AiTerra>().GetPacket();
+			pk.Write(Pk); pk.Write(PkRelease); pk.Write(gone ? 1 : 0); pk.Write(x + "," + y);
+			pk.Send();
+		}
+
+		static void BroadcastUpdate(int x, int y, string state, string by, int ignore = -1)
+		{
+			if (Main.netMode != NetmodeID.Server) return;
+			var pk = ModContent.GetInstance<AiTerra>().GetPacket();
+			pk.Write(Pk); pk.Write(PkUpdate); pk.Write(0);
+			pk.Write($"{x},{y},{state},{by ?? ""}");
+			pk.Send(-1, ignore);
+		}
+
+		// 服务端每 0.5 秒巡检:① 清理过期/离线/死亡认领;② 检测任意箱子从 Main.chest 消失并向全服实时广播 gone
+		public static void ServerTick()
+		{
+			if (Main.netMode != NetmodeID.Server) return;
+			long now = EventBus.NowMs();
+			var current = new HashSet<(int x, int y)>();
+			for (int i = 0; i < Main.maxChests; i++)
+			{
+				var ch = Main.chest[i];
+				if (ch == null || !WorldGen.InWorld(ch.x, ch.y)) continue;
+				var tile = Main.tile[ch.x, ch.y];
+				if (!tile.HasTile || (tile.TileType != C1 && tile.TileType != C2)) continue;
+				current.Add((ch.x, ch.y));
+			}
+			if (_serverLiveChests != null)
+			{
+				foreach (var old in _serverLiveChests)
+				{
+					if (current.Contains(old)) continue;
+					string by = "";
+					if (_serverClaims.Remove(old, out var cl)) by = cl.name;
+					BroadcastUpdate(old.x, old.y, "gone", by);
+				}
+			}
+			_serverLiveChests = current;
+
+			if (_serverClaims.Count > 0)
+			{
+				foreach (var kv in _serverClaims.ToList())
+				{
+					var (who, _, exp) = kv.Value;
+					var pl = who >= 0 && who < Main.maxPlayers ? Main.player[who] : null;
+					bool deadOrOff = pl == null || !pl.active || pl.dead;
+					if (!current.Contains(kv.Key))
+					{
+						_serverClaims.Remove(kv.Key);
+						BroadcastUpdate(kv.Key.x, kv.Key.y, "gone", kv.Value.name);
+					}
+					else if (deadOrOff || now >= exp)
+					{
+						_serverClaims.Remove(kv.Key);
+						BroadcastUpdate(kv.Key.x, kv.Key.y, "released", kv.Value.name);
+					}
+				}
+			}
+		}
+
+		static string ServerClaimerOf(int x, int y, int requesterWho)
+		{
+			if (!_serverClaims.TryGetValue((x, y), out var cl)) return null;
+			if (cl.who == requesterWho) return null;
+			var pl = cl.who >= 0 && cl.who < Main.maxPlayers ? Main.player[cl.who] : null;
+			if (pl == null || !pl.active || pl.dead || EventBus.NowMs() >= cl.expireMs)
+			{
+				_serverClaims.Remove((x, y));
+				return null;
+			}
+			return cl.name;
+		}
 
 		// 联机时把新经手的储物箱坐标上报服务器账本,重启后不丢记录
 		public static void NoteStash(int x, int y)
@@ -289,6 +415,7 @@ namespace AiTerra
 			public bool Seen { get; set; }    // 有人开过
 			public bool Home { get; set; }    // 自己家附近(储物箱)
 			public string By { get; set; }    // 谁开过
+			public string ClaimedBy { get; set; }   // 哪位队友正在前往开这个箱子
 			public bool Has { get; set; }     // 里面有要找的物品(读得到内容的才算)
 			public int[] It { get; set; }     // type,stack,prefix 三个一组;读不到 = null
 		}
@@ -353,6 +480,7 @@ namespace AiTerra
 					X = ch.x, Y = ch.y, T = tile.TileType, S = style, Dg = dg,
 					D = Math.Round(Math.Sqrt((ch.x + 1 - px) * (ch.x + 1 - px) + (ch.y + 1 - py) * (ch.y + 1 - py)), 1),
 					Lk = Chest.IsLocked(ch.x, ch.y), Seen = seen, By = by, Home = home,
+					ClaimedBy = Main.netMode == NetmodeID.Server ? ServerClaimerOf(ch.x, ch.y, p.whoAmI) : null,
 				};
 				bool readable = seen || q.Peek;
 				if (readable && ch.item != null)
@@ -378,8 +506,8 @@ namespace AiTerra
 					raw.Counts.Add(new RawKindCount
 					{
 						K = g.Key, Total = list.Count, Unseen = list.Count(c => !c.Seen), Locked = list.Count(c => c.Lk), Home = list.Count(c => c.Home),
-						Opened = list.Count(c => c.Seen && !c.Home), NearOpened = Slim(list.FirstOrDefault(c => c.Seen && !c.Home)),
-						Near = Slim(list.FirstOrDefault()), NearUnseen = Slim(list.FirstOrDefault(c => !c.Seen)),
+						Opened = list.Count(c => c.Seen && !c.Home), NearOpened = Slim(list.FirstOrDefault(c => c.Seen && !c.Home && string.IsNullOrEmpty(c.ClaimedBy)) ?? list.FirstOrDefault(c => c.Seen && !c.Home)),
+						Near = Slim(list.FirstOrDefault()), NearUnseen = Slim(list.FirstOrDefault(c => !c.Seen && string.IsNullOrEmpty(c.ClaimedBy)) ?? list.FirstOrDefault(c => !c.Seen)),
 					});
 				}
 				return raw;
@@ -393,12 +521,12 @@ namespace AiTerra
 			raw.Matched = match.Count;
 			raw.MatchedUnseen = match.Count(c => !c.Seen);
 			raw.Chests = match.Where(c => (q.MaxDist <= 0 || c.D <= q.MaxDist) && (!q.Unopened || !c.Seen) && (!q.Opened || (c.Seen && !c.Home)))
-				.OrderBy(c => c.D).Take(q.N).ToList();
+				.OrderBy(c => string.IsNullOrEmpty(c.ClaimedBy) ? 0 : 1).ThenBy(c => c.D).Take(q.N).ToList();
 			// 按物品找时,候选种类里的箱子不带内容(上面 Holding 已经列了装着的)
 			return raw;
 		}
 
-		static RawChest Slim(RawChest c) => c == null ? null : new RawChest { X = c.X, Y = c.Y, T = c.T, S = c.S, D = c.D, Lk = c.Lk, Dg = c.Dg, Seen = c.Seen, By = c.By, Home = c.Home };
+		static RawChest Slim(RawChest c) => c == null ? null : new RawChest { X = c.X, Y = c.Y, T = c.T, S = c.S, D = c.D, Lk = c.Lk, Dg = c.Dg, Seen = c.Seen, By = c.By, ClaimedBy = c.ClaimedBy, Home = c.Home };
 
 		// ======================= 联机:储物箱清单与账本查询 =======================
 		sealed class StashBox
@@ -724,7 +852,64 @@ namespace AiTerra
 				if (xy.Length == 2 && int.TryParse(xy[0], out int ox) && int.TryParse(xy[1], out int oy))
 				{
 					int ci = Chest.FindChest(ox, oy);
-					if (ci >= 0 && Main.player[sender] is { } who) ChestSeen.Note(ox, oy, who.name);
+					if (ci >= 0 && Main.player[sender] is { } who)
+					{
+						ChestSeen.Note(ox, oy, who.name);
+						BroadcastUpdate(ox, oy, "opened", who.name, ignore: sender);
+					}
+				}
+			}
+			else if (op == PkClaim && Main.netMode == NetmodeID.Server)
+			{
+				var xy = body.Split(',');
+				if (xy.Length == 2 && int.TryParse(xy[0], out int cx) && int.TryParse(xy[1], out int cy))
+				{
+					if (Chest.FindChest(cx, cy) < 0)
+					{
+						BroadcastUpdate(cx, cy, "gone", "");
+					}
+					else if (Main.player[sender] is { } who)
+					{
+						_serverClaims[(cx, cy)] = (sender, who.name, EventBus.NowMs() + ClaimLeaseMs);
+						BroadcastUpdate(cx, cy, "claimed", who.name, ignore: sender);
+					}
+				}
+			}
+			else if (op == PkRelease && Main.netMode == NetmodeID.Server)
+			{
+				var xy = body.Split(',');
+				if (xy.Length == 2 && int.TryParse(xy[0], out int rx) && int.TryParse(xy[1], out int ry))
+				{
+					string whoName = Main.player[sender]?.name ?? "";
+					if (_serverClaims.TryGetValue((rx, ry), out var cl) && cl.who == sender)
+						_serverClaims.Remove((rx, ry));
+					bool gone = id == 1 || Chest.FindChest(rx, ry) < 0;
+					if (gone) _serverLiveChests?.Remove((rx, ry));
+					BroadcastUpdate(rx, ry, gone ? "gone" : "released", whoName, ignore: sender);
+				}
+			}
+			else if (op == PkCheck && Main.netMode == NetmodeID.Server)
+			{
+				string reply = ServerCheckChest(sender, body);
+				var pk = ModContent.GetInstance<AiTerra>().GetPacket();
+				pk.Write(Pk); pk.Write(PkReply); pk.Write(id); pk.Write(reply);
+				pk.Send(sender);
+			}
+			else if (op == PkUpdate && Main.netMode == NetmodeID.MultiplayerClient)
+			{
+				var parts = body.Split(',', 4);
+				if (parts.Length >= 3 && int.TryParse(parts[0], out int ux) && int.TryParse(parts[1], out int uy))
+				{
+					string st = parts[2];
+					string by = parts.Length >= 4 ? parts[3] : "";
+					if (st == "claimed") _clientClaims[(ux, uy)] = (by, EventBus.NowMs() + ClaimLeaseMs);
+					else if (st == "released") _clientClaims.Remove((ux, uy));
+					else if (st == "gone")
+					{
+						_clientClaims.Remove((ux, uy));
+						_clientGone[(ux, uy)] = EventBus.NowMs();
+						TreasureGrab.OnServerChestGone(ux, uy, by);
+					}
 				}
 			}
 			else if (op == PkStashNote && Main.netMode == NetmodeID.Server)
@@ -1013,6 +1198,7 @@ namespace AiTerra
 				key = key > 0 ? $"{KeyName(key)}(身上{haveKeys}把{(key == ItemID.ShadowKey ? ",不消耗" : ",开一个用掉一把")}{(BiomeLock(c.X, c.Y) && !NPC.downedPlantBoss ? ",要先打过世纪之花" : "")})" : null,
 				state,
 				opened_by = string.IsNullOrEmpty(c.By) ? null : c.By,
+				claimed_by = string.IsNullOrEmpty(c.ClaimedBy) ? null : c.ClaimedBy,
 				stash = stash ? true : (bool?)null,
 				trap = c.T == C2 && c.S == 4 ? "死人宝箱:原版开箱会触发连着的陷阱(爆炸/飞镖/巨石),联机开一定触发。先看周围电线,或者开完立刻跑" : null,
 				items,
@@ -1078,6 +1264,81 @@ namespace AiTerra
 			rule = "默认只读有人开过的箱子的内容(11-05 主播:开锁前读内容算作弊)。peek:true 才读没开过的。",
 		};
 
+		// ======================= 联机 /chest_take 服务端预检 =======================
+		sealed class CheckReply
+		{
+			public bool Exists { get; set; }
+			public int Ax { get; set; }
+			public int Ay { get; set; }
+			public bool Locked { get; set; }
+			public int Key { get; set; }
+			public bool BiomeLock { get; set; }
+			public bool Home { get; set; }
+			public bool Opened { get; set; }
+			public bool Empty { get; set; }
+			public string ClaimedBy { get; set; }
+		}
+
+		static string ServerCheckChest(int sender, string body)
+		{
+			var rep = new CheckReply();
+			var xy = (body ?? "").Split(',');
+			if (xy.Length < 2 || !int.TryParse(xy[0], out int x) || !int.TryParse(xy[1], out int y) || !WorldGen.InWorld(x, y))
+				return JsonSerializer.Serialize(rep, RawJson);
+			int ax = x, ay = y;
+			bool found = false;
+			if (ContainerAt(x, y)) { (ax, ay) = AnchorOf(x, y); found = true; }
+			else
+			{
+				int best = int.MaxValue;
+				for (int dy = -NearCells; dy <= NearCells; dy++)
+					for (int dx = -NearCells; dx <= NearCells; dx++)
+					{
+						int cx = x + dx, cy = y + dy;
+						if (!ContainerAt(cx, cy)) continue;
+						int d = Math.Abs(dx) + Math.Abs(dy);
+						if (d >= best) continue;
+						best = d; (ax, ay) = AnchorOf(cx, cy); found = true;
+					}
+			}
+			int ci = found ? Chest.FindChest(ax, ay) : -1;
+			if (!found || ci < 0 || Main.chest[ci] == null) return JsonSerializer.Serialize(rep, RawJson);
+			var ch = Main.chest[ci];
+			rep.Exists = true; rep.Ax = ax; rep.Ay = ay;
+			rep.Locked = Chest.IsLocked(ax, ay);
+			rep.Key = rep.Locked ? KeyFor(ax, ay) : 0;
+			rep.BiomeLock = rep.Locked && BiomeLock(ax, ay);
+			rep.Home = AtHome(HomeAnchors(), ax, ay);
+			rep.Empty = ch.item == null || ch.item.All(it => it == null || it.IsAir || it.stack <= 0);
+			rep.Opened = ChestSeen.Who(ax, ay) != null || rep.Empty;
+			rep.ClaimedBy = ServerClaimerOf(ax, ay, sender);
+			return JsonSerializer.Serialize(rep, RawJson);
+		}
+
+		static CheckReply FetchCheck(int x, int y)
+		{
+			if (Main.netMode != NetmodeID.MultiplayerClient || MainThread.IsCurrent) return null;
+			int id = System.Threading.Interlocked.Increment(ref _seq);
+			if (!HttpServerSystem.OnMain(() =>
+			{
+				var pk = ModContent.GetInstance<AiTerra>().GetPacket();
+				pk.Write(Pk); pk.Write(PkCheck); pk.Write(id); pk.Write(x + "," + y);
+				pk.Send();
+				return true;
+			}, out _, 2500)) return null;
+			var sw = System.Diagnostics.Stopwatch.StartNew();
+			while (sw.ElapsedMilliseconds < 3000)
+			{
+				if (_replies.TryRemove(id, out string body))
+				{
+					try { return JsonSerializer.Deserialize<CheckReply>(body, RawJson); }
+					catch { return null; }
+				}
+				System.Threading.Thread.Sleep(15);
+			}
+			return null;
+		}
+
 		// ======================= 去拿 =======================
 		static (int, string) Take(JsonElement o)
 		{
@@ -1086,6 +1347,20 @@ namespace AiTerra
 			string itemText = Str(o, "item") ?? Str(o, "name");
 			int count = Int(o, "count", int.MaxValue);
 			bool keep = Bool(o, "keep_chest");
+			bool force = Bool(o, "force");
+
+			// 联机 HTTP 线程先向服务器做轻量预检:远处未加载的箱子若已被队友挖走或已有队友正在前往,当场秒回不白跑
+			CheckReply serverCheck = Main.netMode == NetmodeID.MultiplayerClient && !MainThread.IsCurrent ? FetchCheck(x, y) : null;
+			if (serverCheck != null)
+			{
+				if (!serverCheck.Exists)
+					return Fail("no_chest", $"({x},{y}) 服务器确认已没有箱子(可能刚被队友开完挖走),请重新 /find_chests 获取最新列表");
+				if (!force && !serverCheck.Home && !string.IsNullOrEmpty(serverCheck.ClaimedBy))
+					return Fail("chest_claimed", $"({serverCheck.Ax},{serverCheck.Ay}) 队友「{serverCheck.ClaimedBy}」正在前往开这个箱子,避免白跑撞车请换下一个(重新 /find_chests);确要同去请加 \"force\":true", 409);
+				x = serverCheck.Ax;
+				y = serverCheck.Ay;
+			}
+
 			return Game(() =>
 			{
 				// 【上一个还没完就回 busy】(11-20 联机第六天 bug 11:连发 /chest_take 回空 body 的 500)。
@@ -1104,17 +1379,19 @@ namespace AiTerra
 				// 11-30 bug 9:认箱子改走 ResolveChest(2x2 任一格都认;给的格不是就就近几格找;联机客户端这一片还没加载就照坐标走过去)
 				string bad = ResolveChest(x, y, out int ax, out int ay, out string resolveNote);
 				if (bad != null) return Fail("no_chest", bad);
-				// 锁着的:先看钥匙,别走几百格过去才发现开不了
-				if (Chest.IsLocked(ax, ay))
+				// 锁着的(含远距离服务器预检结果):先看钥匙,别走几百格过去才发现开不了
+				bool isLocked = (serverCheck != null && serverCheck.Locked) || (SectionReady(ax, ay) && Chest.IsLocked(ax, ay));
+				if (isLocked)
 				{
-					int key = KeyFor(ax, ay);
-					if (BiomeLock(ax, ay) && !NPC.downedPlantBoss) return Fail("locked", "生物群系箱要先打过世纪之花才开得了");
-					if (CountKeys(Main.LocalPlayer, key) <= 0) return Fail("locked", $"锁着,要{KeyName(key)},身上没有。{KeyWhere(Main.LocalPlayer, key)}");
+					int key = serverCheck != null && serverCheck.Key > 0 ? serverCheck.Key : KeyFor(ax, ay);
+					bool bioLock = (serverCheck != null && serverCheck.BiomeLock) || (SectionReady(ax, ay) && BiomeLock(ax, ay));
+					if (bioLock && !NPC.downedPlantBoss) return Fail("locked", "生物群系箱要先打过世纪之花才开得了");
+					if (key > 0 && CountKeys(Main.LocalPlayer, key) <= 0) return Fail("locked", $"锁着,要{KeyName(key)},身上没有。{KeyWhere(Main.LocalPlayer, key)}");
 				}
 				// 11-25 克 8:从家里储物箱拿药水,背包满,/chest_take 照"开过的箱子"那套把整箱杂物都掏进背包("其余掏空了"),
 				// 紧接着自动存箱又把背包里的药水存回箱子。家/NPC 房子/晶塔附近的箱子是自己的储物箱:只拿点名的那件,不掏空、不挖;没点名就不动
 				string homeNote = null;
-				if (AtHome(HomeAnchors(), ax, ay))
+				if ((serverCheck != null && serverCheck.Home) || AtHome(HomeAnchors(), ax, ay))
 				{
 					if (item <= 0) return Fail("home_chest", $"({ax},{ay}) 是家里的储物箱:要点名拿什么({{\"item\":\"名字\",\"count\":N}}),不整箱掏空");
 					if (!keep) homeNote = "家里的储物箱:只拿这件,不掏空、不挖";
@@ -1228,7 +1505,10 @@ namespace AiTerra
 
 		public override void PostUpdateEverything()
 		{
-			if (Main.netMode == NetmodeID.MultiplayerClient || Main.GameUpdateCount % 5 != 0) return;
+			if (Main.netMode == NetmodeID.MultiplayerClient) return;
+			if (Main.netMode == NetmodeID.Server && Main.GameUpdateCount % 30 == 0)
+				ChestFinder.ServerTick();
+			if (Main.GameUpdateCount % 5 != 0) return;
 			for (int i = 0; i < Main.maxPlayers; i++)
 			{
 				var pl = Main.player[i];
@@ -1262,6 +1542,7 @@ namespace AiTerra
 			lock (_lock) _seen = d;
 		}
 
-		public override void ClearWorld() { lock (_lock) _seen = new(); }
+		public override void ClearWorld() { lock (_lock) _seen = new(); ChestFinder.ClearRuntimeState(); }
+		public override void OnWorldUnload() => ChestFinder.ClearRuntimeState();
 	}
 }

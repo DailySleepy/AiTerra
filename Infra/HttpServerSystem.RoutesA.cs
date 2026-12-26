@@ -255,12 +255,13 @@ namespace AiTerra
 			{
 				int? who = r.Int("who");
 				string op = r.Str("op") ?? (who != null ? "go" : "list");
+				bool force = r.Is("force", true);
 				return Main503((() =>
 				{
 					if (op == "go")
 					{
-						if (!RescueNpc.Start(who, out string why))
-							return (409, "{\"ok\":false,\"error\":\"" + why + "\",\"status\":" + RescueNpc.ListJson() + "}");
+						if (!RescueNpc.Start(who, out string why, force: force))
+							return (409, "{\"ok\":false,\"error\":\"" + Esc(why) + "\",\"status\":" + RescueNpc.ListJson() + "}");
 						var sb = new StringBuilder("{\"ok\":true,\"accepted\":true");
 						if (RescueNpc.Approaching) sb.Append(",\"walking_to_last_seen\":true,\"detail\":\"").Append(Esc(RescueNpc.ApproachNote)).Append('"');
 						sb.Append(",\"note\":\"等 task_done(task=rescue_npc)\",\"status\":").Append(RescueNpc.ListJson()).Append('}');

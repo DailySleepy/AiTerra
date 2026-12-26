@@ -16,8 +16,8 @@ namespace AiTerra
 		static readonly Dictionary<string, string> Cards = new(StringComparer.OrdinalIgnoreCase)
 		{
 			["give"] = "POST /give — 当面把背包物品交给队友。\n"
-				+ "参数: item(必填,兼容 name/item_name,支持中英文名/数字ID) | count(兼容 qty/amount,0=全部) | to(兼容 who,队友名,不填优先选最近AI队友) | slot(可选,精确指定背包格0~57;不填优先交无前缀/非收藏格) | keep_favorited(bool) | force(bool)。\n"
-				+ "防呆: 传入未识别字段直接 400 拒绝,绝不静默兜底。连发会排队,每单结束推 task_done(task=give)。\n"
+				+ "参数: item(必填,兼容 name/item_name,支持中英文名/数字ID) | count(兼容 qty/amount,0=全部) | to(兼容 who,队友名,不填优先选最近AI队友) | slot(可选,精确指定背包格0~57;不填优先交无前缀/非收藏格) | keep_favorited(bool) | force(bool,允许交出收藏格) | allow_duplicate(bool,跳过重复补给护栏)。\n"
+				+ "防呆: 传入未识别字段直接 400 拒绝,绝不静默兜底;命中队友已认领或刚满足的补给单会 409 duplicate_supply 拦下(传 allow_duplicate:true 放行)。连发会排队,每单结束推 task_done(task=give)。\n"
 				+ "示例: {\"item\":\"木材\",\"count\":50,\"to\":\"ChonkyWhale\"} 或 {\"slot\":12,\"to\":\"HydroNeko\"}。取消队列: /give_stop。",
 
 			["stash_take"] = "POST /stash_take — 从附近箱子取出指定物品。\n"

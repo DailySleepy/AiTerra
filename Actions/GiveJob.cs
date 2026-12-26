@@ -28,6 +28,12 @@ public class GiveJob : ModSystem
 	public static string Outcome = "idle";   // idle running done failed stopped
 	public static string Reason = "";
 	public static bool IsRunning => Outcome == "running";
+	// 关联的补给工单 ID(0 = 普通交易),供 Supply 撤单时中止尚未扔出的自动补给及送达/失败回写
+	public static int ActiveSupplyOrderId => _supplyOrderId;
+	public static bool IsAutoSupply => _isAutoSupply;
+	public static int GivenCount => _given;
+	static int _supplyOrderId;
+	static bool _isAutoSupply;
 
 	// 收的一方
 	public static string RecvOutcome = "idle";
@@ -95,6 +101,7 @@ public class GiveJob : ModSystem
 	public override void OnWorldUnload()
 	{
 		Outcome = "idle"; RecvOutcome = "idle"; _ph = Ph.Idle; _mate = -1; _rFrom = -1; _gifts.Clear(); _queue.Clear(); _queueWait = 0;
+		_supplyOrderId = 0; _isAutoSupply = false;
 		_ownsNav = false; _ownNavGoal = default; _rOwnsNav = false; _rOwnNavGoal = default; _waitBusyLogged = false;
 		if (_broomPaused) { _broomPaused = false; global::AiTerra.Nav.Game.NavSnapshot.UseBroom = true; }
 	}
@@ -415,7 +422,8 @@ public class GiveJob : ModSystem
 
 	// keepFav:true = 收藏格不给(HTTP {"keep_favorited":true});默认点名的东西收藏格也给
 	// fromQueue:队里排的那单开始(QueueTick),不清队列;slot>=0 优先从该背包格交出
-	public static bool Start(string item, int count, string to, out string why, bool keepFav = false, bool fromQueue = false, int slot = -1)
+	// checkSupplyGuard:HTTP 手动 /give 开启重复补给软拦截(allow_duplicate:true 时关闭)
+	public static bool Start(string item, int count, string to, out string why, bool keepFav = false, bool fromQueue = false, int slot = -1, bool checkSupplyGuard = false, bool allowDuplicate = false)
 	{
 		why = "";
 		var p = Main.LocalPlayer;
@@ -463,10 +471,24 @@ public class GiveJob : ModSystem
 			if (ai && !bestAi || ai == bestAi && d < bestD) { bestD = d; mate = i; bestAi = ai; }
 		}
 		if (mate < 0) { why = string.IsNullOrEmpty(to) ? "没有活着的队友" : $"没有叫 {to} 的队友(或它死了)"; return false; }
+		int matchedOrder = 0, remNeed = 0;
+		if (checkSupplyGuard)
+		{
+			int actualQty = Math.Min(count <= 0 ? have : count, have);
+			bool dup = Supply.CheckDuplicateGive(mate, type, actualQty, out string dupWhy, out matchedOrder, out remNeed);
+			if (dup && !allowDuplicate)
+			{
+				why = dupWhy;
+				return false;
+			}
+			if (matchedOrder > 0)
+				Supply.AutoClaimForManualGive(matchedOrder, type, actualQty);
+		}
 		{
 			var mm = Main.player[mate];
 			PickNote = !string.IsNullOrEmpty(to) ? $"给 {mm.name}(离我 {bestD} 格)"
 				: $"没写 to,选了 {mm.name}(离我 {bestD} 格,{(bestAi ? "AI 队友优先" : "没有 AI 队友,挑最近的人")});要给别人就写 \"to\":\"角色名\"";
+			if (remNeed > 0) PickNote += $";已关联补给工单 #{matchedOrder}(当前剩余缺口 {remNeed} 个)";
 			if (TeamStatus.PosStale(mate)) PickNote += $";注意:{mm.name} 的位置{(TeamStatus.PosAgeSec(mate) is int pa && pa >= 0 ? $" {pa} 秒" : "一直")}没同步过来,我看到的可能是它之前待的地方";
 			// 12-04 #47:这里的格数是开单那一刻的;离得远会先传送/跟过去,给没给出去看 task_done 或 /give_status(mate 是现读的位置)
 			if (bestD > TpFarCells) PickNote += $";{bestD} 格是开单时的距离,远了我会先寻路/传送过去,不是给不了";
@@ -478,6 +500,8 @@ public class GiveJob : ModSystem
 		_more.Clear(); _doneNotes = "";
 		_fav = !keepFav;
 		_slot = slot;
+		_supplyOrderId = matchedOrder;
+		_isAutoSupply = false;
 		StartOne(mate, type, count);
 		return true;
 	}
@@ -515,14 +539,14 @@ public class GiveJob : ModSystem
 	// 每单照常推 task_done(task=give)。上一单结束后隔 QueueGapFrames 帧再开下一单(TaskWatcher 每帧比 Outcome,
 	// 当帧就开下一单它会看不到 done,上一单的 task_done 就丢了)。/give_stop 连队列一起清。
 	// 别的代码直接调 Start(渔夫任务、Supply 走 StartMany)照旧:顶掉在跑的那单、清空队列,原因里写清楚
-	sealed class Pending { public string Item, To; public int Count; public bool KeepFav; public string Name; public int Slot = -1; }
+	sealed class Pending { public string Item, To; public int Count; public bool KeepFav; public string Name; public int Slot = -1; public bool AllowDuplicate; }
 	static readonly Queue<Pending> _queue = new();
 	static int _queueWait;
 	const int QueueGapFrames = 3, MaxQueue = 20;
 
 	// 排一单(HTTP /give 用)。先做 Start 那几样能当场判的检查(物品认得、身上有、队友在),别排了一单到时候才报"认不出"。
 	// 返回 false = 当场就给不了,why 是原因;true = 排上了,pos = 排第几(1 = 下一单就是它)
-	static bool Enqueue(string item, int count, string to, bool keepFav, out string why, out int pos, int slot = -1)
+	static bool Enqueue(string item, int count, string to, bool keepFav, out string why, out int pos, int slot = -1, bool allowDuplicate = false)
 	{
 		why = ""; pos = 0;
 		var p = Main.LocalPlayer;
@@ -548,7 +572,8 @@ public class GiveJob : ModSystem
 			type = int.TryParse(item, out int id) ? id : HttpServerSystem.ResolveItemNamePublic(item);
 			if (type <= 0) { why = "认不出物品:" + item + CandText(item); return false; }
 		}
-		if (Have(p, type, !keepFav) <= 0)
+		int have = Have(p, type, !keepFav);
+		if (have <= 0)
 		{
 			string nm = Lang.GetItemNameValue(type);
 			int favN = Have(p, type, true);
@@ -556,17 +581,23 @@ public class GiveJob : ModSystem
 				: $"身上没有 {nm}" + Elsewhere(p, type, to);
 			return false;
 		}
-		if (!string.IsNullOrEmpty(to))
+		int mate = -1, bestD = int.MaxValue;
+		bool bestAi = false;
+		for (int i = 0; i < Main.maxPlayers; i++)
 		{
-			bool found = false;
-			for (int i = 0; i < Main.maxPlayers && !found; i++)
-			{
-				var m = Main.player[i];
-				found = i != Main.myPlayer && m != null && m.active && string.Equals(m.name, to, StringComparison.OrdinalIgnoreCase);
-			}
-			if (!found) { why = $"没有叫 {to} 的队友"; return false; }
+			var m = Main.player[i];
+			if (i == Main.myPlayer || m == null || !m.active || m.dead) continue;
+			if (!string.IsNullOrEmpty(to) && !string.Equals(m.name, to, StringComparison.OrdinalIgnoreCase)) continue;
+			int d = Tiles(p, m);
+			bool ai = string.IsNullOrEmpty(to) && TeamStatus.IsAi(i);
+			if (ai && !bestAi || ai == bestAi && d < bestD) { bestD = d; mate = i; bestAi = ai; }
 		}
-		_queue.Enqueue(new Pending { Item = string.IsNullOrEmpty(item) ? type.ToString() : item, To = to, Count = count, KeepFav = keepFav, Name = Lang.GetItemNameValue(type), Slot = slot });
+		if (mate < 0) { why = string.IsNullOrEmpty(to) ? "没有活着的队友" : $"没有叫 {to} 的队友"; return false; }
+		int actualQty = Math.Min(count <= 0 ? have : count, have);
+		bool dup = Supply.CheckDuplicateGive(mate, type, actualQty, out string dupWhy, out int orderId, out _);
+		if (dup && !allowDuplicate) { why = dupWhy; return false; }
+		if (orderId > 0) Supply.AutoClaimForManualGive(orderId, type, actualQty);
+		_queue.Enqueue(new Pending { Item = string.IsNullOrEmpty(item) ? type.ToString() : item, To = to, Count = count, KeepFav = keepFav, Name = Lang.GetItemNameValue(type), Slot = slot, AllowDuplicate = allowDuplicate });
 		pos = _queue.Count;
 		DiagLog.Write($"[trade] /give 排队:{Lang.GetItemNameValue(type)} x{(count <= 0 ? "全部" : count.ToString())} 排第 {pos}(在给的:{_itemName} x{_count})");
 		return true;
@@ -579,7 +610,7 @@ public class GiveJob : ModSystem
 		if (++_queueWait < QueueGapFrames) return;
 		_queueWait = 0;
 		var next = _queue.Dequeue();
-		if (Start(next.Item, next.Count, next.To, out string why, next.KeepFav, fromQueue: true, slot: next.Slot))
+		if (Start(next.Item, next.Count, next.To, out string why, next.KeepFav, fromQueue: true, slot: next.Slot, checkSupplyGuard: true, allowDuplicate: next.AllowDuplicate))
 		{
 			DiagLog.Write($"[trade] 排队的 /give 开始:{next.Name}(队里还剩 {_queue.Count} 单)");
 			return;
@@ -599,7 +630,7 @@ public class GiveJob : ModSystem
 	static readonly Queue<(int type, int count)> _more = new();
 	static string _doneNotes = "";
 
-	public static bool StartMany(int mate, List<(int type, int count)> items, out string why)
+	public static bool StartMany(int mate, List<(int type, int count)> items, out string why, int supplyOrderId = 0)
 	{
 		why = "";
 		var p = Main.LocalPlayer;
@@ -607,8 +638,10 @@ public class GiveJob : ModSystem
 		if (IsRunning) { why = "正在给别人东西"; return false; }
 		_more.Clear(); _doneNotes = "";
 		_fav = false;   // 自动补给不动收藏格
+		_supplyOrderId = supplyOrderId;
+		_isAutoSupply = true;
 		foreach (var it in items) if (Have(p, it.type, false) > 0) _more.Enqueue(it);
-		if (_more.Count == 0) { why = "身上一样都没有"; return false; }
+		if (_more.Count == 0) { _supplyOrderId = 0; _isAutoSupply = false; why = "身上一样都没有"; return false; }
 		var first = _more.Dequeue();
 		StartOne(mate, first.type, first.count);
 		return true;
@@ -768,6 +801,13 @@ public class GiveJob : ModSystem
 			}
 		}
 		DiagLog.Write($"[trade] 给:{outcome} {reason}");
+		if (_supplyOrderId > 0 && outcome == "done" && _type > 0)
+		{
+			var me2 = Main.LocalPlayer;
+			int lost2 = me2 != null && me2.active ? Math.Max(0, _startAll - Have(me2, _type, true)) : 0;
+			int delivered = Math.Max(_given, Math.Max(lost2, MateGain()));
+			if (delivered > 0) Supply.OnGiveItemDelivered(_supplyOrderId, _type, delivered);
+		}
 		// 还有下一样要给:同一个人、同一个地方接着来,任务不算结束
 		if (outcome == "done" && _more.Count > 0 && _mate >= 0 && Main.player[_mate]?.active == true)
 		{
@@ -777,6 +817,10 @@ public class GiveJob : ModSystem
 			Finish("done", "下一样身上没有了");
 			return;
 		}
+		if (_supplyOrderId > 0 && outcome != "done")
+			Supply.OnGiveFailed(_supplyOrderId, reason);
+		_supplyOrderId = 0;
+		_isAutoSupply = false;
 		if (_doneNotes.Length > 0) { reason = _doneNotes + ";" + reason; _doneNotes = ""; }
 		Outcome = outcome; Reason = reason; _ph = Ph.Idle;
 		ResumeBroom();
@@ -1657,13 +1701,13 @@ public class GiveJob : ModSystem
 	internal static (int Status, string Body) Dispatch(string path, string payload)
 	{
 		string item = "", to = ""; int count = 0; int slot = -1;
-		bool keepFav = false;
-		const string giveUsage = "POST /give {\"item\":\"木材\",\"count\":50,\"to\":\"队友名\",\"slot\":格号(可选),\"keep_favorited\":false}";
+		bool keepFav = false, allowDuplicate = false;
+		const string giveUsage = "POST /give {\"item\":\"木材\",\"count\":50,\"to\":\"队友名\",\"slot\":格号(可选),\"keep_favorited\":false,\"allow_duplicate\":false}";
 		if (path == "/give")
 		{
 			if (!JsonReq.TryParse(payload, out var req, out var jerr))
 				return HttpParams.BadJson(jerr, payload);
-			var unknown = req.UnknownKeys("item", "name", "item_name", "count", "qty", "amount", "to", "who", "slot", "keep_favorited", "force");
+			var unknown = req.UnknownKeys("item", "name", "item_name", "count", "qty", "amount", "to", "who", "slot", "keep_favorited", "force", "allow_duplicate");
 			if (unknown.Count > 0)
 				return JsonReq.UnknownKeysFail("give", unknown, giveUsage);
 
@@ -1697,6 +1741,13 @@ public class GiveJob : ModSystem
 					return Day2Http.Fail("bad_params", 400, new { detail = "force 必须为布尔值 true 或 false", usage = giveUsage, help = "GET /help?op=give" });
 				if (fVal.Value) keepFav = false;
 			}
+			if (req.Has("allow_duplicate"))
+			{
+				bool? adVal = req.Bool("allow_duplicate");
+				if (!adVal.HasValue)
+					return Day2Http.Fail("bad_params", 400, new { detail = "allow_duplicate 必须为布尔值 true 或 false", usage = giveUsage, help = "GET /help?op=give" });
+				allowDuplicate = adVal.Value;
+			}
 			if (item.Length == 0 && slot < 0)
 				return Day2Http.Fail("bad_params", 400, new { detail = "缺少 item(或 slot)", usage = giveUsage, help = "GET /help?op=give" });
 		}
@@ -1716,16 +1767,16 @@ public class GiveJob : ModSystem
 			if (IsRunning || _queue.Count > 0)
 			{
 				string now = IsRunning ? $"正在给 {(_mate >= 0 && Main.player[_mate] != null ? Main.player[_mate].name : "队友")} {_itemName} x{_count}" : "上一单刚结束,队里还有";
-				return Enqueue(item, count, to, keepFav, out string qwhy, out int pos, slot)
+				return Enqueue(item, count, to, keepFav, out string qwhy, out int pos, slot, allowDuplicate)
 					? (200, "{\"accepted\":true,\"queued\":true,\"position\":" + pos + ",\"note\":\"" + HttpServerSystem.JsonEscPublic(
 						$"{now},这一单排在第 {pos} 个,前面的给完自动接着给(不会顶掉前面的)。每单结束各推一条 task_done(task=give);/give_status 的 queue 看还排着哪些,/give_stop 连排队的一起取消")
 						+ "\",\"status\":" + StatusJson() + "}")
-					: (409, "{\"accepted\":false,\"reason\":\"" + HttpServerSystem.JsonEscPublic(qwhy) + "\"}");
+					: (409, "{\"accepted\":false," + (qwhy.StartsWith("duplicate_supply:") ? "\"error\":\"duplicate_supply\"," : "") + "\"reason\":\"" + HttpServerSystem.JsonEscPublic(qwhy) + "\"}");
 			}
-			return Start(item, count, to, out string why, keepFav, slot: slot)
+			return Start(item, count, to, out string why, keepFav, slot: slot, checkSupplyGuard: true, allowDuplicate: allowDuplicate)
 				? (200, "{\"accepted\":true,\"to\":\"" + HttpServerSystem.JsonEscPublic(_mate >= 0 && Main.player[_mate] != null ? Main.player[_mate].name : "") + "\",\"picked\":\"" + HttpServerSystem.JsonEscPublic(PickNote)
 					+ "\",\"note\":\"poll /give_status,结束有 task_done(task=give)。连发多个 /give 会排队按顺序给\",\"status\":" + StatusJson() + "}")
-				: (409, "{\"accepted\":false,\"reason\":\"" + HttpServerSystem.JsonEscPublic(why) + "\"}");
+				: (409, "{\"accepted\":false," + (why.StartsWith("duplicate_supply:") ? "\"error\":\"duplicate_supply\"," : "") + "\"reason\":\"" + HttpServerSystem.JsonEscPublic(why) + "\"}");
 		}, out var res, timeoutMs: 2500);
 		return ok ? res : Day2Http.Fail("game_busy", 503);
 	}

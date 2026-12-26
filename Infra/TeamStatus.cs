@@ -32,6 +32,25 @@ public class TeamStatus : ModSystem
 
 	// 队友(按玩家编号)最近一次报来的 doing/intent 和时间
 	static readonly Dictionary<int, (string doing, string intent, long ms)> _mates = new();
+	// 服务端同步记下每个 AI 客户端最近一次报来的状态,供 Supply/RescueNpc 等服务端协调模块选主责人与判忙闲
+	static readonly Dictionary<int, (string doing, string intent, long ms)> _serverMates = new();
+
+	public static bool ServerIsAi(int who) => _serverMates.TryGetValue(who, out var st) && EventBus.NowMs() - st.ms < 60000;
+	public static string ServerDoing(int who) => _serverMates.TryGetValue(who, out var st) && EventBus.NowMs() - st.ms < 30000 ? st.doing ?? "" : "";
+	public static bool ServerIsIdle(int who) => ServerDoing(who) == "闲着";
+	public static List<int> ServerAiPlayers(int excludeWho = -1)
+	{
+		var res = new List<int>();
+		long now = EventBus.NowMs();
+		for (int i = 0; i < Main.maxPlayers; i++)
+		{
+			if (i == excludeWho) continue;
+			var pl = Main.player[i];
+			if (pl == null || !pl.active || pl.dead) continue;
+			if (_serverMates.TryGetValue(i, out var st) && now - st.ms < 60000) res.Add(i);
+		}
+		return res;
+	}
 
 	// 联机房间里当前是否存在在线真人玩家(非自己、active、且不是发 TeamStatus 包的 AI 客户端)。
 	// 刚进世界前 4 秒宽限，避免还没收到 AI 队友的首包就把 AI 误判为真人。
@@ -143,7 +162,7 @@ public class TeamStatus : ModSystem
 	static readonly Dictionary<int, bool> _dead = new();
 	static readonly Dictionary<int, bool> _low = new();
 
-	public override void OnWorldLoad() { _mates.Clear(); _mateArena.Clear(); _dead.Clear(); _low.Clear(); _sentDoing = _sentIntent = null; _sentArena = (-1, -1, 0, -1, false); Intent = ""; Array.Clear(_posMs, 0, _posMs.Length); _joinMs = EventBus.NowMs(); }
+	public override void OnWorldLoad() { _mates.Clear(); _serverMates.Clear(); _mateArena.Clear(); _dead.Clear(); _low.Clear(); _sentDoing = _sentIntent = null; _sentArena = (-1, -1, 0, -1, false); Intent = ""; Array.Clear(_posMs, 0, _posMs.Length); _joinMs = EventBus.NowMs(); }
 	public override void OnWorldUnload() => OnWorldLoad();
 
 	// ───── 队友位置新不新鲜(11-28 G5,第 4 条:克照 /team 里真人 Nek 的位置 tp,主播其实已经回家了)─────
@@ -304,6 +323,7 @@ public class TeamStatus : ModSystem
 		if (Main.netMode == NetmodeID.Server)
 		{
 			if (sender < 0 || sender >= Main.maxPlayers) return;
+			_serverMates[sender] = (doing, intent, EventBus.NowMs());
 			var pk = ModContent.GetInstance<AiTerra>().GetPacket();
 			pk.Write(PacketId); pk.Write((byte)sender); pk.Write(doing); pk.Write(intent);
 			pk.Write(sx); pk.Write(sy); pk.Write(part); pk.Write(row); pk.Write(help);

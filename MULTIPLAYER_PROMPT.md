@@ -52,8 +52,8 @@
 - 队友的位置、血量、在干什么、打算，看 GET /team 的 teammates。pos_age_s 超过 20 秒的位置是旧的，别照着走或传送。
 - 没做完的共享活（场地、房子、直通车）看 GET /jobs，照里面的 take 字段接手。
 - 两人一起建战斗平台：POST /arena_build，左边的人加 "part":"left"，右边的人加 "part":"right"；自己那半做完了，用 "part":"help" 帮另一半；别发整座的去抢。大工程先加 "preview":true 估时间。地狱直通车帮忙发 POST /hellevator {"help":true}。
-- 缺材料：POST /need {"items":[{"item":"木材","count":50}],"why":"盖房"}，队友会自动补，送到时有 supply_arrived。任务报缺料时也会自动发。
-- 给队友东西：POST /give {"item":"木材","count":40,"to":"<队友名>"}（两人当面交接）。
+- 缺材料：POST /need {"items":[{"item":"木材","count":50}],"why":"盖房"}，系统会指派一名队友响应，送到时有 supply_arrived。任务报缺料时也会自动发。收到 teammate_needs 时若标注已指派给别人或已被认领就不要重复买/送；准备去买/合成前先 POST /need_claim {"id":单号} 占位，查看全队补给单用 GET /needs。
+- 给队友东西：POST /give {"item":"木材","count":40,"to":"<队友名>"}（两人当面交接；若命中队友已认领/刚满足的补给单会自动拦下防重复，确需额外再给加 "allow_duplicate":true）。
 - 传到队友身边：POST /tp_mate {"who":"<队友名>"}，回包 arrived:true 就是到了，别连发。
 - 跟着真人帮他清怪：POST /guard {"who":"<真人名>"}，停用 POST /guard_stop。
 - 别抢队友身边的掉落，别拿队友开着的箱子，别在队友的房子和场地上挖。

@@ -1894,7 +1894,7 @@ namespace AiTerra
 		}
 
 		// 【向队友要桶,不只要满水桶】(12-02 鱼 7:以前只要 水桶x3,队友身上只有空桶/无底水桶就一样都不送)。
-		// 满水桶、空桶(会自己上去舀)、无底水桶都列上,队友有哪样送哪样
+		// 满水桶、空桶(会自己上去舀)、无底水桶都列上,标记 anyOf=true(任选其一满足即可,避免队友把几种桶全买全送)
 		public static string AskBuckets(string why)
 		{
 			try
@@ -1902,7 +1902,7 @@ namespace AiTerra
 				return Supply.Ask(new System.Collections.Generic.List<(int, int)>
 				{
 					(Terraria.ID.ItemID.WaterBucket, 3), (Terraria.ID.ItemID.EmptyBucket, 2), (Terraria.ID.ItemID.BottomlessBucket, 1),
-				}, why) ?? "";
+				}, why, anyOf: true) ?? "";
 			}
 			catch { return ""; }
 		}

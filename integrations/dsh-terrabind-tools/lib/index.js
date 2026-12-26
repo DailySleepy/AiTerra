@@ -454,6 +454,13 @@ function isPassiveChat(e, opts = {}) {
   return isItemLinkOnlyChat(e) || isOtherMentionChat(e, opts);
 }
 
+// 补给需求已指派给其他队友（passive:true）或已被队友认领时，仅作旁听不唤醒/不打断等待，避免全员重复购买送货
+function isPassiveNeed(e) {
+  if (!e || e.type !== 'teammate_needs') return false;
+  const d = e.data || {};
+  return Boolean(d.passive === true || (d.claimed_by && String(d.claimed_by).trim()));
+}
+
 function recordOverheard(e) {
   if (!e || e.type !== 'player_chat') return;
   if (typeof e.seq === 'number') {
@@ -491,6 +498,7 @@ function consumeOverheardSection() {
 function isWake(e) {
   const d = e.data || {};
   if (e.type === 'player_chat' && isPassiveChat(e)) return false;
+  if (isPassiveNeed(e)) return false;
   if (e.type === 'task_done') return ev.pending.has(d.task);
   // 宏任务里的每段寻路（annotate 判成 inner）不算模型自己发的那趟导航
   if (e.type === 'nav_done') return ev.navPending && e._kind !== 'inner';
@@ -1356,12 +1364,31 @@ function fmtEvent(e, inside = null) {
       return `${t} 【这场 boss 战结束】${d.result === 'killed' ? '全部打死' : d.result === 'fled' ? 'boss 跑了/脱战，没打死' : '打死了一部分'}（${(d.bosses || []).map((b) => `${b.name}${b.killed ? '✓' : '✗'}`).join('、')}，打了 ${d.duration_s} 秒${d.me_dead ? '，你现在是死的' : ''}）。${d.result === 'fled' ? '' : '等 boss_loot_dropped 去捡袋子。'}${dmgLine ? `\n  ${dmgLine}` : ''}`;
     }
     case 'supply_arrived': return `${t} 队友送的东西到了：${d.reason}${d.asked ? `（之前要的：${d.asked}）` : ''}，可以重做刚才缺料的事了`;
-    case 'teammate_needs': return `${t} 队友「${d.from}」缺 ${(d.needs || []).map((x) => `${x.name}x${x.count}`).join('、')}，没自动送（${d.reason}）；你能给的：${(d.can_give || []).map((x) => `${x.name}x${x.count}`).join('、') || '无'}。要给就 tb_call path=/give`;
-    case 'auto_supply': return `${t} 队友「${d.from}」缺东西，已经自动去送 ${(d.can_give || []).map((x) => `${x.name}x${x.count}`).join('、')}`;
-    case 'need_sent': return `${t} 已向队友要 ${(d.items || []).map((x) => `${x.name}x${x.count}`).join('、')}（${d.why}），队友闲着会自己送来`;
+    case 'teammate_needs': {
+      const sep = d.any_of ? ' 或 ' : '、';
+      const reqId = d.req_id ? `#${d.req_id} ` : '';
+      const needTxt = (d.needs || []).map((x) => `${x.name}x${x.remaining ?? x.count}`).join(sep);
+      const canTxt = (d.can_give || []).map((x) => `${x.name}x${x.count}`).join('、') || '无';
+      const anyTag = d.any_of ? '（任选其一即可）' : '';
+      if (d.claimed_by) {
+        return `${t} 【旁听】队友「${d.from}」补给单 ${reqId}缺 ${needTxt}${anyTag}，已被「${d.claimed_by}」认领处理，无需重复购买或送货`;
+      }
+      if (d.passive && d.suggested_name) {
+        return `${t} 【旁听】队友「${d.from}」补给单 ${reqId}缺 ${needTxt}${anyTag}，系统已指派给「${d.suggested_name}」优先处理（超时 30 秒无人接手会自动轮换），暂勿重复购买或送货`;
+      }
+      const claimTip = d.req_id ? `若准备去买/合成请先 tb_call path=/need_claim body={"id":${d.req_id}} 占位，已有现货直接 tb_call path=/give` : '要给就 tb_call path=/give';
+      return `${t} 队友「${d.from}」补给单 ${reqId}缺 ${needTxt}${anyTag}（建议由你处理），没自动送（${d.reason}）；你能给的：${canTxt}。${claimTip}`;
+    }
+    case 'need_claimed': return `${t} 补给单 #${d.req_id ?? '?'}（「${d.from}」）已被队友「${d.claimed_by}」认领${d.auto ? '（自动送货中）' : ''}，无需重复响应`;
+    case 'need_cancelled': return `${t} 补给单 #${d.req_id ?? '?'}（「${d.from}」）已关闭（${d.reason || '已满足'}）`;
+    case 'auto_supply': return `${t} 队友「${d.from}」补给单 ${d.req_id ? `#${d.req_id} ` : ''}已由你抢单，正在自动送 ${(d.can_give || []).map((x) => `${x.name}x${x.count}`).join('、')}`;
+    case 'need_sent': return `${t} 已向队友要 ${(d.items || []).map((x) => `${x.name}x${x.count}`).join(d.any_of ? ' 或 ' : '、')}${d.any_of ? '（任选其一）' : ''}（${d.why}），系统会自动指派一名队友响应`;
     case 'teammate_died': return `${t} 队友「${d.from}」死了，死在 ${posText(d.pos)}`;
     case 'teammate_hp_low': return `${t} 队友「${d.from}」血低：${d.hp}/${d.max_hp}，离你 ${d.dist} 格`;
-    case 'bound_npc_seen': return `${t} 看到被困的「${d.name}」在 (${(d.at || []).join(',')})，离你 ${d.dist} 格。去救：tb_call path=/rescue_npc body={"who":${d.who}}（自己寻路过去、对话解救，结束有 task_done task=rescue_npc）`;
+    case 'bound_npc_seen': {
+      const busyMates = Array.isArray(d.mates_rescuing) && d.mates_rescuing.length ? `（注意：队友 ${d.mates_rescuing.join('、')} 正在解救被困 NPC，无需重复前往）` : '';
+      return `${t} 看到被困的「${d.name}」在 (${(d.at || []).join(',')})，离你 ${d.dist} 格${busyMates}。${busyMates ? '' : `去救：tb_call path=/rescue_npc body={"who":${d.who}}（自己寻路过去、对话解救，结束有 task_done task=rescue_npc）`}`;
+    }
     // 狩猎卡住(why=boxed_in 被关在小空腔 / same_target 同一只怪去不了 / streak 连着失败)。hint 是模组写好的人话
     case 'hunt_stuck': {
       const why = { boxed_in: '人像被关住了', same_target: '同一只怪一直去不了', streak: '连着寻路失败' }[d.why] || d.why || '';
@@ -2610,6 +2637,7 @@ ${await whereW()}`);
             return want.has(e.type);
           }
           if (e.type === 'player_chat' && isPassiveChat(e)) return false;
+          if (isPassiveNeed(e)) return false;
           if (STEER_TYPES.has(e.type)) return true;
           if (e.type === 'task_done' && want.has(String(d.task || ''))) return true;
           // 只有未显式指定 types 时，才按 pending 任意任务结束叫醒；显式指定了 types 时屏蔽无关历史任务

@@ -71,7 +71,14 @@ namespace AiTerra
 			return false;
 		}
 
-		public static void Remove(Blueprint b) => _all = _all.Where(o => !ReferenceEquals(o, b)).ToList();
+		public static void Remove(Blueprint b)
+		{
+			if (b == null) return;
+			string k = Key(b);
+			_dirtyAdded.Remove(k);
+			_removedKeys.Add(k);
+			_all = _all.Where(o => !ReferenceEquals(o, b)).ToList();
+		}
 
 		// 老流程盖完的房子没有蓝图,只记范围,寻路一样不挖
 		public static void Mark(int left, int top, int right, int bottom) =>
@@ -151,9 +158,81 @@ namespace AiTerra
 			? Of(kind).FirstOrDefault(b => b.Covers(x.Value, y ?? b.Y))
 			: Of(kind).LastOrDefault(b => !b.Finished);
 
-		public static void Add(Blueprint b) => _all = new List<Blueprint>(_all) { b };
+		static readonly HashSet<string> _removedKeys = new();
+		static readonly Dictionary<string, Blueprint> _dirtyAdded = new();
 
-		public static void Forget(string kind) => _all = _all.Where(b => b.Kind != kind || b.Finished).ToList();
+		public static bool HasPending => _removedKeys.Count > 0 || _dirtyAdded.Count > 0;
+		public static void ClearPendingDeletions() { _removedKeys.Clear(); _dirtyAdded.Clear(); }
+
+		public static void Add(Blueprint b)
+		{
+			if (b == null) return;
+			string k = Key(b);
+			_removedKeys.Remove(k);
+			_dirtyAdded[k] = b;
+			_all = new List<Blueprint>(_all) { b };
+		}
+
+		public static void Forget(string kind)
+		{
+			foreach (var b in _all)
+				if (b.Kind == kind && !b.Finished)
+				{
+					string k = Key(b);
+					_dirtyAdded.Remove(k);
+					_removedKeys.Add(k);
+				}
+			_all = _all.Where(b => b.Kind != kind || b.Finished).ToList();
+		}
+
+		public static void PackPendingDeletions(TagCompound tag)
+		{
+			if (_removedKeys.Count > 0)
+			{
+				tag["bp_removed"] = _removedKeys.ToList();
+				_removedKeys.Clear();
+			}
+			_dirtyAdded.Clear();
+		}
+
+		// 服务端收到客户端推送时按 Key 增量合并,保留其他队友并发新建的蓝图,且防止旧快照把 Finished 回滚为 false
+		public static void MergeFromClient(TagCompound tag)
+		{
+			var incoming = Parse(tag);
+			var removed = tag.ContainsKey("bp_removed")
+				? new HashSet<string>(tag.GetList<string>("bp_removed"))
+				: new HashSet<string>();
+
+			var merged = _all.Where(b => !removed.Contains(Key(b))).ToList();
+			var mergedKeys = new HashSet<string>(merged.Select(Key));
+
+			foreach (var nb in incoming)
+			{
+				string k = Key(nb);
+				if (removed.Contains(k)) continue;
+				var existing = merged.FirstOrDefault(o => Key(o) == k);
+				if (existing == null && IsArenaKind(nb))
+				{
+					// 改了层数的同一座场地:替换其旧范围
+					existing = merged.FirstOrDefault(o => o.Kind == nb.Kind && o.X == nb.X && o.Left == nb.Left && o.Right == nb.Right);
+				}
+				if (existing != null)
+				{
+					mergedKeys.Remove(Key(existing));
+					existing.X = nb.X; existing.Y = nb.Y; existing.StandX = nb.StandX; existing.StandY = nb.StandY;
+					existing.Left = nb.Left; existing.Top = nb.Top; existing.Right = nb.Right; existing.Bottom = nb.Bottom;
+					existing.Size = nb.Size; existing.Count = nb.Count;
+					existing.Finished = existing.Finished || nb.Finished;
+					mergedKeys.Add(Key(existing));
+				}
+				else
+				{
+					merged.Add(nb);
+					mergedKeys.Add(k);
+				}
+			}
+			_all = merged;
+		}
 
 		public static void Save(TagCompound tag)
 		{
@@ -209,10 +288,11 @@ namespace AiTerra
 			var result = new List<Blueprint>();
 			foreach (var nb in incoming)
 			{
+				if (_removedKeys.Contains(Key(nb))) continue;
 				if (mine.TryGetValue(Key(nb), out var oq) && oq.Count > 0 && oq.Dequeue() is { } old)
 				{
 					old.X = nb.X; old.Y = nb.Y; old.StandX = nb.StandX; old.StandY = nb.StandY;
-					old.Size = nb.Size; old.Count = nb.Count; old.Finished = nb.Finished;
+					old.Size = nb.Size; old.Count = nb.Count; old.Finished = old.Finished || nb.Finished;
 					result.Add(old);
 					continue;
 				}
@@ -236,6 +316,9 @@ namespace AiTerra
 				same.Size = nb.Size; same.Count = nb.Count; same.Finished = nb.Finished;
 				result.Add(same);
 			}
+			// 保留本机尚未推送到服务端的新建蓝图,防止并发窗口内被其他队友的 State 冲掉
+			foreach (var kv in _dirtyAdded)
+				if (!result.Any(b => Key(b) == kv.Key)) result.Add(kv.Value);
 			var cur = global::AiTerra.Arena.Current;
 			// 暂停着(插队,12-06 鱼 #5)的那座也留着,接着建时还用同一个对象
 			if (cur != null && (global::AiTerra.Arena.IsRunning || global::AiTerra.Arena.IsSuspended) && !result.Any(b => ReferenceEquals(b, cur))) result.Add(cur);

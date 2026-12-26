@@ -54,6 +54,9 @@ namespace AiTerra
 		static int _idx = -1, _ticks, _openTicks, _stepTicks, _step;
 		static readonly List<int> _work = new();
 		const int OpenWaitTicks = 120, MinOpenTicks = 60 * 2, MaxOpenTicks = 60 * 8, MinStepTicks = 4, MaxStepTicks = 20;
+		const int MaxInUseRetries = 2, InUseBackoffTicks = 90;
+		static readonly Dictionary<(int x, int y), int> _inUseRetries = new();
+		static int _openBackoffTicks;
 
 		// keep:这次要留在身上的东西,名字包含 / 内部名 / id 都算,逗号、顿号、分号、空格分开(HTTP 那边数组也会拼成这个)
 		// sellFirst:存之前先按出售策略(SellPolicy)把该卖的卖给 radius 格内的 NPC,卖完再存(11-15 主播"存箱前先卖")
@@ -431,6 +434,7 @@ namespace AiTerra
 			_tried.Clear(); _reachOnly = false; _widened = false; _widenedTo = 0; _reopen = 0;
 			_takeFull = false; _takeHave0 = 0; StartNote = ""; _navRetry = 0; _navHijack = ""; _navStarted = false;
 			_viaMs = false; _msRemote = false; _msTried = false; _msSeq = 0; _msWaitTicks = 0; _msSentSlots = null; _msSnap = null;
+			_inUseRetries.Clear(); _openBackoffTicks = 0;
 			Outcome = "running";
 			Reason = "";
 		}
@@ -524,6 +528,7 @@ namespace AiTerra
 					if (p.IsStackingItems() && Main.GameUpdateCount - _qsAt < QuickStackWaitTicks) return;
 					NoteQuickStack(p);
 				}
+				if (_openBackoffTicks > 0) { _openBackoffTicks--; return; }
 				int idx = TreasureGrab.OpenAt(_chest.x, _chest.y, out string why);
 				if (idx >= 0) { BeginWork(p, idx); return; }
 				if (why == "pending") { _ph = Ph.Open; _ticks = 0; return; }
@@ -535,7 +540,32 @@ namespace AiTerra
 			{
 				int want = Chest.FindChest(_chest.x, _chest.y);
 				if (want >= 0 && p.chest == want) { BeginWork(p, want); return; }
-				if (++_ticks > OpenWaitTicks) { DiagLog.Write($"[stash] 箱子({_chest.x},{_chest.y})等了 2 秒没打开(别人在用?)"); Next(p); }
+				if (++_ticks > OpenWaitTicks)
+				{
+					string otherUser = null;
+					if (want >= 0)
+					{
+						for (int i = 0; i < Main.maxPlayers; i++)
+							if (i != Main.myPlayer && Main.player[i] is { active: true } o && o.chest == want) { otherUser = o.name; break; }
+					}
+					var ckey = (_chest.x, _chest.y);
+					int tried = _inUseRetries.GetValueOrDefault(ckey);
+					// 多 AI 同时回家存箱撞同一个箱子:确有队友正在用(或联机箱子仍在且未达退避上限)→ 排回队尾重试,不永久跳过导致误报 chests_full
+					bool retryable = want >= 0 && (otherUser != null || Main.netMode == NetmodeID.MultiplayerClient) && tried < MaxInUseRetries;
+					if (retryable)
+					{
+						_inUseRetries[ckey] = tried + 1;
+						bool onlyThis = _chests.Count == 0;
+						_chests.Enqueue(_chest);
+						if (onlyThis) _openBackoffTicks = InUseBackoffTicks;
+						DiagLog.Write($"[stash] 箱子({_chest.x},{_chest.y})被{(otherUser ?? "队友")}占用,排回队尾重试(第{tried + 1}/{MaxInUseRetries}次{(onlyThis ? ",等1.5秒" : ",先存下一个箱子")})");
+					}
+					else
+					{
+						DiagLog.Write($"[stash] 箱子({_chest.x},{_chest.y})等了 2 秒没打开({(otherUser != null ? $"正被 {otherUser} 打开,重试已达上限" : "别人在用或已拆")})");
+					}
+					Next(p);
+				}
 				return;
 			}
 			// Work:箱子开着,一格一格存/取

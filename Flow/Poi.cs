@@ -60,11 +60,23 @@ namespace AiTerra
 			["corruption"] = "corruption", ["crimson"] = "crimson", ["hallow"] = "hallow",
 		};
 
+		static readonly HashSet<string> _removedNames = new(System.StringComparer.OrdinalIgnoreCase);
+		static readonly Dictionary<string, PoiPoint> _dirtyAdds = new(System.StringComparer.OrdinalIgnoreCase);
+
+		public static bool HasPending => _removedNames.Count > 0 || _dirtyAdds.Count > 0;
+		public static void ClearPendingDeletions() { _removedNames.Clear(); _dirtyAdds.Clear(); }
+
 		// 同名就是改这个点。返回 true 表示盖掉了旧的
 		public static bool Add(string name, string kind, int x, int y, string note)
 		{
+			var pt = new PoiPoint(name, kind ?? "", x, y, note ?? "", false);
+			if (!string.IsNullOrEmpty(name))
+			{
+				_removedNames.Remove(name);
+				_dirtyAdds[name] = pt;
+			}
 			bool replaced = _saved.Any(a => Same(a.Name, name));
-			_saved = _saved.Where(a => !Same(a.Name, name)).Append(new PoiPoint(name, kind ?? "", x, y, note ?? "", false)).ToList();
+			_saved = _saved.Where(a => !Same(a.Name, name)).Append(pt).ToList();
 			return replaced;
 		}
 
@@ -75,6 +87,11 @@ namespace AiTerra
 		{
 			var left = _saved.Where(a => !Same(a.Name, name)).ToList();
 			bool hit = left.Count != _saved.Count;
+			if (hit && !string.IsNullOrEmpty(name))
+			{
+				_dirtyAdds.Remove(name);
+				_removedNames.Add(name);
+			}
 			_saved = left;
 			return hit;
 		}
@@ -249,6 +266,57 @@ namespace AiTerra
 			{
 				["name"] = a.Name, ["kind"] = a.Kind, ["x"] = a.X, ["y"] = a.Y, ["note"] = a.Note
 			}).ToList();
+		}
+
+		public static void PackPendingDeletions(TagCompound tag)
+		{
+			if (_removedNames.Count > 0)
+			{
+				tag["poi_removed"] = _removedNames.ToList();
+				_removedNames.Clear();
+			}
+			_dirtyAdds.Clear();
+		}
+
+		// 客户端收到服务端 State 广播时调用:保留本机尚未推送的新增与删除,避免并发窗口内被其他队友的 State 冲掉
+		public static void ApplySync(TagCompound tag)
+		{
+			var incoming = tag.GetList<TagCompound>("poi")
+				.Select(t => new PoiPoint(t.GetString("name"), t.GetString("kind"), t.GetInt("x"), t.GetInt("y"), t.GetString("note"), false))
+				.ToList();
+			var merged = incoming.Where(a => !_removedNames.Contains(a.Name)).ToList();
+			foreach (var kv in _dirtyAdds)
+			{
+				int idx = merged.FindIndex(a => Same(a.Name, kv.Key));
+				if (idx >= 0) merged[idx] = kv.Value;
+				else merged.Add(kv.Value);
+			}
+			_saved = merged;
+			_lakeRead = false;
+			Hellevator.RefreshZone();
+		}
+
+		// 服务端按 Name 增量合并,保留其他队友并发新增的 POI
+		public static void MergeFromClient(TagCompound tag)
+		{
+			var incoming = tag.GetList<TagCompound>("poi")
+				.Select(t => new PoiPoint(t.GetString("name"), t.GetString("kind"), t.GetInt("x"), t.GetInt("y"), t.GetString("note"), false))
+				.ToList();
+			var removed = tag.ContainsKey("poi_removed")
+				? new HashSet<string>(tag.GetList<string>("poi_removed"), System.StringComparer.OrdinalIgnoreCase)
+				: new HashSet<string>(System.StringComparer.OrdinalIgnoreCase);
+
+			var merged = _saved.Where(a => !removed.Contains(a.Name)).ToList();
+			foreach (var p in incoming)
+			{
+				if (removed.Contains(p.Name)) continue;
+				int idx = merged.FindIndex(a => Same(a.Name, p.Name));
+				if (idx >= 0) merged[idx] = p;
+				else merged.Add(p);
+			}
+			_saved = merged;
+			_lakeRead = false;
+			Hellevator.RefreshZone();
 		}
 
 		public static void Load(TagCompound tag)

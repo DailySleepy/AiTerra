@@ -21,16 +21,21 @@ public class WorldSync : ModSystem
 	static string _sig = "";
 	static int _reqTimer;
 
-	public override void OnWorldLoad() { _got = false; _sig = ""; _reqTimer = 0; }
+	public override void OnWorldLoad() { _got = false; _sig = ""; _reqTimer = 0; Blueprints.ClearPendingDeletions(); Poi.ClearPendingDeletions(); }
 	public override void OnWorldUnload() => OnWorldLoad();
 
 	static string Sig() => Blueprints.Sig() + "|" + Poi.Sig();
 
-	static TagCompound Pack()
+	static TagCompound Pack(bool includeDeletions = false)
 	{
 		var tag = new TagCompound();
 		Blueprints.Save(tag);
 		Poi.Save(tag);
+		if (includeDeletions)
+		{
+			Blueprints.PackPendingDeletions(tag);
+			Poi.PackPendingDeletions(tag);
+		}
 		return tag;
 	}
 
@@ -65,11 +70,12 @@ public class WorldSync : ModSystem
 			if (_reqTimer-- <= 0) { Send(Req, null); _reqTimer = 300; }
 			return;
 		}
-		if (Main.GameUpdateCount % 60 != 0) return;
+		bool pending = Blueprints.HasPending || Poi.HasPending;
+		if (!pending && Main.GameUpdateCount % 60 != 0) return;
 		string s = Sig();
-		if (s == _sig) return;
+		if (!pending && s == _sig) return;
 		_sig = s;
-		Send(Push, Pack());
+		Send(Push, Pack(includeDeletions: true));
 		DiagLog.Write("[world-sync] 推给服务器:蓝图/兴趣点变了");
 	}
 
@@ -77,21 +83,23 @@ public class WorldSync : ModSystem
 	{
 		if (Main.netMode == NetmodeID.Server)
 		{
-			if (kind == Req) { Send(State, Pack(), sender); return; }
+			if (kind == Req) { Send(State, Pack(false), sender); return; }
 			if (kind != Push) return;
 			var tag = ReadTag(r);
-			Blueprints.Load(tag);
-			Poi.Load(tag);
-			Send(State, tag, -1, sender);
-			ModContent.GetInstance<AiTerra>().Logger.Info($"[world-sync] 玩家{sender} 推来蓝图/兴趣点,已存并转发");
+			Blueprints.MergeFromClient(tag);
+			Poi.MergeFromClient(tag);
+			Send(State, Pack(false), -1);
+			ModContent.GetInstance<AiTerra>().Logger.Info($"[world-sync] 玩家{sender} 推来蓝图/兴趣点,已增量合并并广播全服");
 			return;
 		}
 		if (kind != State) return;
 		var st = ReadTag(r);
 		Blueprints.ApplySync(st);
-		Poi.Load(st);
+		Poi.ApplySync(st);
 		_got = true;
-		_sig = Sig();
+		// 若本机仍有尚未推送的本地改动,不覆盖 _sig,让下一帧立即把本地增量推到服务端合并
+		if (!Blueprints.HasPending && !Poi.HasPending)
+			_sig = Sig();
 		DiagLog.Write("[world-sync] 收到服务器的蓝图/兴趣点");
 	}
 }

@@ -84,6 +84,7 @@ namespace AiTerra
 				if (_wet) DiagLog.Write($"[grab] 箱子泡在水里,下水开,开完回 ({_home.x},{_home.y})");
 			}
 			_ph = here ? Ph.Open : Ph.Goto;
+			ChestFinder.NotifyClaim(_ax, _ay);
 			return true;
 		}
 
@@ -94,6 +95,15 @@ namespace AiTerra
 			return (tl.X < 0 ? tx : tl.X, tl.Y < 0 ? ty : tl.Y);
 		}
 
+		// 联机:服务端实时广播该箱子已被队友挖走,赶路途中立刻中止导航省得白跑
+		public static void OnServerChestGone(int x, int y, string by)
+		{
+			if (!IsRunning || _ph != Ph.Goto || _ax != x || _ay != y) return;
+			RecedingNav.Stop();
+			string who = string.IsNullOrEmpty(by) ? "队友" : $"队友「{by}」";
+			Fail($"no_chest: 赶路途中服务端通知箱子 ({x},{y}) 已被{who}开完挖走,已提前中止前往;请重新 /find_chests");
+		}
+
 		public static void Stop()
 		{
 			// 【唯一的无声出口】。Fail/Done 都写日志,只有它不写 --- 于是"开箱整段消失"
@@ -101,6 +111,7 @@ namespace AiTerra
 			// 【无条件打】。原来带 _ph 守卫,而"已经是 Idle 了"正是要查的那种情况 ---
 			// 守卫一挡,连着 STOP/心跳/看门狗三条全静默,查不出是谁先动的手
 			DiagLog.Write($"[grab] STOP ({_tx},{_ty}) ph={_ph} frames={_frames} 谁叫的:\n{System.Environment.StackTrace}");
+			bool wasRunning = IsRunning;
 			if (Outcome == "running")
 			{
 				Outcome = "stopped";
@@ -112,6 +123,7 @@ namespace AiTerra
 			}
 			if (_ph == Ph.Goto || _ph == Ph.Home) RecedingNav.Stop();
 			CloseOwnChest();
+			if (wasRunning) ChestFinder.NotifyRelease(_ax, _ay, gone: false);
 			_ph = Ph.Idle;
 		}
 
@@ -174,6 +186,8 @@ namespace AiTerra
 		static void End(string outcome, string reason)
 		{
 			CloseOwnChest();
+			bool dugGone = ChestFinder.SectionReadyPublic(_ax, _ay) && (!Main.tile[_ax, _ay].HasTile || !Main.tileContainer[Main.tile[_ax, _ay].TileType]);
+			ChestFinder.NotifyRelease(_ax, _ay, gone: dugGone);
 			var p = Main.LocalPlayer;
 			if (_wet && p != null && p.active && p.wet)
 			{
@@ -221,6 +235,12 @@ namespace AiTerra
 		// 联机:开锁(11-18:原版是本地 Chest.Unlock + 消息 52 让服务器也解锁并转发)后请服务器开箱,结果等回包
 		static int RequestOpen(Player p, int ax, int ay, out string why)
 		{
+			// 本地区块已加载且箱子已不存在:立刻报 no_chest,不再发包傻等 5 秒超时
+			if (ChestFinder.SectionReadyPublic(ax, ay) && (!Main.tile[ax, ay].HasTile || !Main.tileContainer[Main.tile[ax, ay].TileType] || Chest.FindChest(ax, ay) < 0))
+			{
+				why = $"no_chest: ({ax},{ay}) 这里已没有箱子(可能刚被队友开完挖走)";
+				return -1;
+			}
 			if (Chest.IsLocked(ax, ay) && !UnlockWithKey(p, ax, ay, out why)) return -1;
 			CloseChest();
 			NetMessage.SendData(MessageID.RequestChestOpen, number: ax, number2: ay);
@@ -404,6 +424,17 @@ namespace AiTerra
 
 		static void GotoTick(Player p)
 		{
+			// 赶路途中定期复核:一旦目标区块加载且该格已不再是箱子(或已收到消失记录),立刻中止导航不白跑
+			if (_frames % 15 == 0)
+			{
+				if (ChestFinder.IsRecentlyGone(_ax, _ay)
+					|| (ChestFinder.SectionReadyPublic(_ax, _ay) && (!Main.tile[_ax, _ay].HasTile || !Main.tileContainer[Main.tile[_ax, _ay].TileType])))
+				{
+					RecedingNav.Stop();
+					Fail($"no_chest: 赶路途中发现箱子 ({_ax},{_ay}) 已不存在(可能刚被队友开完挖走),已提前中止;请重新 /find_chests");
+					return;
+				}
+			}
 			int dist = System.Math.Abs((int)(p.Center.X / 16f) - _ax) + System.Math.Abs((int)(p.Center.Y / 16f) - _ay);
 			if (dist < _best) (_best, _stall) = (dist, 0);
 			else if (!FightCoordinator.IsActive) _stall++;   // 打怪那几帧不算"没走近"

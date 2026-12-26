@@ -348,8 +348,8 @@
 | `GET /team` | — | 自己和队友的位置、血量、在做什么、打算 |
 | `POST /intent` | `text`(空串清掉) | 写自己的打算(≤60 字,10 分钟过期)同步给队友 |
 | `GET /jobs` | — | 没做完的共享工作(场地、房子、直通车)和接手方法 |
-| `POST /give` | `item`(兼容 `name`)、`count`(兼容 `qty`,0=全部)、`to`(兼容 `who`)、`slot`(可选指定背包格)、`keep_favorited`、`force` | 当面把物品交给队友;未知字段 400 拒收,多件同名优先交无前缀/非收藏格。`/give_status`、`/give_stop`;接收方 `/receive_status`、`/receive_stop` |
-| `POST /need` | `items:[{item,count}]` 或 `text`、`why` | 把缺的清单发给队友,队友自动补 |
+| `POST /give` | `item`(兼容 `name`)、`count`(兼容 `qty`,0=全部)、`to`(兼容 `who`)、`slot`(可选指定背包格)、`keep_favorited`、`force`、`allow_duplicate` | 当面把物品交给队友;命中队友已认领或刚满足的补给单会防重拦截(`duplicate_supply`,传 `allow_duplicate:true` 放行);命中未认领补给单会自动认领。`/give_status`、`/give_stop`;接收方 `/receive_status`、`/receive_stop` |
+| `POST /need` | `items:[{item,count}]` 或 `text`、`why`、`any_of`(可选) | 向服务端登记补给工单并自动指派单名主责队友(30 秒无人认领自动接力);查全队补给单 `GET /needs`,认领/释放 `POST /need_claim {"id":N,"release":false}` |
 | `POST /tp_mate` | `who` | 队内传送到队友身边 |
 | `POST /guard` | `who`;`stop` | 跟随守护队友;`/guard_stop` |
 | `POST /map_sync` | `request` | 向服务器要全图区块 |

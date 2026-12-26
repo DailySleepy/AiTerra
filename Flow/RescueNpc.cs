@@ -49,7 +49,7 @@ namespace AiTerra
 		// 看得到它变成城镇 NPC(救出来了)或者那个下标换成了别的 NPC 就删掉;看不到(inactive)就留着
 		static readonly Dictionary<int, (int type, string name, int x, int y, uint seen)> _lastAt = new();
 
-		public static bool Start(int? who, out string why)
+		public static bool Start(int? who, out string why, bool force = false)
 		{
 			why = "";
 			ApproachNote = "";
@@ -65,10 +65,10 @@ namespace AiTerra
 				for (int i = 0; i < Main.maxNPCs; i++)
 					if (IsBound(Main.npc[i]) && Vector2.DistanceSquared(p.Center, Main.npc[i].Center) < best) { best = Vector2.DistanceSquared(p.Center, Main.npc[i].Center); npc = Main.npc[i]; }
 			}
+			int targetType = IsBound(npc) ? npc.type : 0;
+			int rw = -1;
 			if (!IsBound(npc))
 			{
-				// 12-04 #43:现在认不出,但以前看到过(而且那个下标现在没有别的 NPC):先走过去
-				int rw = -1;
 				if (who is int w2) { if (Remembered(w2)) rw = w2; }
 				else
 				{
@@ -80,6 +80,26 @@ namespace AiTerra
 						if (d < best) { best = d; rw = i; }
 					}
 				}
+				if (rw >= 0) targetType = _lastAt[rw].type;
+			}
+			if (targetType > 0 && Bound.TryGetValue(targetType, out int alreadyTown) && NPC.AnyNPCs(alreadyTown))
+			{
+				if (rw >= 0) _lastAt.Remove(rw);
+				why = $"already_rescued:{Lang.GetNPCNameValue(alreadyTown)} 已经被救出来了,不用再去";
+				Outcome = "done"; Reason = why;
+				return false;
+			}
+			if (!force && targetType > 0 && Main.netMode == Terraria.ID.NetmodeID.MultiplayerClient)
+			{
+				var mates = TeamStatus.MatesDoing("rescue_npc");
+				if (mates.Count > 0)
+				{
+					why = $"mate_rescuing:队友「{string.Join("、", mates)}」正在前往解救被困 NPC,避免全队重复跑过去(确要同去请加 \"force\":true)";
+					return false;
+				}
+			}
+			if (!IsBound(npc))
+			{
 				if (rw >= 0)
 				{
 					var r = _lastAt[rw];
@@ -148,12 +168,14 @@ namespace AiTerra
 				DiagLog.Write("[rescue] " + Last);
 				return;
 			}
-			// 被别人救了:那个下标现在是它对应的城镇 NPC
+			// 被别人救了:全图检查对应城镇 NPC 是否已出现(城镇 NPC 在联机全图同步,不用等走到记住的位置才发现)
 			var n = Main.npc[_who];
-			if (n.active && Bound.TryGetValue(_type, out int town) && n.type == town)
+			if (Bound.TryGetValue(_type, out int town) && ((n.active && n.type == town) || NPC.AnyNPCs(town)))
 			{
+				if (RecedingNav.Active) RecedingNav.Stop();
 				_lastAt.Remove(_who);
-				Finish("done", $"{n.FullName} 已经被救出来了(不是我救的)");
+				string tname = n.active && n.type == town ? n.FullName : Lang.GetNPCNameValue(town);
+				Finish("done", $"{tname} 已经被队友救出来了(提前结束前往)");
 				return;
 			}
 			if (RecedingNav.Active) return;
@@ -198,14 +220,18 @@ namespace AiTerra
 			if (Harvest.IsRunning && Harvest.Jobs != _harvestJobs) { Finish("stopped", "agent 又叫了挖矿/采集,救 NPC 这头让路(两个同时跑会互相抢寻路)"); return; }
 			if (_ph == Ph.Approach) { ApproachTick(p); return; }
 			var npc = Main.npc[_who];
-			// 变成城镇 NPC 了(联机是服务器转的,同一个下标)
-			if (npc.active && Bound.TryGetValue(_type, out int town) && npc.type == town)
+			// 变成城镇 NPC 了(或联机已被其他队友救出,全图已有该城镇 NPC)
+			if (Bound.TryGetValue(_type, out int town) && ((npc.active && npc.type == town) || (_ph == Ph.Walk && Main.GameUpdateCount % 15 == 0 && NPC.AnyNPCs(town))))
 			{
+				if (RecedingNav.Active) RecedingNav.Stop();
 				if (p.talkNPC == _who) p.SetTalkNPC(-1);
 				Main.npcChatText = "";
-				Last = $"救出了 {npc.FullName}";
+				bool selfTalked = npc.active && npc.type == town && _ph == Ph.Wait;
+				string tname = npc.active && npc.type == town ? npc.FullName : Lang.GetNPCNameValue(town);
+				Last = selfTalked ? $"救出了 {tname}" : $"{tname} 已被队友救出来了";
 				Finish("done", Last);
-				EventBus.Emit("npc_rescued", "{\"name\":\"" + HttpServerSystem.JsonEscPublic(npc.FullName) + "\",\"type\":" + npc.type + ",\"at\":[" + (int)(npc.Center.X / 16) + "," + (int)(npc.Center.Y / 16) + "]}");
+				if (selfTalked)
+					EventBus.Emit("npc_rescued", "{\"name\":\"" + HttpServerSystem.JsonEscPublic(tname) + "\",\"type\":" + town + ",\"at\":[" + (int)(npc.Center.X / 16) + "," + (int)(npc.Center.Y / 16) + "]}");
 				return;
 			}
 			// 12-04 #43:走着走着它出了加载范围(inactive,或者下标已经被别的怪占了),记得位置就改成先走到那里
@@ -272,9 +298,12 @@ namespace AiTerra
 				if (_seen.TryGetValue(i, out int t) && t == n.type) continue;
 				_seen[i] = n.type;
 				int dist = (int)(Vector2.Distance(p.Center, n.Center) / 16f);
+				var matesRescuing = Main.netMode == Terraria.ID.NetmodeID.MultiplayerClient ? TeamStatus.MatesDoing("rescue_npc") : new List<string>();
 				DiagLog.Write($"[rescue] 看到被困的 {n.TypeName} ({(int)(n.Center.X / 16)},{(int)(n.Center.Y / 16)}) {dist} 格");
 				EventBus.Emit("bound_npc_seen", "{\"who\":" + i + ",\"name\":\"" + HttpServerSystem.JsonEscPublic(n.TypeName) + "\",\"type\":" + n.type
-					+ ",\"at\":[" + (int)(n.Center.X / 16) + "," + (int)(n.Center.Y / 16) + "],\"dist\":" + dist + ",\"rescue\":\"POST /rescue_npc {\\\"who\\\":" + i + "}\"}");
+					+ ",\"at\":[" + (int)(n.Center.X / 16) + "," + (int)(n.Center.Y / 16) + "],\"dist\":" + dist
+					+ (matesRescuing.Count > 0 ? ",\"mates_rescuing\":[" + string.Join(",", matesRescuing.Select(m => "\"" + HttpServerSystem.JsonEscPublic(m) + "\"")) + "]" : "")
+					+ ",\"rescue\":\"POST /rescue_npc {\\\"who\\\":" + i + "}\"}");
 			}
 		}
 

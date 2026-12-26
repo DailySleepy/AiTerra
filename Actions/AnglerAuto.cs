@@ -29,6 +29,9 @@ namespace AiTerra
 		static readonly List<(int x, int y)> _tried = new();
 		static readonly List<string> _log = new();
 		static AnglerSpots.Spot _spot;
+		// 服务端双人钓鱼单搭档仲裁表:发起人 host -> (已锁定的搭档 partner, -1=待认领, 邀请时间戳)
+		static readonly Dictionary<int, (int partner, long ms)> _serverDuo = new();
+		const long DuoInviteTtlMs = 20 * 60 * 1000;
 
 		public static string Outcome = "idle", Reason = "";
 		public static bool IsRunning => _ph is not (Ph.Idle or Ph.Done);
@@ -603,18 +606,84 @@ namespace AiTerra
 					pk.Send(sender);
 					return;
 				}
-				// 其余转给别的玩家,带上是谁发的
-				var relay = ModContent.GetInstance<AiTerra>().GetPacket();
-				relay.Write(Pk); relay.Write((byte)m); relay.Write((byte)sender);
-				switch (m)
+				// 3+ AI 联机防多抢:服务端为每次 Invite 维护单搭档锁,只放行第一个应邀(Join ok=true)的队友
+				long nowMs = EventBus.NowMs();
+				foreach (var k in new List<int>(_serverDuo.Keys))
+					if (nowMs - _serverDuo[k].ms > DuoInviteTtlMs || Main.player[k]?.active != true) _serverDuo.Remove(k);
+
+				if (m == Msg.Invite)
 				{
-					case Msg.Invite: relay.Write(r.ReadInt32()); relay.Write(r.ReadInt32()); relay.Write(r.ReadInt32()); break;
-					case Msg.Join: relay.Write(r.ReadBoolean()); relay.Write(r.ReadString()); break;
-					case Msg.Got: relay.Write(r.ReadInt32()); break;
-					case Msg.Quit: relay.Write(r.ReadString()); break;
-					default: return;
+					int fish = r.ReadInt32(), ix = r.ReadInt32(), iy = r.ReadInt32();
+					_serverDuo[sender] = (-1, nowMs);
+					var inv = ModContent.GetInstance<AiTerra>().GetPacket();
+					inv.Write(Pk); inv.Write((byte)Msg.Invite); inv.Write((byte)sender);
+					inv.Write(fish); inv.Write(ix); inv.Write(iy);
+					inv.Send(-1, sender);
+					return;
 				}
-				relay.Send(-1, sender);
+				if (m == Msg.Join)
+				{
+					bool ok = r.ReadBoolean(); string why = r.ReadString();
+					if (ok)
+					{
+						int host = -1, alreadyHost = -1;
+						foreach (var kv in _serverDuo)
+						{
+							if (kv.Key == sender) continue;
+							if (kv.Value.partner == sender) { host = kv.Key; break; }
+							if (kv.Value.partner < 0 && host < 0) host = kv.Key;
+							else if (kv.Value.partner >= 0) alreadyHost = kv.Key;
+						}
+						if (host >= 0)
+						{
+							_serverDuo[host] = (sender, nowMs);
+							var jpk = ModContent.GetInstance<AiTerra>().GetPacket();
+							jpk.Write(Pk); jpk.Write((byte)Msg.Join); jpk.Write((byte)sender);
+							jpk.Write(true); jpk.Write(why);
+							jpk.Send(host);
+						}
+						else if (alreadyHost >= 0)
+						{
+							// 已有其他队友先一步接手:通知这位后来者退出,避免多余 AI 被拉去钓鱼
+							var qpk = ModContent.GetInstance<AiTerra>().GetPacket();
+							qpk.Write(Pk); qpk.Write((byte)Msg.Quit); qpk.Write((byte)alreadyHost);
+							qpk.Write("duo_taken:已有队友接手本次双人钓鱼");
+							qpk.Send(sender);
+						}
+						return;
+					}
+					var noPk = ModContent.GetInstance<AiTerra>().GetPacket();
+					noPk.Write(Pk); noPk.Write((byte)Msg.Join); noPk.Write((byte)sender);
+					noPk.Write(false); noPk.Write(why);
+					noPk.Send(-1, sender);
+					return;
+				}
+				if (m == Msg.Quit)
+				{
+					string why = r.ReadString();
+					_serverDuo.Remove(sender);
+					int peer = -1;
+					foreach (var kv in new List<KeyValuePair<int, (int partner, long ms)>>(_serverDuo))
+						if (kv.Value.partner == sender) { peer = kv.Key; _serverDuo[kv.Key] = (-1, kv.Value.ms); }
+					var qrelay = ModContent.GetInstance<AiTerra>().GetPacket();
+					qrelay.Write(Pk); qrelay.Write((byte)Msg.Quit); qrelay.Write((byte)sender);
+					qrelay.Write(why);
+					if (peer >= 0) qrelay.Send(peer); else qrelay.Send(-1, sender);
+					return;
+				}
+				// 其余(Got)只转给配对搭档(若无配对则兜底广播)
+				if (m == Msg.Got)
+				{
+					int n = r.ReadInt32();
+					int peer = -1;
+					if (_serverDuo.TryGetValue(sender, out var h) && h.partner >= 0) peer = h.partner;
+					else foreach (var kv in _serverDuo) if (kv.Value.partner == sender) { peer = kv.Key; break; }
+					var grelay = ModContent.GetInstance<AiTerra>().GetPacket();
+					grelay.Write(Pk); grelay.Write((byte)Msg.Got); grelay.Write((byte)sender);
+					grelay.Write(n);
+					if (peer >= 0) grelay.Send(peer); else grelay.Send(-1, sender);
+					return;
+				}
 				return;
 			}
 			switch (m)
@@ -646,14 +715,16 @@ namespace AiTerra
 				{
 					bool ok = r.ReadBoolean(); string why = r.ReadString();
 					if (!IsRunning || !_duo) break;
-					_mate = from;
-					if (!ok) { _mateQuit = true; _mateWhy = why; Log($"{Main.player[from].name} 不来:{why}"); }
-					else { _mateQuit = false; _mateWhy = ""; Log($"{Main.player[from].name} 一起来钓"); }
+					// 已有确认搭档时不覆写 _mate;其余队友回拒不把已有搭档标为 _mateQuit
+					if (_mate >= 0 && _mate != from) break;
+					if (ok) { _mate = from; _mateQuit = false; _mateWhy = ""; Log($"{Main.player[from].name} 一起来钓"); }
+					else if (_mate == from) { _mateQuit = true; _mateWhy = why; Log($"{Main.player[from].name} 不来:{why}"); }
 					break;
 				}
 				case Msg.Got:
 				{
 					int n = r.ReadInt32();
+					if (_mate >= 0 && _mate != from) break;
 					if (n == _mateCount) break;
 					_mateCount = n; _mateGot = n >= 1;
 					if (IsRunning) Log($"{Main.player[from].name} 身上有 {n} 条任务鱼");
@@ -663,6 +734,12 @@ namespace AiTerra
 				{
 					string why = r.ReadString();
 					if (!IsRunning) break;
+					if (why.StartsWith("duo_taken:") && _invited && _mate == from)
+					{
+						Stop("已有其他队友接手本次双人钓鱼,自动退出不抢单");
+						break;
+					}
+					if (_mate >= 0 && _mate != from) break;
 					if (why == "交完了") { _mateDone = true; _mateGot = true; _mateCount = System.Math.Max(_mateCount, 1); Log($"{Main.player[from].name} 交完了"); break; }
 					_mateQuit = true; _mateWhy = why;
 					Log($"{Main.player[from].name} 不做了:{why}");

@@ -257,6 +257,7 @@ namespace AiTerra
 					if (t.TileFrameX % 36 != 0 || t.TileFrameY != 0) continue;   // 只看左上角
 					int d = System.Math.Abs(x - px) + System.Math.Abs(y - py);
 					if (d >= bestD || _visited.Contains((x, y))) continue;
+					if (ChestFinder.IsClaimedByOther(x, y, out _) || ChestFinder.IsRecentlyGone(x, y)) continue;
 					if (!ChestOk(p, x, y, home, waterOk, out bool dig)) continue;
 					bestD = d; best = (x, y, dig);
 				}
