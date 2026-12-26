@@ -159,9 +159,10 @@ namespace AiTerra
 			note = "";
 			if (p == null || Money(p) >= needCopper) return false;
 
-			bool Sellable(Item it) => it is { IsAir: false } && it.stack > 0 && !it.favorited
+			bool Sellable(int slot, Item it) => it is { IsAir: false } && it.stack > 0 && !it.favorited
 				&& it.type != ItemID.LifeCrystal
 				&& !IsCoin(it.type)   // 硬币不是货,卖它是拿钱换钱
+				&& !SellJob.IsProtectedForAutoSell(p, slot, it)
 				&& (keep == null || System.Array.IndexOf(keep, it.type) < 0);
 
 			int pick = -1;
@@ -170,7 +171,7 @@ namespace AiTerra
 			for (int slot = 0; slot < scan; slot++)
 			{
 				var it = p.inventory[slot];
-				if (!Sellable(it)) continue;
+				if (!Sellable(slot, it)) continue;
 				long unit = SellUnit(p, it);
 				if (unit < SellFloor) continue;
 				// 1 = 优先档(1~10 金);0 = 其它。先比档,同档谁贵先卖谁,一样贵取靠前的格

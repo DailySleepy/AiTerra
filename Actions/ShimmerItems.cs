@@ -341,6 +341,20 @@ namespace AiTerra
 			return d;
 		}
 
+		// 优先从主背包后排(49→10)、钱币弹药(57→50)再到热键栏(9→0,手持格放最后)收集可扣槽位,避免先扣热键栏
+		static void CollectSlots(Player p, int type, List<int> slots)
+		{
+			void Try(int i)
+			{
+				if (i >= 0 && i < p.inventory.Length && p.inventory[i] is { IsAir: false } it && it.type == type && !it.favorited)
+					slots.Add(i);
+			}
+			for (int i = 49; i >= 10; i--) Try(i);
+			for (int i = 57; i >= 50; i--) Try(i);
+			for (int i = 9; i >= 0; i--) if (i != p.selectedItem) Try(i);
+			if (p.selectedItem is >= 0 and < 10) Try(p.selectedItem);
+		}
+
 		// 客户端/单人:从背包扣 count 个(不动收藏的),发给服务器(单人直接做)。返回给 agent 的说明;失败 ok=false
 		public static string Start(Player p, int type, int count, int slot, out bool ok)
 		{
@@ -349,7 +363,7 @@ namespace AiTerra
 			if (!Allowed(p, out var why)) return why;
 			var slots = new List<int>();
 			if (slot >= 0) { if (slot < 58 && p.inventory[slot].type == type) slots.Add(slot); }
-			else for (int i = 0; i < 58; i++) if (p.inventory[i].type == type && !p.inventory[i].favorited) slots.Add(i);
+			else CollectSlots(p, type, slots);
 			int have = slots.Sum(i => p.inventory[i].stack);
 			// 【背包里没有就从药水袋拿】(11-19 联机第五天 克 bug 11:水上漂药水在药水袋里,/shimmer 只认背包,只能主播手动拖出来)
 			if (have <= 0 && slot < 0 && ImproveBags.Loaded)
@@ -358,7 +372,7 @@ namespace AiTerra
 				if (got > 0)
 				{
 					DiagLog.Write($"[shimmer] 背包里没有,从袋子取出:{w}");
-					for (int i = 0; i < 58; i++) if (p.inventory[i].type == type && !p.inventory[i].favorited) slots.Add(i);
+					CollectSlots(p, type, slots);
 					have = slots.Sum(i => p.inventory[i].stack);
 				}
 			}

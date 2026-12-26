@@ -186,7 +186,8 @@ namespace AiTerra
 			for (int i = 0; i < InvEnd && i < p.inventory.Length; i++)
 			{
 				var it = p.inventory[i];
-				if (it == null || it.IsAir || it.favorited || it.IsACoin) continue;
+				// 钱币槽不能存进它自己召唤出来的飞猪存钱罐(同 VoidBag.IsBagItself)
+				if (it == null || it.IsAir || it.favorited || it.IsACoin || it.type == ItemID.MoneyTrough) continue;
 				if (matchers.Any(m => m(it))) yield return i;
 			}
 		}

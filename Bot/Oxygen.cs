@@ -179,11 +179,11 @@ namespace AiTerra.Bot
             p.controlJump = _frames % 12 < 8;
             if (_wantX >= 0) Steer(p, _wantX, 4f);
             if (State == "emergency") { UseMirror(p); return true; }
-            // 【史莱姆鞍浮水】(11-15 主播:骑上史莱姆能漂在水上,再挖开头顶就出水了):没骑上就隔 10 帧按一次上坐骑
+            // 【史莱姆鞍浮水】(11-15 主播:骑上史莱姆能漂在水上,再挖开头顶就出水了):直接 SetMount,坐骑栏装着飞行坐骑也不冲突
             if (_slime && !p.mount.Active && _frames % 10 == 0 && p.mount.CanMount(MountID.Slime, p))
             {
-                p.QuickMount();
-                if (p.mount.Active) { _weMounted = true; Log("[oxygen] 骑上史莱姆"); }
+                p.mount.SetMount(MountID.Slime, p);
+                if (p.mount.Active && p.mount.Type == MountID.Slime) { _weMounted = true; Log("[oxygen] 骑上史莱姆"); }
             }
             // 边跳边挖：到了竖井正下方（原地模式本来就在）才挖头顶，游过去的路上不乱挖天花板
             if (HeadWet && Math.Abs(p.Center.X - _wantX) <= 8f) DigUp(p);
@@ -394,7 +394,7 @@ namespace AiTerra.Bot
             if (s == "ok")
             {
                 _col = -1; _wantX = -1; _tbRescue = false; _slime = false;
-                if (_weMounted && p.mount.Active && p.mount.Type == MountID.Slime) { p.QuickMount(); Log("[oxygen] 换满气,下史莱姆"); }
+                if (_weMounted && p.mount.Active && p.mount.Type == MountID.Slime) { p.mount.Dismount(p); Log("[oxygen] 换满气,下史莱姆"); }
                 _weMounted = false;
             }
             if (s == "surfacing")

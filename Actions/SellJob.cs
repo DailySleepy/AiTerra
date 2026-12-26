@@ -110,19 +110,98 @@ namespace AiTerra
 
 		static bool IsMine(Item it) => it.ModItem?.Mod?.Name == "AiTerra";
 
+		static int BestFishingPoleSlot(Player p)
+		{
+			if (p?.inventory == null) return -1;
+			int at = -1, top = 0, limit = Math.Min(50, p.inventory.Length);
+			for (int i = 0; i < limit; i++)
+			{
+				var x = p.inventory[i];
+				if (x == null || x.IsAir || x.fishingPole <= top) continue;
+				top = x.fishingPole; at = i;
+			}
+			return at;
+		}
+
+		// 核心常驻物品判定(不看售价):/sell 点名、Shop.SellOneFor、/drop 核心物保护共用同一口径
+		internal static string CoreProtectedReason(Player p, int slot, Item it, bool checkSelected = true)
+		{
+			if (it == null || it.IsAir) return null;
+			if (IsMine(it)) return "mod 自己的东西";
+			if (it.type == ItemID.MoneyTrough) return "钱币槽(自动存钱用)";
+			if (it.type is ItemID.VoidLens or ItemID.ClosedVoidBag) return "虚空袋(随身容器)";
+			if (ImproveBags.IsContainer(it)) return "药水袋/旗帜盒(无尽增益容器)";
+			// 【回城物品点名也不卖】(11-19 联机第五天 鱼 bug 10:items 点名"魔镜",热键栏正在用的那面跟着一起卖了),见 SellPolicy.IsTravel
+			if (SellPolicy.IsTravel(it)) return "回城物品(魔镜/手机/海螺一类)";
+			// 11-30 传奇档第 22 条
+			if (TailFish.IsKnot(it)) return "鲸尾结(钓鱼饵,不消耗)";
+			if (p != null)
+			{
+				if (checkSelected && slot >= 0 && slot == p.selectedItem) return "手上正拿着";
+				if (p.mount.Active && it.mountType >= 0 && it.mountType == p.mount.Type) return "正在骑乘的坐骑";
+				if (slot >= 0 && slot == ClearWay.PickSlot(p)) return "身上最好的镐";
+				if (slot >= 0 && it.axe > 0 && slot == PackScan.Strongest(p, PackScan.Tool.Axe, 50)) return "身上最好的斧";
+				if (slot >= 0 && it.hammer > 0 && slot == PackScan.Strongest(p, PackScan.Tool.Hammer, 50)) return "身上最好的锤";
+				if (slot >= 0 && it.fishingPole > 0 && slot == BestFishingPoleSlot(p)) return "身上最好的钓竿";
+			}
+			return null;
+		}
+
+		// 扫货/自动凑钱共用:单格是否受硬保护或软保护(不含售价检查)
+		internal static bool IsProtectedForAutoSell(Player p, int slot, Item it)
+		{
+			if (it == null || it.IsAir || it.favorited || it.IsACoin) return true;
+			return CoreProtectedReason(p, slot, it) != null || Soft(slot, it) != null;
+		}
+
 		// 点名也不卖
 		static string Hard(Player p, int slot, Item it, double adj)
 		{
 			if (it.favorited) return "收藏的";
 			if (it.IsACoin) return "钱币";
-			if (IsMine(it)) return "mod 自己的东西";
-			if (it.type == ItemID.MoneyTrough) return "钱币槽(自动存钱用)";
-			// 【回城物品点名也不卖】(11-19 联机第五天 鱼 bug 10:items 点名"魔镜",热键栏正在用的那面跟着一起卖了),见 SellPolicy.IsTravel
-			if (SellPolicy.IsTravel(it)) return "回城物品(魔镜/手机/海螺一类),一律不卖";
-			// 11-30 传奇档第 22 条
-			if (TailFish.IsKnot(it)) return "鲸尾结(钓鱼饵,不消耗),一律不卖";
-			if (slot == ClearWay.PickSlot(p)) return "身上最好的镐";
+			if (CoreProtectedReason(p, slot, it) is { } core) return core + ",一律不卖";
 			if (UnitAt(it, adj) <= 0) return "商人不收";
+			return null;
+		}
+
+		static bool IsHookItem(Item it) => it != null && !it.IsAir && it.shoot > 0 && it.shoot < Main.projHook.Length && Main.projHook[it.shoot];
+		static bool IsNonCartMount(Item it) => it != null && !it.IsAir && it.mountType >= 0
+			&& !(it.mountType < MountID.Sets.Cart.Length && MountID.Sets.Cart[it.mountType]);
+
+		// 点名清多余掉落(未写 keep)时,若对应杂项装备栏未装备同类物品,为飞行坐骑/唯一坐骑/唯一钩爪自动保留最后 1 件
+		internal static string AutoKeepLastReason(Player p, Item sample)
+		{
+			if (p == null || sample == null || sample.IsAir) return null;
+			Item mountSlot = p.miscEquips != null && p.miscEquips.Length > 3 ? p.miscEquips[3] : null;
+			Item hookSlot = p.miscEquips != null && p.miscEquips.Length > 4 ? p.miscEquips[4] : null;
+			bool HasOtherInBag(Func<Item, bool> pred)
+			{
+				int limit = Math.Min(50, p.inventory.Length);
+				for (int i = 0; i < limit; i++)
+				{
+					var x = p.inventory[i];
+					if (x != null && !x.IsAir && x.type != sample.type && pred(x)) return true;
+				}
+				return false;
+			}
+			if (Nav.Game.NavSnapshot.IsBroomType(sample.mountType))
+			{
+				bool equippedBroom = mountSlot is { IsAir: false } && Nav.Game.NavSnapshot.IsBroomType(mountSlot.mountType);
+				if (!equippedBroom && !HasOtherInBag(x => Nav.Game.NavSnapshot.IsBroomType(x.mountType)))
+					return "坐骑栏未装备飞行坐骑,自动保留最后 1 件";
+			}
+			else if (IsNonCartMount(sample))
+			{
+				bool equippedMount = mountSlot is { IsAir: false } && IsNonCartMount(mountSlot);
+				if (!equippedMount && !HasOtherInBag(IsNonCartMount))
+					return "坐骑栏为空且无其他坐骑,自动保留最后 1 件";
+			}
+			if (IsHookItem(sample))
+			{
+				bool equippedHook = hookSlot is { IsAir: false } && IsHookItem(hookSlot);
+				if (!equippedHook && !HasOtherInBag(IsHookItem))
+					return "钩爪栏为空且无其他钩爪,自动保留最后 1 件";
+			}
 			return null;
 		}
 
@@ -238,8 +317,12 @@ namespace AiTerra
 					// 从背包后面往前卖,留下的那些在前面
 					var slots = Enumerable.Range(0, 50).Where(i => p.inventory[i] is { IsAir: false } it && it.type == type).ToList();
 					int total = slots.Sum(i => p.inventory[i].stack);
-					int toSell = total - Math.Max(0, w.Keep);
-					if (toSell <= 0) { skipped.Add((nm, $"只有 {total} 个,要留 {w.Keep}")); continue; }
+					int wantKeep = Math.Max(0, w.Keep);
+					string autoKeepWhy = wantKeep == 0 ? AutoKeepLastReason(p, p.inventory[slots[0]]) : null;
+					int effKeep = autoKeepWhy != null ? 1 : wantKeep;
+					int toSell = total - effKeep;
+					if (toSell <= 0) { skipped.Add((nm, autoKeepWhy ?? $"只有 {total} 个,要留 {wantKeep}")); continue; }
+					if (autoKeepWhy != null) skipped.Add((nm, autoKeepWhy));
 					foreach (int i in slots.OrderByDescending(i => i))
 					{
 						if (toSell <= 0) break;

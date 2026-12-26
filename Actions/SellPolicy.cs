@@ -39,10 +39,21 @@ namespace AiTerra
 				string n = it.Name ?? "", inner = it.ModItem.Name ?? "";
 				if (n.Contains("杖") || inner.Contains("Wand") || inner.Contains("Staff")) return "更好的体验的魔杖";
 			}
-			if (it.buffType > 0 && it.buffType < Main.vanityPet.Length && (Main.vanityPet[it.buffType] || Main.lightPet[it.buffType])) return "宠物";
+			if (it.buffType > 0 && it.buffType < Main.vanityPet.Length)
+			{
+				if (Main.vanityPet[it.buffType]) return "宠物";
+				if (Main.lightPet[it.buffType])
+				{
+					// 光宠物栏为空时保留背包里第一格光宠物(天顶/饥荒 DarkGuard 防黑屏扣血需要)
+					bool equipped = p.miscEquips != null && p.miscEquips.Length > 1 && p.miscEquips[1] is { IsAir: false };
+					if (!equipped && IsFirstLightPetInBag(p, it)) return null;
+					return "宠物";
+				}
+			}
 			if (it.mountType >= 0 && it.mountType < MountID.Sets.Cart.Length)
 			{
 				if (MountID.Sets.Cart[it.mountType]) return "矿车";
+				if (Chillet.IsChilletItem(it)) return null;
 				var md = it.mountType < Mount.mounts.Length ? Mount.mounts[it.mountType] : null;
 				// 史莱姆鞍是水下脱困用的(Oxygen):坐骑栏里没装着它就留着背包这个
 				if (it.type == ItemID.SlimySaddle && p.miscEquips[3].type != ItemID.SlimySaddle) return null;
@@ -58,6 +69,20 @@ namespace AiTerra
 			if (Obsolete(p, it) is { } tool) return tool;
 			if ((armor ?? ArmorAuto) && ObsoleteArmor(p, it)) return "淘汰的护甲";
 			return null;
+		}
+
+		// 背包 0~49 格里第一格光宠物(空栏时只留这 1 个,其余光宠物照常按策略卖)
+		static bool IsFirstLightPetInBag(Player p, Item it)
+		{
+			if (p?.inventory == null) return false;
+			int limit = System.Math.Min(50, p.inventory.Length);
+			for (int i = 0; i < limit; i++)
+			{
+				var x = p.inventory[i];
+				if (x == null || x.IsAir || x.buffType <= 0 || x.buffType >= Main.lightPet.Length || !Main.lightPet[x.buffType]) continue;
+				return ReferenceEquals(x, it);
+			}
+			return false;
 		}
 
 		// 做装备用的材料:锭(放出来是 MetalBars 的都算,含钛金/精金/神圣/叶绿)、矿、各种魂、四柱碎片、水晶碎块和困难模式怪物材料。

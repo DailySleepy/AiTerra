@@ -247,6 +247,7 @@ namespace AiTerra
 			_ => RescueNpc.Tick(),       // 看到被困 NPC 记事件;/rescue_npc 去解救
 			_ => OpenBags.Tick(),        // /open_bags;背包里多了宝藏袋记 boss_bag
 			_ => AccessoryFill.Tick(),   // 饰品栏变多(恶魔之心)往新格子戴一件
+			_ => HookFill.Tick(),        // 钩爪栏为空或拿到更好的普通钩爪时自动装备/升级
 			_ => HouseBuilder.Guard(),
 			_ => LootSweep.Tick(),
 			_ => Farm.Tick(),            // 定点刷怪:只发导航和指定拾取

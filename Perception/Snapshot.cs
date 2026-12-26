@@ -96,9 +96,10 @@ namespace AiTerra
 		public HotbarSlot HeldItem = new();
 		public int SelectedSlot;
 
-		// 各区格数固定:热键栏 10、背包 40、穿戴 10(armor[0..9],护甲+饰品,不含时装)、钱币 4、弹药 4;
+		// 各区格数固定:热键栏 10、背包 40、穿戴 10(armor[0..9],护甲+饰品,不含时装)、杂项 5(miscEquips[0..4]:宠物/光宠物/矿车/坐骑/钩爪)、钱币 4、弹药 4;
 		// SlotPositions 是 0~57 每格的屏幕位置
 		public HotbarSlot[] Hotbar = new HotbarSlot[10], Inventory = new HotbarSlot[40], Worn = new HotbarSlot[10];
+		public HotbarSlot[] Misc = new HotbarSlot[5];
 		public HotbarSlot[] Coins = new HotbarSlot[4], Ammo = new HotbarSlot[4];
 		public SlotPosition[] SlotPositions = new SlotPosition[58];
 

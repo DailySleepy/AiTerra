@@ -28,7 +28,7 @@ namespace AiTerra
         sealed class Queued
         {
             public string Item; public int Slot = -1, Type, Seq; public int? Count;
-            public bool AllowFav, AllowBuild, NearShimmer, ByName;
+            public bool AllowFav, AllowBuild, AllowCore, NearShimmer, ByName;
         }
         static readonly List<Queued> _q = new();
         static readonly List<string> _qDone = new();   // 最近排队丢完的(最多 12 条),/drop_status 的 queue_done
@@ -54,11 +54,11 @@ namespace AiTerra
         static bool CanDropNow() => _q.Count == 0 && (!_everDropped || Main.GameUpdateCount - _lastDropTick >= GapTicks);
 
         // HTTP 入口:按名字(byName)或按格号丢。能马上丢就马上丢(回包和以前一样),不能就排队
-        public static (int Status, string Body) DropOrQueue(string item, int slot, int? count, bool allowFav, bool allowBuild, bool nearShimmer, bool byName)
+        public static (int Status, string Body) DropOrQueue(string item, int slot, int? count, bool allowFav, bool allowBuild, bool nearShimmer, bool byName, bool allowCore = false)
         {
             var p = Main.LocalPlayer;
             if (Main.gameMenu || p == null || !p.active || p.dead) return Fail("no_player", slot);
-            // 先查一遍:背包里没有、收藏了、建材没给 allow_building,当场报,不排队
+            // 先查一遍:背包里没有、收藏了、建材没给 allow_building、核心常驻物没给 allow_core,当场报,不排队
             int s = byName ? FindSlot(p, item, allowFav) : slot;
             if (byName && s < 0) return Fail(MissingWhy(p, item, allowFav), -1, extra: item);
             if (!byName && (s < 0 || s >= 58)) return Fail("slot_out_of_range", slot);
@@ -66,18 +66,19 @@ namespace AiTerra
             if (src == null || src.IsAir) return Fail("empty_slot", s);
             if (src.favorited && !allowFav) return Fail("favorited", s);
             if (IsBuildingStaple(src.type) && !allowBuild) return Fail("building_material", s, extra: src.Name);
+            if (!allowCore && CoreDropReason(p, s, src, count) is { } coreWhy) return Fail("core_item", s, extra: $"{src.Name}({coreWhy})");
             if (CanDropNow())
             {
                 AllowNearShimmer = nearShimmer;
-                return byName && count.HasValue ? DropByName(item, count, allowFav, allowBuild) : Drop(s, count, allowFav, allowBuild);
+                return byName && count.HasValue ? DropByName(item, count, allowFav, allowBuild, allowCore) : Drop(s, count, allowFav, allowBuild, allowCore);
             }
-            var q = Enqueue(p, byName ? item : null, s, count, allowFav, allowBuild, nearShimmer, byName);
+            var q = Enqueue(p, byName ? item : null, s, count, allowFav, allowBuild, allowCore, nearShimmer, byName);
             return (200, QueuedBody(q));
         }
 
-        static Queued Enqueue(Player p, string item, int slot, int? count, bool allowFav, bool allowBuild, bool nearShimmer, bool byName)
+        static Queued Enqueue(Player p, string item, int slot, int? count, bool allowFav, bool allowBuild, bool allowCore, bool nearShimmer, bool byName)
         {
-            var q = new Queued { Item = item, Slot = slot, Type = p.inventory[slot]?.type ?? 0, Count = count, AllowFav = allowFav, AllowBuild = allowBuild, NearShimmer = nearShimmer, ByName = byName, Seq = ++_seq };
+            var q = new Queued { Item = item, Slot = slot, Type = p.inventory[slot]?.type ?? 0, Count = count, AllowFav = allowFav, AllowBuild = allowBuild, AllowCore = allowCore, NearShimmer = nearShimmer, ByName = byName, Seq = ++_seq };
             lock (_q) _q.Add(q);
             DiagLog.Write($"[drop] 排队 #{q.Seq} {Lang.GetItemNameValue(q.Type)}{(count.HasValue ? "x" + count : "")} 第 {_q.Count} 个");
             return q;
@@ -94,7 +95,7 @@ namespace AiTerra
         }
 
         // /drop {"slots":[12,13,14]}:按格号批量排队丢弃(自动去重，严格按原格号丢弃不波及他格)
-        public static (int Status, string Body) DropManySlots(List<int> slots, bool allowFav, bool allowBuild, bool nearShimmer)
+        public static (int Status, string Body) DropManySlots(List<int> slots, bool allowFav, bool allowBuild, bool nearShimmer, bool allowCore = false)
         {
             var p = Main.LocalPlayer;
             if (Main.gameMenu || p == null || !p.active || p.dead) return Fail("no_player", -1);
@@ -104,23 +105,25 @@ namespace AiTerra
             foreach (int s in slots)
             {
                 if (!seen.Add(s)) continue;
+                string coreWhy = null;
                 string why = s < 0 || s >= 58 ? "slot_out_of_range"
                     : (p.inventory[s] == null || p.inventory[s].IsAir) ? "empty_slot"
                     : p.inventory[s].favorited && !allowFav ? "favorited"
-                    : IsBuildingStaple(p.inventory[s].type) && !allowBuild ? "building_material" : null;
-                if (why != null) { rejected.Add(new { slot = s, error = why, detail = Explain(why) }); continue; }
-                var q = Enqueue(p, null, s, null, allowFav, allowBuild, nearShimmer, false);
+                    : IsBuildingStaple(p.inventory[s].type) && !allowBuild ? "building_material"
+                    : !allowCore && (coreWhy = CoreDropReason(p, s, p.inventory[s], null)) != null ? "core_item" : null;
+                if (why != null) { rejected.Add(new { slot = s, error = why, detail = coreWhy != null ? $"{p.inventory[s].Name}({coreWhy}) — {Explain(why)}" : Explain(why) }); continue; }
+                var q = Enqueue(p, null, s, null, allowFav, allowBuild, allowCore, nearShimmer, false);
                 accepted.Add(new { slot = s, item = Lang.GetItemNameValue(q.Type), id = q.Seq, position = _q.IndexOf(q) + 1 });
             }
             if (accepted.Count > 0 && _q.Count > 0 && (!_everDropped || Main.GameUpdateCount - _lastDropTick >= GapTicks)) RunNext();
             string body = JsonSerializer.Serialize(new { ok = accepted.Count > 0, accepted = accepted.Count > 0, queued = accepted, rejected,
                 note = $"按格号每 {GapTicks / 60.0:0.#} 秒丢一格,结果看 /drop_status 的 queue_done"
-                    + (rejected.Count > 0 ? ";rejected 里的没排上(土石加 allow_building:true、收藏加 allow_favorited:true)" : "") }, Day2Http.JsonOpt);
+                    + (rejected.Count > 0 ? ";rejected 里的没排上(土石加 allow_building:true、收藏加 allow_favorited:true、核心常驻物加 allow_core:true)" : "") }, Day2Http.JsonOpt);
             return (accepted.Count > 0 ? 200 : 409, body);
         }
 
         // /drop {"items":[...]}:一次排好几样。每样先查一遍,查不过的写进 rejected,查过的排队(第一样能马上丢就马上丢)
-        public static (int Status, string Body) DropMany(List<(string item, int? count)> items, bool allowFav, bool allowBuild, bool nearShimmer)
+        public static (int Status, string Body) DropMany(List<(string item, int? count)> items, bool allowFav, bool allowBuild, bool nearShimmer, bool allowCore = false)
         {
             var p = Main.LocalPlayer;
             if (Main.gameMenu || p == null || !p.active || p.dead) return Fail("no_player", -1);
@@ -129,18 +132,20 @@ namespace AiTerra
             foreach (var (item, count) in items)
             {
                 int s = FindSlot(p, item, allowFav);
+                string coreWhy = null;
                 string why = s < 0 ? MissingWhy(p, item, allowFav)
                     : IsBuildingStaple(p.inventory[s].type) && !allowBuild ? "building_material"
-                    : count is <= 0 ? "invalid_count" : null;
-                if (why != null) { rejected.Add(new { item, error = why, detail = Explain(why) }); continue; }
-                var q = Enqueue(p, item, s, count, allowFav, allowBuild, nearShimmer, true);
+                    : count is <= 0 ? "invalid_count"
+                    : !allowCore && (coreWhy = CoreDropReason(p, s, p.inventory[s], count)) != null ? "core_item" : null;
+                if (why != null) { rejected.Add(new { item, error = why, detail = coreWhy != null ? $"{p.inventory[s].Name}({coreWhy}) — {Explain(why)}" : Explain(why) }); continue; }
+                var q = Enqueue(p, item, s, count, allowFav, allowBuild, allowCore, nearShimmer, true);
                 accepted.Add(new { item = Lang.GetItemNameValue(q.Type), id = q.Seq, position = _q.IndexOf(q) + 1 });
             }
             // 能马上丢就把第一个当场丢掉(Tick 下一帧也会丢,这里只是不白等)
             if (accepted.Count > 0 && _q.Count > 0 && (!_everDropped || Main.GameUpdateCount - _lastDropTick >= GapTicks)) RunNext();
             string body = JsonSerializer.Serialize(new { ok = accepted.Count > 0, accepted = accepted.Count > 0, queued = accepted, rejected,
                 note = $"按顺序每 {GapTicks / 60.0:0.#} 秒丢一个,大约 {System.Math.Round(accepted.Count * GapTicks / 60.0, 1)} 秒丢完;结果看 /drop_status 的 queue_done"
-                    + (rejected.Count > 0 ? ";rejected 里的没排上(建材要加 allow_building:true、收藏的要加 allow_favorited:true)" : "") }, Day2Http.JsonOpt);
+                    + (rejected.Count > 0 ? ";rejected 里的没排上(建材加 allow_building:true、收藏加 allow_favorited:true、核心常驻物加 allow_core:true)" : "") }, Day2Http.JsonOpt);
             return (accepted.Count > 0 ? 200 : 409, body);
         }
 
@@ -160,8 +165,8 @@ namespace AiTerra
                     ? q.Slot
                     : (q.ByName ? FindSlot(p, q.Type.ToString(), q.AllowFav) : -1);
                 r = s < 0 ? Fail("item_not_in_inventory", q.Slot, extra: Lang.GetItemNameValue(q.Type))
-                    : q.ByName && q.Count.HasValue ? DropByName(q.Type.ToString(), q.Count, q.AllowFav, q.AllowBuild)
-                    : Drop(s, q.Count, q.AllowFav, q.AllowBuild);
+                    : q.ByName && q.Count.HasValue ? DropByName(q.Type.ToString(), q.Count, q.AllowFav, q.AllowBuild, q.AllowCore)
+                    : Drop(s, q.Count, q.AllowFav, q.AllowBuild, q.AllowCore);
                 AllowNearShimmer = false;
             }
             bool ok = r.Status == 200;
@@ -187,6 +192,19 @@ namespace AiTerra
         // 土和石头是建筑材料(垫方块、搭桥、填土吃水),默认不让丢,要丢得明说 allowBuilding(11-05:之前 8000 土丢没了)
         public static bool IsBuildingStaple(int type) => type is ItemID.DirtBlock or ItemID.StoneBlock;
 
+        // 核心常驻物品保护(魔镜/虚空袋/钱币槽/药水袋/最好工具/正在骑乘或杂项栏未装备的最后 1 件坐骑或钩爪),默认不丢,要丢加 allow_core:true
+        public static string CoreDropReason(Player p, int slot, Item it, int? requestedCount)
+        {
+            if (p == null || it == null || it.IsAir) return null;
+            if (SellJob.CoreProtectedReason(p, slot, it, checkSelected: false) is { } core) return core;
+            int dropAmt = requestedCount.HasValue ? Math.Min(requestedCount.Value, it.stack) : it.stack;
+            int total = 0, limit = Math.Min(50, p.inventory.Length);
+            for (int i = 0; i < limit; i++)
+                if (p.inventory[i] is { IsAir: false } x && x.type == it.type) total += x.stack;
+            if (total - dropAmt <= 0 && SellJob.AutoKeepLastReason(p, it) is { } lastWhy) return lastWhy;
+            return null;
+        }
+
         // 【联机丢东西报 drop_not_observed,而且东西其实丢出去了】(11-19 联机第五天 克 bug 13:/drop {"item":"珍珠沙块","count":768}
         // 连续几样都回 409 drop_not_observed)。IL 核对原版:
         //   - Item.NewItem_Inner 在联机客户端【不挑世界物品槽】,固定用 Main.item[400](Main.maxItems 那一格,数组长 401),
@@ -196,11 +214,11 @@ namespace AiTerra
         // 等于凭空复制一份(地上一份、背包里还在;克那天 /pet_bank 存进去 珍珠沙块x2304 = 3×768,很可能就是这么来的)。
         // 现在:联机认 400 这一格(本机临时的那件),认到就扣背包、发 SyncEquipment;世界里真正的那件等服务器回包才有,
         // 回包到了(一般几帧)再给它本机的 noGrabDelay 补上,别马上被自己捡回来(服务器那边原版另给了 ownIgnore=自己、ownTime=100)
-        public static (int Status, string Body) Drop(int slot, int? requestedCount, bool allowFavorited, bool allowBuilding = false)
+        public static (int Status, string Body) Drop(int slot, int? requestedCount, bool allowFavorited, bool allowBuilding = false, bool allowCore = false)
         {
             var p = Main.LocalPlayer;
-            var r = DropOne(p, slot, requestedCount, allowFavorited, allowBuilding);
-            if (r.Why != null) return Fail(r.Why, slot);
+            var r = DropOne(p, slot, requestedCount, allowFavorited, allowBuilding, allowCore);
+            if (r.Why != null) return Fail(r.Why, slot, extra: r.Extra);
             bool mp = Main.netMode == NetmodeID.MultiplayerClient;
             var source = p.inventory[slot];
             string body = JsonSerializer.Serialize(new { ok = true, accepted = true, outcome = "done", running = false,
@@ -213,7 +231,7 @@ namespace AiTerra
 
         // 【按名字丢要丢够数】(11-19 克 bug 13 顺带):一种东西分在好几格时,以前只丢找到的第一格(最多一格的量)。
         // 现在一格一格丢,丢够 count(不给 count = 全丢)为止
-        public static (int Status, string Body) DropByName(string item, int? requestedCount, bool allowFavorited, bool allowBuilding = false)
+        public static (int Status, string Body) DropByName(string item, int? requestedCount, bool allowFavorited, bool allowBuilding = false, bool allowCore = false)
         {
             var p = Main.LocalPlayer;
             if (Main.gameMenu || p == null || !p.active || p.dead) return Fail("no_player", -1);
@@ -222,23 +240,23 @@ namespace AiTerra
             int type = p.inventory[first].type;
             int want = requestedCount ?? int.MaxValue, done = 0, worldIndex = -1, guard = 0;
             var slots = new List<int>();
-            string lastWhy = null;
+            string lastWhy = null, lastExtra = null;
             while (done < want && guard++ < 58)
             {
                 int s = FindSlot(p, type.ToString(), allowFavorited);
                 if (s < 0) break;
-                var r = DropOne(p, s, Math.Min(want - done, p.inventory[s].stack), allowFavorited, allowBuilding);
-                if (r.Why != null) { lastWhy = r.Why; break; }
+                var r = DropOne(p, s, Math.Min(want - done, p.inventory[s].stack), allowFavorited, allowBuilding, allowCore);
+                if (r.Why != null) { lastWhy = r.Why; lastExtra = r.Extra; break; }
                 done += r.Count; slots.Add(s);
                 if (worldIndex < 0) worldIndex = r.WorldIndex;
                 // 12-07 K2:联机一帧只丢一格,剩下的排队隔 GapTicks 再丢(同一帧连丢几格和连发 /drop 是同一个风险)
                 if (Main.netMode == NetmodeID.MultiplayerClient && done < want) break;
             }
-            if (done <= 0) return Fail(lastWhy ?? "drop_failed", first);
+            if (done <= 0) return Fail(lastWhy ?? "drop_failed", first, extra: lastExtra);
             bool mp = Main.netMode == NetmodeID.MultiplayerClient;
             Queued rest = null;
             if (mp && done < want && lastWhy == null && FindSlot(p, type.ToString(), allowFavorited) is int rs && rs >= 0)
-                rest = Enqueue(p, type.ToString(), rs, requestedCount.HasValue ? want - done : null, allowFavorited, allowBuilding, AllowNearShimmer, true);
+                rest = Enqueue(p, type.ToString(), rs, requestedCount.HasValue ? want - done : null, allowFavorited, allowBuilding, allowCore, AllowNearShimmer, true);
             int left = 0;
             for (int i = 0; i < 58; i++) if (p.inventory[i] is { } it && !it.IsAir && it.type == type) left += it.stack;
             string body = JsonSerializer.Serialize(new { ok = true, accepted = true, outcome = rest != null ? "partial_queued" : done < want && requestedCount.HasValue ? "partial" : "done", running = rest != null,
@@ -253,17 +271,18 @@ namespace AiTerra
         // /drop 带 near_shimmer:true 时 HTTP 那边临时打开
         public static bool AllowNearShimmer;
 
-        struct DropResult { public string Why; public int Count, Type, WorldIndex; }
+        struct DropResult { public string Why, Extra; public int Count, Type, WorldIndex; }
 
-        static DropResult DropOne(Player p, int slot, int? requestedCount, bool allowFavorited, bool allowBuilding)
+        static DropResult DropOne(Player p, int slot, int? requestedCount, bool allowFavorited, bool allowBuilding, bool allowCore)
         {
             if (Main.gameMenu || p == null || !p.active || p.dead) return new DropResult { Why = "no_player" };
             if (slot < 0 || slot >= 58) return new DropResult { Why = "slot_out_of_range" };
             var source = p.inventory[slot];
             if (source == null || source.IsAir) return new DropResult { Why = "empty_slot" };
             if (requestedCount is <= 0) return new DropResult { Why = "invalid_count" };
-            if (source.favorited && !allowFavorited) return new DropResult { Why = "favorited" };
-            if (IsBuildingStaple(source.type) && !allowBuilding) return new DropResult { Why = "building_material" };
+            if (source.favorited && !allowFavorited) return new DropResult { Why = "favorited", Extra = source.Name };
+            if (IsBuildingStaple(source.type) && !allowBuilding) return new DropResult { Why = "building_material", Extra = source.Name };
+            if (!allowCore && CoreDropReason(p, slot, source, requestedCount) is { } coreWhy) return new DropResult { Why = "core_item", Extra = $"{source.Name}({coreWhy})" };
             // 11-26 P0-2:鼠标上卡着东西先清掉(放回背包/扔脚下),不再直接报 cursor_occupied
             if (CursorItem.Holding) CursorItem.Clear(p, "/drop 之前");
             // 11-26 P0-3:鱼在微光湖边给 Nek 扔「护佑 烈火手套」,漂进微光被拆了。微光 5 格内、这件能被微光转换的,不丢(加 near_shimmer:true 才丢)
@@ -366,19 +385,23 @@ namespace AiTerra
         }
 
         // 按物品找背包格:id、内部名(MagmaStone)、显示名(岩浆石)都认。
-        // 只找主背包 0~49 加钱币弹药 50~57,不碰身上穿的;收藏的除非明说可以丢
+        // 优先从主背包后排(49→10)再到钱币弹药(57→50)最后热键栏(9→0,手持格放最后),避免清多余掉落时先动热键栏;收藏的除非明说可以丢
         // 11-19 克 bug 12:名字统一走 HttpServerSystem.ResolveItemName(内部名、当前语言显示名、合成表、模组物品都认),和 /loot_go、/shimmer 一个口径
         public static int FindSlot(Player p, string item, bool allowFavorited)
         {
             if (p == null || string.IsNullOrWhiteSpace(item)) return -1;
             item = item.Trim();
             int type = int.TryParse(item, out int id) ? id : ItemID.Search.TryGetId(item, out id) ? id : Math.Max(0, HttpServerSystem.ResolveItemNamePublic(item));
-            for (int i = 0; i < 58; i++)
+            bool MatchAt(int i)
             {
                 var it = p.inventory[i];
-                if (it == null || it.IsAir || it.favorited && !allowFavorited) continue;
-                if (type > 0 ? it.type == type : string.Equals(it.Name, item, StringComparison.OrdinalIgnoreCase)) return i;
+                if (it == null || it.IsAir || it.favorited && !allowFavorited) return false;
+                return type > 0 ? it.type == type : string.Equals(it.Name, item, StringComparison.OrdinalIgnoreCase);
             }
+            for (int i = 49; i >= 10; i--) if (MatchAt(i)) return i;
+            for (int i = 57; i >= 50; i--) if (MatchAt(i)) return i;
+            for (int i = 9; i >= 0; i--) if (i != p.selectedItem && MatchAt(i)) return i;
+            if (p.selectedItem is >= 0 and < 10 && MatchAt(p.selectedItem)) return p.selectedItem;
             return -1;
         }
 
@@ -395,6 +418,7 @@ namespace AiTerra
             "invalid_count" => "count 要 ≥1;不给 count 就丢整格(按名字丢 = 全丢)",
             "favorited" => "这件被收藏(锁)了,默认不丢;确定要丢加 \"allow_favorited\":true",
             "building_material" => "土块和石块是建筑材料(垫方块、搭桥、填水),默认不丢;确定要丢加 \"allow_building\":true",
+            "core_item" => "这是核心常驻物品(魔镜/手机/海螺、虚空袋、钱币槽、药水袋/旗帜盒、最好镐/斧/锤/钓竿、正在骑乘或未装备的唯一坐骑/钩爪),默认不丢;确定要丢加 \"allow_core\":true",
             "near_shimmer" => "离微光不到 5 格,丢下去会漂进微光被转换(拆成材料或变成别的)。走远几格再丢;真要在这儿丢加 near_shimmer:true",
             "cursor_occupied" => "鼠标上卡着东西放不回背包;先 /drop {\"cursor\":true} 清鼠标再丢",
             "world_items_full" => "世界里地上的掉落物满了(400 件),先捡一些或等它们消失再丢",
@@ -406,9 +430,11 @@ namespace AiTerra
 
         static (int Status, string Body) Fail(string reason, int slot, int status = 409, string extra = null)
         {
-            // 12-07 K2:建材被拦时 hint 直接写怎么改(插件/PowerShell 409 常常只显示 error 和 hint)
+            // 12-07 K2:建材/核心物被拦时 hint 直接写怎么改(插件/PowerShell 409 常常只显示 error 和 hint)
             string hint = reason == "building_material"
                 ? $"土块/石块默认受保护;确定要丢请重发加上 \"allow_building\":true(批量丢用 {{\"items\":[\"{extra ?? "土块"}\"],\"allow_building\":true}})"
+                : reason == "core_item"
+                ? $"核心常驻物品默认受保护({extra ?? "核心物"});确定要丢请重发加上 \"allow_core\":true"
                 : reason == "favorited" ? "收藏的要加 \"allow_favorited\":true" : null;
             string body = JsonSerializer.Serialize(new { ok = false, accepted = false, outcome = "failed", running = false, error = reason, reason, slot,
                 item = extra, detail = Explain(reason), hint, help = "GET /help?op=drop" }, Day2Http.JsonOpt);

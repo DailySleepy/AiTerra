@@ -45,13 +45,7 @@ namespace AiTerra.Nav.Game
             DiagLog.Write($"[nav2] 史莱姆过水 开始 人 ({px},{NavSnapshot.FeetRowOf(p)}) → 对岸 ({land.X},{land.Y}) 往{(_dir > 0 ? "右" : "左")} 先{_ph}");
         }
 
-        public static bool HasSaddle(Player p)
-        {
-            if (NavSnapshot.HasSlimeSaddle(p)) return true;
-            for (int i = 0; i < 58 && i < p.inventory.Length; i++)
-                if (p.inventory[i] is { IsAir: false } it && it.type == ItemID.SlimySaddle) return true;
-            return false;
-        }
+        public static bool HasSaddle(Player p) => NavSnapshot.HasSlimeSaddle(p);
 
         // 1 = 到了;-1 = 失败(Why);0 = 还在干
         public int Tick(Player p)
@@ -65,11 +59,11 @@ namespace AiTerra.Nav.Game
             {
                 case Ph.Mount:
                     if (p.mount.Active && p.mount.Type == MountID.Slime) { Next(Ph.Cross); return 0; }
-                    if (p.mount.Active) { p.QuickMount(); return 0; }   // 骑着别的先下来
+                    if (p.mount.Active) { p.mount.Dismount(p); return 0; }   // 骑着别的先下来
                     if (_phaseTicks > MountTicks) return Fail("mount_failed 骑不上史莱姆");
                     if ((p.velocity.Y == 0f || p.wet) && _phaseTicks % 15 == 1 && p.mount.CanMount(MountID.Slime, p))
                     {
-                        p.QuickMount();
+                        p.mount.SetMount(MountID.Slime, p);
                         if (p.mount.Active && p.mount.Type == MountID.Slime) { _weMounted = true; DiagLog.Write("[nav2] 史莱姆过水 骑上了"); }
                     }
                     return 0;
@@ -124,7 +118,7 @@ namespace AiTerra.Nav.Game
 
         public void Dismount(Player p)
         {
-            if (_weMounted && p.mount.Active && p.mount.Type == MountID.Slime) p.QuickMount();
+            if (_weMounted && p.mount.Active && p.mount.Type == MountID.Slime) p.mount.Dismount(p);
             _weMounted = false;
         }
 

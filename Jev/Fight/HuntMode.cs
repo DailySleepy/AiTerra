@@ -1024,7 +1024,7 @@ namespace AiTerra
 				int water = LineWater(px, py, f.X, f.Y);
 				if (water >= DeepWaterCells) { _statSkipWater++; _lastSkip = $"{n.TypeName}({f.X},{f.Y}) 在头顶 {py - f.Y} 行、直线上 {water} 格水,没脚蹼/鱼鳃游不上去"; return true; }
 			}
-			bool hook = !p.miscEquips[4].IsAir;
+			bool hook = JevariaCombat.GameMovement.HookRange(p) > 0f;
 			if (ClimbRows > 0 && !hook && py - f.Y > ClimbRows && solids > cap)
 			{ _statSkipClimb++; _lastSkip = $"{n.TypeName}({f.X},{f.Y}) 在头顶 {py - f.Y} 行、要挖约 {solids} 格,没方块/没绳/没钩爪爬不上去"; return true; }
 			return false;

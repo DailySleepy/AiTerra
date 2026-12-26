@@ -2052,6 +2052,7 @@ function summarize(st) {
     `时间 ${w.clock ?? '-'}  白天 ${w.day}  困难模式 ${w.hardmode}`,
     `手持 ${held.name ?? '-'}（热键 ${eq.selected_slot ?? '-'}）`,
     wornText(eq.worn),
+    miscText(eq.misc),
     `热键栏 ${list(0, 9) || '空'}`,
     `背包 ${list(10, 49) || '空'}`,
     `背包空格 ${freeSlots(st) ?? '-'} 个（少于 5 个时用 tb_stash 收进箱子，不要等满）`,
@@ -2069,6 +2070,19 @@ function wornText(worn) {
   const nm = (i) => (i && (i.full_name || i.name || `#${i.id}`)) || '空';
   const acc = list.filter((i) => i.slot >= 3).map(nm);
   return `穿戴 头 ${nm(at(0))} · 身 ${nm(at(1))} · 腿 ${nm(at(2))} · 饰品 ${acc.join('、') || '无'}`;
+}
+
+// 杂项装备栏 miscEquips[0..4]:0 宠物 1 光宠物 2 矿车 3 坐骑 4 钩爪
+function miscText(misc) {
+  const list = misc || [];
+  const at = (s) => list.find((i) => i.slot === s);
+  const nm = (i) => (i && (i.full_name || i.name || `#${i.id}`)) || '空';
+  const extras = [
+    at(0) ? `宠物 ${nm(at(0))}` : '',
+    at(1) ? `光宠物 ${nm(at(1))}` : '',
+    at(2) ? `矿车 ${nm(at(2))}` : '',
+  ].filter(Boolean);
+  return `杂项 坐骑 ${nm(at(3))} · 钩爪 ${nm(at(4))}${extras.length ? ` · ${extras.join(' · ')}` : ''}`;
 }
 
 // 地上的东西以前全列(一屏 18 条),现在只列离脚最近的 8 件,其余报个数
@@ -3368,7 +3382,7 @@ ${await whereW()}`);
     // 卖东西。tb_buy 的反面,走、开店、卖、关店都在 mod 里做,这里只发一次再等
     tctx.tools.register(tool({
       name: 'tb_sell',
-      description: '卖东西给 NPC：自己挑价钱最好的开店 NPC（心情越好卖得越贵，差不多的挑近的），走过去开店，一格一格卖，卖完关店，报卖了什么、得了多少钱。两种挑货：items 点名卖（可以留几个）；minPrice 扫货，单价不低于这个数的杂物都卖，但热键栏、工具武器装备、弹药鱼饵、药水食物、召唤 Boss 的材料（晶状体、腐肉、椎骨、机械魂）、生命水晶生命果、建材不扫，要卖得点名。收藏的、钱币、身上最好的镐永远不卖。policy=true 按内置的清理规则卖：更好的体验的魔杖、宠物、矿车、不能飞的坐骑（史莱姆鞍留一个）、时装、纪念章、比最好那件差的镐斧锤钓竿、比身上穿的防御低的护甲(20 分钟内刚捡到/开袋出来的、稀有度更高的、凑得成一整套新套装的护甲不算淘汰)。魔镜、冰雪镜、手机、贝壳电话、魔法/恶魔海螺这类回城物品点名也不卖;魂、钥匙、boss 召唤物出售规则也不卖。keep 认类别名 souls/keys/summons/ammo。先用 preview=true 看会卖什么、能得多少、各 NPC 的价格系数，再正式卖。最多等 30 秒；没完就在后台继续，结束时推送 sell 的 task_done 事件。',
+      description: '卖东西给 NPC：自己挑价钱最好的开店 NPC（心情越好卖得越贵，差不多的挑近的），走过去开店，一格一格卖，卖完关店，报卖了什么、得了多少钱。两种挑货：items 点名卖（可以留几个）；minPrice 扫货，单价不低于这个数的杂物都卖，但热键栏、工具武器装备、弹药鱼饵、药水食物、召唤 Boss 的材料（晶状体、腐肉、椎骨、机械魂）、生命水晶生命果、建材不扫，要卖得点名。收藏的、钱币、虚空袋、药水袋/旗帜盒、手上正拿着的、正在骑乘的坐骑、身上最好的镐/斧/锤/钓竿永远不卖；坐骑栏/钩爪栏未装备同类时，点名飞行坐骑或唯一坐骑/钩爪不写 :N 会自动保留最后 1 件。policy=true 按内置的清理规则卖：更好的体验的魔杖、宠物（光宠物栏为空时留 1 个光宠物）、矿车、不能飞的坐骑（史莱姆鞍留一个）、时装、纪念章、比最好那件差的镐斧锤钓竿、比身上穿的防御低的护甲(20 分钟内刚捡到/开袋出来的、稀有度更高的、凑得成一整套新套装的护甲不算淘汰)。魔镜、冰雪镜、手机、贝壳电话、魔法/恶魔海螺这类回城物品点名也不卖;魂、钥匙、boss 召唤物出售规则也不卖。keep 认类别名 souls/keys/summons/ammo。先用 preview=true 看会卖什么、能得多少、各 NPC 的价格系数，再正式卖。最多等 30 秒；没完就在后台继续，结束时推送 sell 的 task_done 事件。',
       parameters: {
         items: { type: 'string', description: '点名卖，用顿号或逗号分开。名字后面加 :数字 表示留几个，比如 "水晶碎块:30、蛛网、金色平台"。中文名、英文名、物品 id 都行' },
         minPrice: { type: 'string', description: '扫货：单价不低于这个的都卖，比如 "1金"、"50银"。和 items 可以一起用' },

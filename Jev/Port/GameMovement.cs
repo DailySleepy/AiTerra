@@ -17,8 +17,8 @@ public sealed class GameMovement : IMovementDriver
     // 诊断开关:开着时骑鞍的每一帧都记速度,用来核对规划器里的鞍物理
     public static bool MountTrace = false;
 
-    // 竖向大动作(UpLarge 骑鞍起跳 / DownLarge 骑鞍砸地)只认坐骑栏 miscEquips[3](主播 11-10 说有史莱姆坐骑能快速上下)。
-    // 鞍在背包里就换进坐骑栏;2 秒查一次,身上没有就 30 秒提醒一次
+    // 竖向大动作(UpLarge 骑鞍起跳 / DownLarge 骑鞍砸地)已支持直接 SetMount 背包里的史莱姆鞍(见 UpMountType/DownMountType)。
+    // 仅当坐骑栏 miscEquips[3] 为空时才把背包里的鞍装进去,绝不顶替玩家已装备的坐骑(如虾松露/扫帚/UFO),防止将其静默踢回背包被误卖
     private static uint _saddleCheckTick, _saddleWarnTick;
 
     public static void EnsureVerticalMount(Player player)
@@ -32,11 +32,17 @@ public sealed class GameMovement : IMovementDriver
         int slot = FindSaddleSlot(player);
         if (slot >= 0)
         {
-            string before = SlotLabel(player.miscEquips[3]);
+            // 坐骑栏已有其他坐骑时不动它:走位直接通过 Carries + SetMount 骑背包里的鞍
+            if (player.miscEquips[3] != null && !player.miscEquips[3].IsAir) return;
             Item saddle = player.inventory[slot];
-            player.inventory[slot] = player.miscEquips[3];
+            player.inventory[slot] = new Item();
             player.miscEquips[3] = saddle;
-            global::AiTerra.DiagLog.Write($"[dodge] 坐骑栏原来是 {before},把背包第 {slot} 格的 {player.miscEquips[3].Name} 换进坐骑栏(竖向躲避要用)");
+            if (Main.netMode == NetmodeID.MultiplayerClient)
+            {
+                NetMessage.SendData(MessageID.SyncEquipment, number: player.whoAmI, number2: slot);
+                NetMessage.SendData(MessageID.SyncEquipment, number: player.whoAmI, number2: PlayerItemSlotID.Misc0 + 3);
+            }
+            global::AiTerra.DiagLog.Write($"[dodge] 坐骑栏原来是空的,把背包第 {slot} 格的 {player.miscEquips[3].Name} 装进坐骑栏(竖向躲避要用)");
             return;
         }
         if (_saddleWarnTick != 0 && now - _saddleWarnTick <= 1800) return;
@@ -827,12 +833,13 @@ public sealed class GameMovement : IMovementDriver
         return 0;
     }
 
-    internal static float HookRange(Player player)
+    internal static float HookRangeOf(int projType)
     {
-        int type = HookProjectile(player);
-        if (type == 0) return 0f;
-        if (type >= ProjectileID.Count)
-            return Terraria.ModLoader.ProjectileLoader.GetProjectile(type)?.GrappleRange() ?? 0f;
-        return VanillaReach.TryGetValue(type, out float px) ? px : 2500f;
+        if (projType <= 0) return 0f;
+        if (projType >= ProjectileID.Count)
+            return Terraria.ModLoader.ProjectileLoader.GetProjectile(projType)?.GrappleRange() ?? 0f;
+        return VanillaReach.TryGetValue(projType, out float px) ? px : 2500f;
     }
+
+    internal static float HookRange(Player player) => HookRangeOf(HookProjectile(player));
 }

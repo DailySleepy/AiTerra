@@ -400,6 +400,12 @@ namespace AiTerra
                                     int ms = p.inventory[i].shoot > 0 && Main.projHook[p.inventory[i].shoot] ? 4 : 3;
                                     string old = p.miscEquips[ms].Name;
                                     (p.miscEquips[ms], p.inventory[i]) = (p.inventory[i], p.miscEquips[ms]);
+                                    if (ms == 4) HookFill.NoteManualEquip(p);
+                                    if (Main.netMode == Terraria.ID.NetmodeID.MultiplayerClient)
+                                    {
+                                        NetMessage.SendData(Terraria.ID.MessageID.SyncEquipment, number: p.whoAmI, number2: i);
+                                        NetMessage.SendData(Terraria.ID.MessageID.SyncEquipment, number: p.whoAmI, number2: Terraria.ID.PlayerItemSlotID.Misc0 + ms);
+                                    }
                                     return (200, "{\"ok\":true,\"" + (ms == 4 ? "hook_slot" : "mount_slot") + "\":\"" + HttpServerSystem.JsonEscPublic(p.miscEquips[ms].Name) + "\",\"old\":\"" + HttpServerSystem.JsonEscPublic(old) + "\",\"swapped_to\":" + i + "}");
                                 }
                             return Day2Http.Fail("not_in_inventory", 409);

@@ -115,6 +115,7 @@ namespace AiTerra
                     InventoryDrop.AllowNearShimmer = nearShimmer;
                     bool allow = Flag(obj, "allow_favorited");
                     bool allowBuild = Flag(obj, "allow_building");   // 土和石头默认不让丢
+                    bool allowCore = Flag(obj, "allow_core");        // 魔镜/虚空袋/钱币槽/药水袋/最好工具/唯一坐骑钩爪默认不让丢
                     // 批量按格号丢:{"slots":[12,13,14]}
                     if (obj.TryGetProperty("slots", out var slotsV))
                     {
@@ -125,7 +126,7 @@ namespace AiTerra
                             if (HttpParams.TryInt(e, out long sv)) slotList.Add((int)sv);
                         if (slotList.Count == 0) return Fail("bad_params", 400, new { detail = "slots 要是非空背包格号数组:[12,13,14]", help = "GET /help?op=drop" });
                         _lastDropInventory = true;
-                        return Game(() => InventoryDrop.DropManySlots(slotList, allow, allowBuild, nearShimmer));
+                        return Game(() => InventoryDrop.DropManySlots(slotList, allow, allowBuild, nearShimmer, allowCore));
                     }
                     // 12-07 K2:{"items":["泥块",{"item":"木箭","count":50},1323]} 一次排好几样,按顺序每秒丢一个
                     if (obj.TryGetProperty("items", out var itemsV))
@@ -146,7 +147,7 @@ namespace AiTerra
                         }
                         if (list.Count == 0) return Fail("bad_params", 400, new { detail = "items 要是数组:[\"名字\", id, {\"item\":\"名字\",\"count\":N}]", help = "GET /help?op=drop" });
                         _lastDropInventory = true;
-                        return Game(() => InventoryDrop.DropMany(list, allow, allowBuild, nearShimmer));
+                        return Game(() => InventoryDrop.DropMany(list, allow, allowBuild, nearShimmer, allowCore));
                     }
                     // 按名字丢:{"item":"岩浆石"}(兼容 name) 或 {"item":"MagmaStone"} 或 {"item":1323}。
                     string item = obj.TryGetProperty("item", out var iv) || obj.TryGetProperty("name", out iv)
@@ -165,14 +166,14 @@ namespace AiTerra
                             if (s < 0) { string why = InventoryDrop.MissingWhy(dp, item, allow); return Fail(why, 409, new { item, why = InventoryDrop.Explain(why) }); }
                             // 11-19 克 bug 13:给了 count 就跨格丢够数(一种东西常分在好几格);不给 count 照旧只丢找到的那一格
                             // 12-07 K2:离上一次丢不到 1 秒或前面有排队的,就排队(回包 queued/position),不再连发只丢最后一个
-                            return InventoryDrop.DropOrQueue(item, s, count, allow, allowBuild, nearShimmer, byName: true);
+                            return InventoryDrop.DropOrQueue(item, s, count, allow, allowBuild, nearShimmer, byName: true, allowCore: allowCore);
                         });
                     }
                     if (slot.HasValue || path == "/drop_item" || hasCountKey || obj.TryGetProperty("slot", out _))
                     {
                         if (!slot.HasValue || count is <= 0) return Fail("bad_params", 400, "POST /drop {\"item\":\"名字或id\",\"count\":N} 推荐;或 {\"slot\":背包格号 0~57,\"count\":N}(count 可省、要 ≥1);一次丢好几样 {\"items\":[\"泥块\",{\"item\":\"木箭\",\"count\":50}]}。{} 是从平台跳下去,{\"cursor\":true} 清鼠标");
                         _lastDropInventory = true;
-                        return Game(() => InventoryDrop.DropOrQueue(null, slot.Value, count, allow, allowBuild, nearShimmer, byName: false));
+                        return Game(() => InventoryDrop.DropOrQueue(null, slot.Value, count, allow, allowBuild, nearShimmer, byName: false, allowCore: allowCore));
                     }
                     _lastDropInventory = false;
                     return Game(() => DropDown.Start(out string why) ? Ok(new { accepted = true, action = "drop_through_platform", note = "poll /drop_status" }) : Fail(why, 409));

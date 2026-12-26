@@ -4011,8 +4011,8 @@ namespace AiTerra.Nav.Game
             if (!route.Any(e => e.Kind is EdgeKind.PillarUp or EdgeKind.MineUp or EdgeKind.Bridge or EdgeKind.PlaceJump or EdgeKind.MineStairUp)) return false;
             if (!NavSnapshot.HasSlimeSaddle(player) || !player.mount.CanMount(Terraria.ID.MountID.Slime, player)) return false;
             _slimeTried = true;
-            player.QuickMount();
-            if (!player.mount.Active) { DiagLog.Write($"[nav2] #{_job.Id} 想骑史莱姆没骑上"); return false; }
+            player.mount.SetMount(Terraria.ID.MountID.Slime, player);
+            if (!player.mount.Active || player.mount.Type != Terraria.ID.MountID.Slime) { DiagLog.Write($"[nav2] #{_job.Id} 想骑史莱姆没骑上"); return false; }
             _slimeMounted = true;
             DiagLog.Write($"[nav2] #{_job.Id} 路线要搭/挖着往上({RouteShape(route)}),骑上史莱姆重新规划(跳得高)");
             _phase = Phase.WaitGround;
@@ -4026,7 +4026,7 @@ namespace AiTerra.Nav.Game
             var p = Main.LocalPlayer;
             if (!p.mount.Active || p.mount.Type != Terraria.ID.MountID.Slime) return false;
             if (edge.Kind is not (EdgeKind.RopeGrab or EdgeKind.RopeClimb or EdgeKind.RopeDown or EdgeKind.RopeUp or EdgeKind.RopeExit or EdgeKind.Grapple)) return false;
-            p.QuickMount();
+            p.mount.Dismount(p);
             DiagLog.Write($"[nav2] #{_job.Id} 骑着史莱姆遇到 {edge.Kind},先下坐骑重新规划");
             return true;
         }
@@ -4041,7 +4041,7 @@ namespace AiTerra.Nav.Game
             var p = Main.LocalPlayer;
             if (p != null && p.mount.Active && p.mount.Type == Terraria.ID.MountID.Slime && p.velocity.Y == 0f)
             {
-                p.QuickMount();
+                p.mount.Dismount(p);
                 DiagLog.Write($"[nav2] #{_job.Id} 到了走廊航点,下史莱姆(下一段要往上挖/搭再骑)");
             }
             _slimeMounted = false;
@@ -4050,7 +4050,7 @@ namespace AiTerra.Nav.Game
         static void SlimeDismountAtEnd()
         {
             var p = Main.LocalPlayer;
-            if (_slimeMounted && p != null && p.mount.Active && p.mount.Type == Terraria.ID.MountID.Slime) p.QuickMount();
+            if (_slimeMounted && p != null && p.mount.Active && p.mount.Type == Terraria.ID.MountID.Slime) p.mount.Dismount(p);
             _slimeMounted = false;
         }
 

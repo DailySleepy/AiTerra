@@ -157,6 +157,9 @@ namespace AiTerra
 			j.Key("worn").BeginArr();
 			WriteFilled(j, eq.Worn, 0);
 			j.EndArr();
+			j.Key("misc").BeginArr();
+			WriteFilled(j, eq.Misc, 0);
+			j.EndArr();
 			j.End();
 		}
 

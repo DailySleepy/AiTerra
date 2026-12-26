@@ -406,9 +406,16 @@ namespace AiTerra.Nav.Game
         // 要搭/挖着往上时骑史莱姆鞍(11-14,见 NavRunner.TrySlimeMount)
         public static bool UseSlime = true;
 
-        // 坐骑栏(miscEquips[3])是史莱姆鞍
-        public static bool HasSlimeSaddle(Player player) =>
-            player.miscEquips[3] is { IsAir: false } it && it.type == ItemID.SlimySaddle;
+        // 身上有史莱姆鞍:坐骑栏(miscEquips[3])或背包(0~57)都算,上骑统一走 SetMount(MountID.Slime) 不依赖坐骑栏
+        public static bool HasSlimeSaddle(Player player)
+        {
+            if (player == null) return false;
+            if (player.miscEquips[3] is { IsAir: false } it && it.type == ItemID.SlimySaddle) return true;
+            int limit = Math.Min(58, player.inventory.Length);
+            for (int i = 0; i < limit; i++)
+                if (player.inventory[i] is { IsAir: false } inv && inv.type == ItemID.SlimySaddle) return true;
+            return false;
+        }
 
         // 【骑着史莱姆的人物参数】原版骑坐骑时跑速/冲刺/加速换成坐骑的(Player.Update,mount.Active 分支);
         // 起跳按实测每帧 7.85px 连 13 帧(DodgePlanner 11-10 实测,原版数据 8.25/12 过修正后);

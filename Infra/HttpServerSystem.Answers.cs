@@ -493,6 +493,16 @@ namespace AiTerra
 			return (200, EquipOkJson(slot, name, part, "", hadOld ? taken.Name ?? "" : "", parked + note));
 		}
 
+		static string MiscSlotName(int slot) => slot switch
+		{
+			0 => "pet",
+			1 => "light_pet",
+			2 => "minecart",
+			3 => "mount",
+			4 => "hook",
+			_ => "misc",
+		};
+
 		static (int Status, string Body) EquipViaVanilla(Player p, int slot, Item item, string name)
 		{
 			int type = item.type;
@@ -502,7 +512,23 @@ namespace AiTerra
 			if (ReferenceEquals(back, item))
 				return (200, "{\"ok\":false,\"error\":\"not_equippable\",\"slot\":" + slot + ",\"name\":" + QuoteEsc(name) + "}");
 
-			int armorSlot = Array.FindIndex(p.armor, a => a != null && a.type == type);
+			int armorSlot = Array.FindIndex(p.armor, a => a != null && !a.IsAir && a.type == type);
+			if (armorSlot < 0 && p.miscEquips != null)
+			{
+				int miscSlot = Array.FindIndex(p.miscEquips, a => a != null && !a.IsAir && a.type == type);
+				if (miscSlot >= 0)
+				{
+					if (Main.netMode == NetmodeID.MultiplayerClient)
+					{
+						NetMessage.SendData(MessageID.SyncEquipment, number: p.whoAmI, number2: slot);
+						NetMessage.SendData(MessageID.SyncEquipment, number: p.whoAmI, number2: PlayerItemSlotID.Misc0 + miscSlot);
+					}
+					if (miscSlot == 4) HookFill.NoteManualEquip(p);
+					string kind = MiscSlotName(miscSlot);
+					DiagLog.Write($"[equip] {name} 从背包 {slot} 号穿到 miscEquips[{miscSlot}]({kind}),换下 {(back.IsAir ? "无" : back.Name)}");
+					return (200, EquipOkJson(slot, name, -1, ",\"misc_slot\":" + miscSlot + ",\"misc_kind\":" + QuoteEsc(kind), back.IsAir ? "" : back.Name ?? "", ""));
+				}
+			}
 			string parked = armorSlot is >= 0 and < 3 && !back.IsAir && CanParkInVanity(p, armorSlot, back)
 				? ParkReplacedInVanity(p, armorSlot, back, slot) : "";
 			DiagLog.Write($"[equip] {name} 从背包 {slot} 号穿到 armor[{armorSlot}],换下 {(back.IsAir ? "无" : back.Name)}");

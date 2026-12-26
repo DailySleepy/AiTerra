@@ -243,12 +243,13 @@ namespace AiTerra
 		{
 			Item[] inv = p.inventory;
 			var e = new EquipmentSnapshot();
-			// 槽位对照:inventory 0~9 快捷栏、10~49 背包、50~53 钱币、54~57 弹药;Worn = armor 0~9(护甲+饰品,不含时装)
+			// 槽位对照:inventory 0~9 快捷栏、10~49 背包、50~53 钱币、54~57 弹药;Worn = armor 0~9(护甲+饰品,不含时装);Misc = miscEquips 0~4(宠物/光宠物/矿车/坐骑/钩爪)
 			CopySlots(e.Hotbar, inv, 0);
 			CopySlots(e.Inventory, inv, 10);
 			CopySlots(e.Coins, inv, 50);
 			CopySlots(e.Ammo, inv, 54);
 			CopySlots(e.Worn, p.armor, 0);
+			if (p.miscEquips != null) CopySlots(e.Misc, p.miscEquips, 0);
 			e.HeldItem = SlotOf(p.HeldItem);
 			e.SelectedSlot = p.selectedItem;
 			// 11-08:插件以前按"名字为空"数空格,数出 0 以为满了。这里直接给 0~49 的空格数
@@ -263,7 +264,9 @@ namespace AiTerra
 
 		static void CopySlots(HotbarSlot[] into, Item[] from, int start)
 		{
-			for (int k = 0; k < into.Length; k++) into[k] = SlotOf(from[start + k]);
+			if (from == null) return;
+			int n = Math.Min(into.Length, Math.Max(0, from.Length - start));
+			for (int k = 0; k < n; k++) into[k] = SlotOf(from[start + k]);
 		}
 
 		static HotbarSlot SlotOf(Item it)

@@ -124,12 +124,18 @@ namespace AiTerra
 			var wings = p.armor.Skip(3).Take(7).FirstOrDefault(it => !Air(it) && it.wingSlot > 0);
 			move.Add(wings != null ? "翅膀 " + wings.Name : "没翅膀");
 			Item Misc(int i) => p.miscEquips != null && i < p.miscEquips.Length && !Air(p.miscEquips[i]) ? p.miscEquips[i] : null;
-			var hook = Misc(4) ?? Inv(p).FirstOrDefault(IsHook);
-			move.Add(hook != null ? "钩爪 " + hook.Name : "没钩爪");
+			var hookEq = Misc(4);
+			var hook = hookEq ?? Inv(p).FirstOrDefault(IsHook);
+			move.Add(hook != null ? "钩爪 " + hook.Name + (hookEq == null ? "(在背包,未装钩爪栏)" : "") : "没钩爪");
 			var spare = Inv(p).Where(it => IsHook(it) && (hook == null || it.type != hook.type)).Select(it => it.Name).Distinct().ToList();
 			if (spare.Count > 0) move.Add("备用钩爪 " + string.Join("/", spare));
-			var mount = Misc(3) ?? Inv(p).FirstOrDefault(it => it.mountType >= 0 && !it.consumable);
-			if (mount != null) move.Add("坐骑 " + mount.Name);
+			var mountEq = Misc(3);
+			var mount = mountEq ?? Inv(p).FirstOrDefault(it => it.mountType >= 0 && !it.consumable);
+			if (mount != null) move.Add("坐骑 " + mount.Name + (mountEq == null ? "(在背包,未装坐骑栏)" : ""));
+			var spareMounts = Inv(p).Where(it => it.mountType >= 0 && !it.consumable
+				&& !(it.mountType < MountID.Sets.Cart.Length && MountID.Sets.Cart[it.mountType])
+				&& (mount == null || it.type != mount.type)).Select(it => it.Name).Distinct().ToList();
+			if (spareMounts.Count > 0) move.Add("背包坐骑 " + string.Join("/", spareMounts));
 			var recall = Inv(p).FirstOrDefault(it => it.type is ItemID.MagicMirror or ItemID.IceMirror or ItemID.CellPhone or ItemID.Shellphone
 				or ItemID.ShellphoneSpawn or ItemID.ShellphoneHell or ItemID.ShellphoneOcean or ItemID.MagicConch or ItemID.DemonConch);
 			move.Add(recall != null ? "回城 " + recall.Name : "没魔镜");

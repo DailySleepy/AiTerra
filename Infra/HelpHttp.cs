@@ -44,7 +44,7 @@ namespace AiTerra
 			["drop"] = "POST /drop (或 /drop_item) — 丢弃背包物品(传 {} 为从脚下平台穿下)。\n"
 				+ "单件: {\"item\":\"名字或id\",\"count\":N} 或 {\"slot\":格号,\"count\":N}。\n"
 				+ "批量: {\"items\":[\"泥块\",{\"item\":\"木箭\",\"count\":50}]} 或 {\"slots\":[12,13,14]}。\n"
-				+ "保护开关: allow_building(true=允许丢土块/石块) | allow_favorited(true=允许丢收藏格) | near_shimmer(bool) | cursor(true=清鼠标物品)。",
+				+ "保护开关: allow_building(true=允许丢土块/石块) | allow_favorited(true=允许丢收藏格) | allow_core(true=允许丢核心常驻物:魔镜/虚空袋/钱币槽/药水袋/最好工具/唯一坐骑钩爪) | near_shimmer(bool) | cursor(true=清鼠标物品)。",
 
 			["open_bags"] = "POST /open_bags — 开宝藏袋/钓鱼匣子。\n"
 				+ "参数: what(boss/crates/all,传了即默认 op=open) | op(list/open/stop,传 {} 仅查看并返回各袋子所需空格与缺口) | count(最多开几个)。\n"
