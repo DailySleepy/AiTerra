@@ -1,0 +1,16 @@
+{
+  "aiterra-play-file-whitelist": {
+    "PreToolUse": [
+      {
+        "matcher": "read_file|view_file|view_file_outline|view_code_item|write_file|write_to_file|edit_file|create_file|replace_file_content|multi_replace_file_content|patch_file|apply_patch|find_file|list_directory|list_dir|search_directory|grep_search|find_by_name|glob|run_command|execute_command|bash|terminal",
+        "hooks": [
+          {
+            "type": "command",
+            "command": "python ./file_whitelist.py",
+            "timeout": 5
+          }
+        ]
+      }
+    ]
+  }
+}

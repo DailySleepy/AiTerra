@@ -433,6 +433,40 @@ await test('tb_wait supports lunar tower boss_end via array types, /team doing, 
   }
 });
 
+// 14. DSH sandboxGuard parity with play/.agents/file_whitelist.py
+await test('DSH sandboxGuard enforces play/ whitelist, blocks shell/search/traversal, and allows tb_* & skill docs', async () => {
+  const { register } = await import('node:module');
+  const { pathToFileURL } = await import('node:url');
+  register(pathToFileURL(path.join(ROOT, 'integrations', 'ag-terrabind-mcp', 'dsh-shim-loader.mjs')).href);
+  const { sandboxGuard } = await import('../../integrations/dsh-terrabind-tools/lib/index.js');
+  const playDir = path.join(ROOT, 'play');
+
+  // Allowed calls
+  assert(sandboxGuard({ name: 'tb_nav', args: { gx: 100, gy: 200 } }) === undefined, 'tb_* must be allowed');
+  assert(sandboxGuard({ name: 'read_file', args: { path: path.join(playDir, 'MANUAL.md') } }) === undefined, 'play/MANUAL.md read must be allowed');
+  assert(sandboxGuard({ name: 'read_file', args: { path: path.join(playDir, 'RUNNER.md') } }) === undefined, 'play/RUNNER.md read must be allowed');
+  assert(sandboxGuard({ name: 'read_file', args: { path: path.join(playDir, 'DISPATCHER.md') } }) === undefined, 'play/DISPATCHER.md read must be allowed');
+  assert(sandboxGuard({ name: 'read_file', args: { path: 'C:/Users/u/.gemini/config/plugins/aiterra-tools/skills/aiterra/SKILL.md' } }) === undefined, 'plugin SKILL.md read must be allowed');
+  assert(sandboxGuard({ name: 'read_file', args: { path: 'C:/Users/u/.gemini/config/plugins/aiterra-tools/skills/aiterra/DISPATCHER.md' } }) === undefined, 'plugin DISPATCHER.md read must be allowed');
+  assert(sandboxGuard({ name: 'read_file', args: { path: 'C:/Users/u/.gemini/antigravity/mcp/aiterra/tb_nav.json' } }) === undefined, 'mcp schema read must be allowed');
+  assert(sandboxGuard({ name: 'write_file', args: { path: path.join(playDir, 'aitrra-任务清单-A.md') } }) === undefined, 'play checklist write must be allowed');
+  assert(sandboxGuard({ name: 'edit_file', args: { path: 'aitrra-日记-A.md' } }) === undefined, 'relative checklist write must be allowed');
+
+  // Denied calls
+  assert(typeof sandboxGuard({ name: 'run_command', args: { CommandLine: 'dir' } }) === 'string', 'run_command must be denied');
+  assert(typeof sandboxGuard({ name: 'bash', args: { command: 'ls' } }) === 'string', 'bash must be denied');
+  assert(typeof sandboxGuard({ name: 'grep_search', args: { Query: 'GiveJob' } }) === 'string', 'grep_search must be denied');
+  assert(typeof sandboxGuard({ name: 'find_file', args: { Path: ROOT } }) === 'string', 'find_file must be denied');
+  assert(typeof sandboxGuard({ name: 'read_file', args: { path: path.join(ROOT, 'Actions', 'GiveJob.cs') } }) === 'string', 'C# source read must be denied');
+  assert(typeof sandboxGuard({ name: 'read_file', args: { path: path.join(ROOT, 'integrations', 'dsh-terrabind-tools', 'MANUAL.md') } }) === 'string', 'MANUAL.md outside play/ must be denied');
+  assert(typeof sandboxGuard({ name: 'read_file', args: { path: path.join(playDir, '.agents', 'hooks.json') } }) === 'string', 'play/.agents/hooks.json read must be denied');
+  assert(typeof sandboxGuard({ name: 'read_file', args: { path: 'C:/Users/u/.gemini/config/plugins/aiterra-tools/mcp_config.json' } }) === 'string', 'plugin non-doc must be denied');
+  assert(typeof sandboxGuard({ name: 'read_file', args: { path: 'C:/Users/u/.gemini/config/plugins/aiterra-tools/skills/aiterra/../../../../Actions/GiveJob.cs' } }) === 'string', 'plugin traversal must be denied');
+  assert(typeof sandboxGuard({ name: 'write_file', args: { path: path.join(ROOT, 'Actions', 'aiterra-hack.md') } }) === 'string', 'checklist write outside play/ must be denied');
+  assert(typeof sandboxGuard({ name: 'write_file', args: { path: path.join(playDir, 'MANUAL.md') } }) === 'string', 'write to MANUAL.md must be denied');
+  assert(typeof sandboxGuard({ name: 'write_file', args: {} }) === 'string', 'empty path write must be denied');
+});
+
 await client.close();
 mockServer.close();
 console.log(`MCP contract mock tests: pass=${pass} fail=${fail}`);

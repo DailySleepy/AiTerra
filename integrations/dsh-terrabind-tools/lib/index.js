@@ -522,33 +522,118 @@ const _envRepeatMax = process.env.TB_REPEAT_MAX;
 let REPEAT_MAX = (_envRepeatMax !== undefined && _envRepeatMax !== '' && Number.isFinite(Number(_envRepeatMax)))
   ? Number(_envRepeatMax)
   : 3;
-const SANDBOX_WRITE_TOOLS = new Set(['write_file', 'edit_file', 'create_file', 'file_write', 'file_edit', 'replace_file_content', 'multi_replace_file_content']);
-const SANDBOX_READ_TOOLS = new Set(['read_file', 'view_file', 'file_read']);
-const SANDBOX_ALLOWED_DOCS = new Set(['capabilities.md', 'skill.md', 'manual.md', 'dispatcher.md', 'runner.md']);
+const SANDBOX_SEARCH_TOOLS = new Set([
+  'find_file', 'list_directory', 'list_dir', 'search_directory', 'grep_search',
+  'find_by_name', 'glob', 'grep', 'ls', 'dir_list', 'file_search', 'code_search',
+]);
+const SANDBOX_SHELL_TOOLS = new Set([
+  'run_command', 'execute_command', 'bash', 'sh', 'shell', 'terminal', 'exec', 'powershell', 'cmd',
+]);
+const SANDBOX_WRITE_TOOLS = new Set([
+  'write_file', 'write_to_file', 'edit_file', 'create_file', 'file_write', 'file_edit',
+  'replace_file_content', 'multi_replace_file_content', 'patch_file', 'apply_patch',
+]);
+const SANDBOX_READ_TOOLS = new Set(['read_file', 'view_file', 'view_file_outline', 'view_code_item', 'file_read']);
+const SANDBOX_ALLOWED_DOCS = new Set(['capabilities.md', 'skill.md', 'dispatcher.md', 'manual.md', 'runner.md', 'play_tips.md']);
 const SANDBOX_CHECKLIST_RE = /^(?:aitr?ra|aiterra)-.+\.md$/i;
+
+function normSandboxPath(raw) {
+  const s = String(raw || '').replace(/\\/g, '/').trim();
+  if (!s) return '';
+  if (s.length >= 2 && s[1] === ':' && /^[a-zA-Z]$/.test(s[0])) {
+    const drive = s.slice(0, 2).toLowerCase();
+    const rest = s.slice(2) || '/';
+    return drive + path.posix.normalize(rest.startsWith('/') ? rest : `/${rest}`).toLowerCase();
+  }
+  return path.posix.normalize(s).toLowerCase();
+}
+
+function hasSandboxTraversal(raw, normed) {
+  if (!normed) return true;
+  const rawParts = String(raw || '').replace(/\\/g, '/').trim().split('/');
+  if (rawParts.includes('..')) return true;
+  return normed.split('/').includes('..');
+}
+
+function isInSandboxSessions(normed) {
+  if (!normed) return false;
+  return (
+    normed.includes('/sessions/')
+    || normed.startsWith('sessions/')
+    || normed.endsWith('/sessions')
+    || normed === 'sessions'
+    || normed.endsWith('.log.md')
+  );
+}
+
+function isUnderSandboxDir(normed, baseDir) {
+  if (!normed || !baseDir) return false;
+  const base = normSandboxPath(baseDir).replace(/\/+$/, '');
+  if (!base || hasSandboxTraversal(baseDir, base)) return false;
+  return normed === base || normed.startsWith(`${base}/`);
+}
+
+function isInSandboxPlayRoot(normed) {
+  if (!normed) return false;
+  const playRoot = normSandboxPath(resolvePlayDir()).replace(/\/+$/, '');
+  if (playRoot && isUnderSandboxDir(normed, playRoot)) {
+    const rel = normed.slice(playRoot.length).replace(/^\/+/, '');
+    return rel !== '.agents' && !rel.startsWith('.agents/');
+  }
+  const isAbs = normed.startsWith('/') || (normed.length >= 2 && normed[1] === ':');
+  if (!isAbs && !normed.split('/').includes('..')) {
+    return normed !== '.agents' && !normed.startsWith('.agents/');
+  }
+  return false;
+}
+
+function isInSandboxMcpSchema(normed) {
+  if (!normed || normed.split('/').includes('..')) return false;
+  return normed.includes('/.gemini/antigravity/mcp/') && (normed.endsWith('.json') || normed.endsWith('.md'));
+}
+
+function isInSandboxSkillDoc(normed) {
+  if (!normed || normed.split('/').includes('..')) return false;
+  if (!normed.includes('/.gemini/config/plugins/aiterra-tools/skills/')) return false;
+  return SANDBOX_ALLOWED_DOCS.has(path.posix.basename(normed.replace(/\/+$/, '')));
+}
 
 function sandboxGuard(exec) {
   try {
-    const name = exec && exec.name;
-    if (!name || (!SANDBOX_WRITE_TOOLS.has(name) && !SANDBOX_READ_TOOLS.has(name))) return undefined;
+    const name = String((exec && exec.name) || '').trim().toLowerCase();
+    if (!name) return undefined;
+    if (SANDBOX_SEARCH_TOOLS.has(name)) {
+      return '游玩工作区禁用目录/代码搜索工具，请直接使用 tb_* 工具、GET /help?op=<接口名> 或读取 play/ 下的文档与任务清单。';
+    }
+    if (SANDBOX_SHELL_TOOLS.has(name)) {
+      return '游玩工作区禁用终端/命令执行工具，防止翻阅项目源码；请直接使用 tb_* 工具或 GET /help?op=<接口名>。';
+    }
+    const isWrite = SANDBOX_WRITE_TOOLS.has(name);
+    const isRead = SANDBOX_READ_TOOLS.has(name);
+    if (!isWrite && !isRead) return undefined;
     const args = (exec && (exec.args || exec.arguments || exec.input)) || {};
-    const rawPath = String(args.file_path || args.path || args.Path || args.TargetFile || '').trim();
-    if (!rawPath) return undefined;
-    const norm = rawPath.replace(/\\/g, '/').toLowerCase();
-    const fname = path.basename(rawPath);
-    const inSessions = norm.includes('/sessions/') || norm.endsWith('.log.md');
-    if (SANDBOX_WRITE_TOOLS.has(name)) {
-      if (!inSessions && SANDBOX_CHECKLIST_RE.test(fname)) return undefined;
-      return `安全策略拒绝修改非清单文件：${rawPath}（仅允许创建/编辑 aitrra-*.md 或 aiterra-*.md）。`;
+    const rawPath = String(
+      args.file_path ?? args.path ?? args.Path ?? args.TargetFile ?? args.AbsolutePath ?? args.target_file ?? ''
+    ).trim();
+    const normed = normSandboxPath(rawPath);
+    if (!normed || hasSandboxTraversal(rawPath, normed) || isInSandboxSessions(normed)) {
+      return isWrite
+        ? `安全策略拒绝修改非清单文件：${rawPath || '（空路径）'}（仅允许编辑 play/ 下的任务清单/日记 aitrra-*.md / aiterra-*.md）。`
+        : `安全策略拒绝读取项目源码或日志文件：${rawPath || '（空路径）'}（仅允许读取 play/ 下的任务清单/日记、CAPABILITIES.md/SKILL.md/DISPATCHER.md/MANUAL.md/RUNNER.md/PLAY_TIPS.md 及 MCP schema）。`;
     }
-    if (SANDBOX_READ_TOOLS.has(name)) {
-      if (!inSessions && (SANDBOX_CHECKLIST_RE.test(fname) || SANDBOX_ALLOWED_DOCS.has(fname.toLowerCase()) || (norm.includes('/mcp/') && (norm.endsWith('.json') || norm.endsWith('.md'))))) {
-        return undefined;
-      }
-      return `安全策略拒绝读取项目源码或日志文件：${rawPath}（仅允许读取任务清单、CAPABILITIES.md/MANUAL.md/SKILL.md 及 MCP schema，请直接使用 tb_* 工具游玩）。`;
+    const fname = path.posix.basename(normed.replace(/\/+$/, ''));
+    if (isWrite) {
+      if (isInSandboxPlayRoot(normed) && SANDBOX_CHECKLIST_RE.test(fname)) return undefined;
+      return `安全策略拒绝修改非清单文件：${rawPath}（仅允许编辑 play/ 下的任务清单/日记 aitrra-*.md / aiterra-*.md）。`;
     }
-  } catch { /* 守卫自身出错不拦 */ }
-  return undefined;
+    if (isInSandboxMcpSchema(normed) || isInSandboxSkillDoc(normed)) return undefined;
+    if (isInSandboxPlayRoot(normed) && (SANDBOX_CHECKLIST_RE.test(fname) || SANDBOX_ALLOWED_DOCS.has(fname))) {
+      return undefined;
+    }
+    return `安全策略拒绝读取项目源码或日志文件：${rawPath}（仅允许读取 play/ 下的任务清单/日记、CAPABILITIES.md/SKILL.md/DISPATCHER.md/MANUAL.md/RUNNER.md/PLAY_TIPS.md 及 MCP schema，请直接使用 tb_* 工具游玩）。`;
+  } catch {
+    return '安全策略守卫执行异常，默认拒绝此次文件/命令操作。';
+  }
 }
 const repeatStreaks = new Map();   // 会话 id → {name, n, chatExempt}
 function repeatGuard(exec) {
@@ -4526,4 +4611,4 @@ ${await whereNow()}`);
   });
 }
 
-export { WAKE_ALWAYS, STEER_TYPES, RESUME_WAKE_MS, LOOP_RULES, REPEAT_GUARDED, fmtEvents, fmtEvent, fmtBossDamage, compactDamageMeter, isOtherMentionChat, isItemLinkOnlyChat, isPassiveChat };
+export { WAKE_ALWAYS, STEER_TYPES, RESUME_WAKE_MS, LOOP_RULES, REPEAT_GUARDED, fmtEvents, fmtEvent, fmtBossDamage, compactDamageMeter, isOtherMentionChat, isItemLinkOnlyChat, isPassiveChat, sandboxGuard };
