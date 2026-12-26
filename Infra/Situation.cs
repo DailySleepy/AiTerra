@@ -212,7 +212,9 @@ namespace AiTerra
 			var notYet = Bosses.Where(b => !b.Down()).Select(b => b.Name).FirstOrDefault();
 			// 11-30 bug 4:自动拾取关着放最前面(idle 事件的摘要会截到 300 字,放后面会被截掉)
 			string lootOff = LootPickup.OffText();
-			return (lootOff.Length > 0 ? "【注意】" + lootOff + ";" : "") + $"现在能做 {ready.Count} 件({string.Join("/", cats)}),差一步 {acts.Count - ready.Count} 件"
+			string supLow = SupplyWatch.SituationNotice(p);
+			string notice = string.Join(";", new[] { lootOff, supLow }.Where(s => s.Length > 0));
+			return (notice.Length > 0 ? "【注意】" + notice + ";" : "") + $"现在能做 {ready.Count} 件({string.Join("/", cats)}),差一步 {acts.Count - ready.Count} 件"
 				+ (notYet != null ? $";原版顺序里下一个没打的 boss:{notYet}" : "")
 				+ $";{(Main.dayTime ? "白天" : "夜里")} {NightBoss.Clock()}" + (Main.bloodMoon ? " 血月" : "");
 		}
@@ -257,6 +259,8 @@ namespace AiTerra
 			if (lootOff.Length > 0) sb.Append("【注意】").Append(lootOff).Append('\n');
 			string msBrief = MagicStorageOps.SituationBrief(p);
 			if (!string.IsNullOrEmpty(msBrief)) sb.Append("【仓库】").Append(msBrief).Append('\n');
+			string supLow = SupplyWatch.SituationNotice(p);
+			if (supLow.Length > 0) sb.Append("【补给】").Append(supLow).Append('\n');
 			// 颠倒世界的分层(11-29,见 Terrain/RemixLayers.cs):只讲事实
 			if (Main.remixWorld)
 				sb.Append("【颠倒世界】家在地狱空洞(").Append(global::AiTerra.Terrain.RemixLayers.BandTop).Append("行以下,出生点那层);顶上 ").Append((int)Main.worldSurface)

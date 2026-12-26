@@ -105,7 +105,7 @@ namespace AiTerra
 				Vector2 at = boss.Center;
 				Aim = at;
 				if (!JevariaCombat.GameMovement.HookAimingNow) Cursor.AimPx(at.X, at.Y);
-				if (ch) { p.controlUseItem = true; _presses++; }
+				if (ch) { Combat.EnsureChannelMana(p, hw); p.controlUseItem = true; _presses++; }
 				_pressedLast = false;
 				Last = $"hold fire: {boss.TypeName} 这一下打不动(闭眼),等它睁眼";
 				return true;
@@ -179,6 +179,7 @@ namespace AiTerra
 			// 11-12:原来 90 帧松一次,幻影弓满速要按住 120 帧,于是永远到不了满速(一直 22~24 帧一轮,满速 18)
 			if (channeling)
 			{
+				Combat.EnsureChannelMana(p, weapon);
 				// 蓄力法杖(冰川之牙)不定时松:原版蓄满自己出手,中途松就是半蓄
 				if (++_channelTicks % BossChannelRepickTicks != 0 || Port145Weapons.ChargeShot(weapon.type)) { p.controlUseItem = true; _presses++; }
 				_pressedLast = false;
@@ -264,13 +265,13 @@ namespace AiTerra
 
 		// 热键栏里分最高的一格:会射东西的先加 1000(远程优先),再比伤害;同分取靠前的。
 		// 只挂 debuff 的(黄金雨,见 DebuffWeapon)不参加
-		static int BestWeapon(Player p)
+		static int BestWeapon(Player p, bool allowDrink = true)
 		{
 			int pick = -1;
 			float top = float.MinValue;
 			for (int slot = 0; slot < 10; slot++)
 			{
-				if (!Usable(p, slot)) continue;
+				if (!Usable(p, slot, allowDrink)) continue;
 				Item it = p.inventory[slot];
 				if (DebuffWeapon.Applies(it)) continue;
 				float score = it.damage + (it.shoot > ProjectileID.None ? 1000f : 0f);
@@ -284,20 +285,20 @@ namespace AiTerra
 		// 打 boss 用的那把（已粘住的，否则按同样规则挑但不落日志）会不会被墙挡。Combat 挑目标时用
 		public static bool WeaponNeedsSight(Player p)
 		{
-			int slot = _slot >= 0 && Usable(p, _slot) ? _slot : BestWeapon(p);
+			int slot = _slot >= 0 && Usable(p, _slot, allowDrink: false) ? _slot : BestWeapon(p, allowDrink: false);
 			return slot >= 0 && Combat.NeedsSight(p.inventory[slot]);
 		}
 
 		// 打 boss 能挑的格:真武器(有伤害、能用、不是镐斧锤,召唤杖/哨兵杖归 SummonUse 管)、
-		// 远程装得上弹药、要蓝的蓝够(1.4.5 魔力 V2 没蓝也照放)
-		static bool Usable(Player p, int i)
+		// 远程装得上弹药、要蓝的蓝够或能喝纯魔力药(1.4.5 魔力 V2 没蓝也照放)
+		static bool Usable(Player p, int i, bool allowDrink = true)
 		{
 			Item it = p.inventory[i];
 			bool weapon = it is { IsAir: false } && it.damage > 0 && it.useStyle != ItemUseStyleID.None
 				&& !SummonUse.IsSummonTool(it) && it.pick == 0 && it.axe == 0 && it.hammer == 0;
 			if (!weapon) return false;
 			if (it.useAmmo > AmmoID.None && !p.PickAmmo(it, out _, out _, out _, out _, out _, true)) return false;
-			return it.mana <= 0 || p.statMana >= it.mana || Port145Compat.ManaV2;
+			return it.mana <= 0 || Combat.ManaReady(p, it, allowDrink);
 		}
 
 		// 子弹每帧真走多少 px:用弹药的按 PickAmmo 给的弹种和速度(武器 + 弹药),再乘这种弹幕一帧更新几次。

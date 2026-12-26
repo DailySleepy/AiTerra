@@ -30,6 +30,7 @@ namespace AiTerra
 			if (dark.Length > 0) w.Add(dark);
 			string mates = Mates(p, x, y);
 			if (mates.Length > 0) w.Add(mates);
+			w.AddRange(SupplyWatch.PrecheckWarnings(p));
 			return w;
 		}
 

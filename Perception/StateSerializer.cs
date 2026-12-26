@@ -89,6 +89,7 @@ namespace AiTerra
 			j.Key("auto_loot").Bool(LootPickup.Enabled);
 			string why = LootPickup.OffText();
 			if (why.Length != 0) j.Key("auto_loot_note").Str(why);
+			if (me != null) j.Key("supplies").Raw(SupplyWatch.StateJson(me));
 			j.End();
 		}
 

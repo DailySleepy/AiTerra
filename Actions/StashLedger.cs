@@ -129,6 +129,34 @@ namespace AiTerra
 			return live.OrderBy(c => c.dist).ToList();
 		}
 
+		// 账上 + 家附近箱子里满足 match 的物品总数、数量最多的那一种、以及最近的箱子位置
+		public static int CountWhere(Player p, System.Func<Item, bool> match, out string topName, out (int x, int y, int dist)? nearest)
+		{
+			topName = "";
+			nearest = null;
+			if (p == null || match == null) return 0;
+			int total = 0;
+			var byType = new Dictionary<int, int>();
+			foreach (var c in LiveForQuery(p))
+			{
+				bool hit = false;
+				foreach (var it in Main.chest[c.idx].item.Take(ChestSlots))
+				{
+					if (it == null || it.IsAir || !match(it)) continue;
+					total += it.stack;
+					byType[it.type] = byType.GetValueOrDefault(it.type) + it.stack;
+					hit = true;
+				}
+				if (hit && nearest == null) nearest = (c.x, c.y, c.dist);
+			}
+			if (byType.Count > 0)
+			{
+				var top = byType.OrderByDescending(kv => kv.Value).First();
+				topName = $"{Lang.GetItemNameValue(top.Key)}×{top.Value}";
+			}
+			return total;
+		}
+
 		// 给服务端回包用:返回账本 + 家里储物箱的权威坐标、距离、空格与物品 [type,stack,...]
 		public static (int recorded, List<(int x, int y, int dist, int free, int[] it)> chests) Snapshot(Player p)
 		{

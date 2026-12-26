@@ -250,7 +250,7 @@ public class Supply : ModSystem
 
 	// 收完一单通知缺的那一方的 agent:东西到了,可以重做刚才那件事了
 	static string _lastRecv = "idle";
-	public override void OnWorldUnload() { _pending.Clear(); _bagTried.Clear(); _myNeeds.Clear(); RescueNpc.OnWorldUnload(); }
+	public override void OnWorldUnload() { _pending.Clear(); _bagTried.Clear(); _myNeeds.Clear(); RescueNpc.OnWorldUnload(); SupplyWatch.Reset(); }
 
 	const long IdleGraceMs = 15000;
 	static long _idleSinceMs;

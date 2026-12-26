@@ -338,7 +338,7 @@ namespace AiTerra
 		// 联机客户端没打开过的箱子里是空的(内容要开箱时服务器才发),所以联机把附近箱子都排上,开了再挑
 		static System.Func<Player, Item, bool> _pick;
 		public static int Taken => _taken;
-		public static bool StartTakeWhere(System.Func<Player, Item, bool> pick, string label, int radius, out string why)
+		public static bool StartTakeWhere(System.Func<Player, Item, bool> pick, string label, int radius, out string why, bool knownOnly = false)
 		{
 			var p = Main.LocalPlayer;
 			why = p == null || !p.active || p.dead ? "no_player" : "";
@@ -349,7 +349,7 @@ namespace AiTerra
 			_pick = pick;
 			_want = label;
 			_count = int.MaxValue;
-			bool mp = Main.netMode == NetmodeID.MultiplayerClient;
+			bool mp = !knownOnly && Main.netMode == NetmodeID.MultiplayerClient;
 			foreach (var c in Nearby(p, radius))
 				if (mp || Main.chest[c.idx].item.Any(it => it != null && !it.IsAir && pick(p, it))) _chests.Enqueue((c.x, c.y));
 			if (_chests.Count == 0) { why = "附近箱子里没有" + label; _ph = Ph.Done; Outcome = "done"; Reason = why; return false; }

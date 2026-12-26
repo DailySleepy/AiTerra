@@ -212,6 +212,7 @@ namespace AiTerra
 			_ => PetBank.Tick(),         // 小鲸鱼抱起来后等存钱罐打开
 			_ => VoidBag.Tick(),
 			_ => AutoCoinBank.Tick(),    // 身上超过 10 金又闲着:存进宠物
+			_ => SupplyWatch.Tick(),     // 监控在用武器全部弹药与纯魔力药水库存
 			_ => HomeStash.Tick(),       // 回城/存箱/宠物,要排在 Stash 前
 			_ => ChestPurge.Tick(),      // 清仓:箱子里的垃圾拿出来卖(11-15)
 			_ => StationPlace.Tick(),

@@ -1039,68 +1039,119 @@ namespace AiTerra
 		// 打空过的法杖等蓝回到一半再用。回一点打一发的话,武器每秒来回换,挥到一半的剑也被打断
 		static readonly System.Collections.Generic.HashSet<int> _outOfMana = new();
 
-		static bool ManaReady(Player p, Item it)
+		// 这一格是不是纯魔力药水(排除带回血/占治疗药水病的恢复药水)
+		internal static bool IsPureManaPotion(Item it) =>
+			it != null && !it.IsAir && it.stack > 0 && it.consumable && it.healMana > 0 && it.healLife <= 0 && !it.potion;
+
+		// 屏蔽带回血/占药水病的恢复药水,确保原版 QuickMana 只挑纯魔力药水
+		static T WithoutHealMana<T>(Player p, System.Func<T> f)
 		{
-			bool drinkBoss = BossDrinkFight(p);
-			bool mageBoss = drinkBoss && WeaponPriority.Active(p) && WeaponPriority.MyClass == "magic";
+			var hidden = new List<(Item it, int healMana)>();
+			void Hide(Item it)
+			{
+				if (it != null && !it.IsAir && it.healMana > 0 && (it.potion || it.healLife > 0))
+				{
+					hidden.Add((it, it.healMana));
+					it.healMana = 0;
+				}
+			}
+			try
+			{
+				for (int i = 0; i < 58 && i < p.inventory.Length; i++) Hide(p.inventory[i]);
+				if (p.useVoidBag() && p.bank4?.item != null) foreach (var it in p.bank4.item) Hide(it);
+				return f();
+			}
+			finally { foreach (var (it, hm) in hidden) it.healMana = hm; }
+		}
+
+		// 背包 + 开启的虚空袋里有没有能喝的纯魔力药水
+		internal static bool HasPureManaPotion(Player p) =>
+			p != null && WithoutHealMana(p, () => p.QuickMana_GetItemToUse()) != null;
+
+		internal static bool ManaReady(Player p, Item it, bool allowDrink = true)
+		{
+			bool canAutoDrink = allowDrink && AutoManaFight(p);
+			bool magicClass = WeaponPriority.Active(p) && WeaponPriority.MyClass == "magic";
 			if (!p.CheckMana(it, -1, false, true))
 			{
-				// 【法师打 boss 没蓝就喝魔力药】(11-23 大师第一天:克买了 15 瓶弱效魔力药,原版不戴魔力花不会自动喝,
-				// 蓝一空就换木弓,还要等蓝回到一半才换回钻石法杖)。只喝纯魔力药(不喝带回血的恢复药,免得占回血药冷却)
-				// 11-23 主播:"法师打 boss 没蓝就自动喝魔力药 设成所有角色生效" —— 不再限职业,打 boss 时谁的武器要蓝都喝
-				if (!(drinkBoss && DrinkMana(p) && p.CheckMana(it, -1, false, true)))
+				// 戴了魔力花且有纯蓝药:原版挥出去那一帧会自动喝,不把法杖误判为不可用
+				if (p.manaFlower && HasPureManaPotion(p))
+				{
+					_outOfMana.Remove(it.type);
+					return true;
+				}
+				// 全场景战斗(打小怪、事件、boss)缺蓝就喝纯魔力药(跳过带回血的恢复药,防叠魔力病)
+				if (!(canAutoDrink && DrinkMana(p) && p.CheckMana(it, -1, false, true)))
 				{
 					// 1.4.5 魔力 V2(Port145):没蓝照样放,慢 2.5 倍,也比停火强(11-23 克在场地最上层蓝空了一直不打)
 					if (Port145Compat.ManaV2) { JevariaCombat.PlanStats.Count("mana_v2_cast"); return true; }
 					_outOfMana.Add(it.type); return false;
 				}
 			}
-			// 法师打 boss 时不等回到一半:有蓝就打(本职业武器就是这一把,换来换去也比用弓强)
-			if (_outOfMana.Contains(it.type) && p.statMana * 2 < p.statManaMax2 && !mageBoss) return false;
+			// 法师职业、或打 boss、或身上还有纯蓝药可续时不等回到一半:有蓝就打
+			if (_outOfMana.Contains(it.type) && p.statMana * 2 < p.statManaMax2 && !magicClass && !BossOnField() && !(canAutoDrink && HasPureManaPotion(p)))
+				return false;
 			_outOfMana.Remove(it.type);
 			return true;
 		}
 
-		// 自动喝魔力药(/combat_tune {"mana_potion":false} 关)
-		public static bool BossManaPotion = true;
-		static uint _manaDrinkAt, _mageBossTick;
-		// 魔力病剩这么多帧以下才喝下一瓶(60 = 剩 1 秒,伤害只 −5%)
-		public static int ManaSickDrinkTicks = 60;
-		static bool _mageBoss;
-
-		static bool BossDrinkFight(Player p)
+		// 持续引导武器(激光机枪、终极棱镜、彩虹魔杖等)按住不松时不会再走 WeaponRotation.Pick:
+		// 在魔力快见底前提前补一瓶纯蓝药,防止蓝掉到 0 导致引导中断
+		internal static void EnsureChannelMana(Player p, Item weapon)
 		{
-			if (Main.GameUpdateCount != _mageBossTick)
-			{
-				_mageBossTick = Main.GameUpdateCount;
-				_mageBoss = BossManaPotion && p != null && p.whoAmI == Main.myPlayer && BossOnField();
-			}
-			return _mageBoss;
+			if (weapon == null || weapon.IsAir || weapon.mana <= 0 || !AutoManaFight(p) || p.manaFlower) return;
+			int cost = System.Math.Max(1, p.GetManaCost(weapon));
+			int floor = System.Math.Max(cost * 2, 15);
+			if (p.statMana <= floor) DrinkMana(p);
 		}
 
-		static bool DrinkMana(Player p)
+		// 全场景自动喝魔力药(/combat_tune {"mana_potion":false} 关)
+		public static bool BossManaPotion = true;
+		static uint _manaDrinkAt, _autoManaTick;
+		// 魔力病剩这么多帧以下才喝下一瓶(60 = 剩 1 秒,伤害只 −5%)
+		public static int ManaSickDrinkTicks = 60;
+		static bool _autoMana;
+
+		static bool AutoManaFight(Player p)
 		{
+			if (Main.GameUpdateCount != _autoManaTick)
+			{
+				_autoManaTick = Main.GameUpdateCount;
+				_autoMana = BossManaPotion && p != null && p.whoAmI == Main.myPlayer && !p.dead && !Manual.On;
+			}
+			return _autoMana;
+		}
+
+		internal static bool DrinkMana(Player p)
+		{
+			if (p == null || p.dead || p.cursed || p.CCed) return false;
 			if (Main.GameUpdateCount < _manaDrinkAt) return false;
-			_manaDrinkAt = Main.GameUpdateCount + 60;
+			_manaDrinkAt = Main.GameUpdateCount + 30;
 			// 【不叠魔力病】(11-23 主协调:"连喝 5 瓶可能比等自然回蓝更亏")。原版(1.4.4 和 1.4.5 一样):每喝一瓶魔力病 +300 帧、封顶 600,
 			// 魔法伤害 ×(1 − 0.25 × 剩余帧/300),叠满 −50%。魔力病还剩 ManaSickDrinkTicks 帧以上就不喝 ——
 			// 1.4.5 魔力 V2 下没蓝照样放(慢 2.5 倍、不掉伤害),等这一瓶的病快过了再喝下一瓶,不会叠到 −25% 以上
 			int sick = p.FindBuffIndex(Terraria.ID.BuffID.ManaSickness);
 			if (sick >= 0 && p.buffTime[sick] > ManaSickDrinkTicks) { ManaSkip(p, $"魔力病还剩 {p.buffTime[sick] / 60f:0.0} 秒(剩 {ManaSickDrinkTicks / 60f:0.#} 秒以下才喝下一瓶,手动连喝会一直挂着)"); return false; }
-			var pot = p.QuickMana_GetItemToUse();
-			if (pot == null) { ManaSkip(p, "背包和虚空袋里没有魔力药"); return false; }
-			if (pot.potion || pot.healLife > 0) { ManaSkip(p, $"原版先拿到的是 {pot.Name}(带回血/占药水病),不喝"); return false; }
+			var pot = WithoutHealMana(p, () => p.QuickMana_GetItemToUse());
+			if (pot == null)
+			{
+				ManaSkip(p, "背包和虚空袋里没有纯魔力药");
+				SupplyWatch.NotifyManaEmpty(p);
+				return false;
+			}
 			int before = p.statMana;
 			string name = pot.Name;
-			p.QuickMana();
+			WithoutHealMana(p, () => { p.QuickMana(); return 0; });
 			if (p.statMana <= before) return false;
-			DiagLog.Write($"[combat] 打 boss 没蓝,喝 {name} 蓝 {before}→{p.statMana}/{p.statManaMax2}");
+			_manaDrinkAt = Main.GameUpdateCount + 60;
+			string scene = BossOnField() ? "打 boss" : "战斗";
+			DiagLog.Write($"[combat] {scene}没蓝,喝 {name} 蓝 {before}→{p.statMana}/{p.statManaMax2}");
 			JevariaCombat.PlanStats.Count("mana_drink");
 			return true;
 		}
 
 		// 11-25 克 4:"蓝打到 0 也不喝"。日志里第三场肉山其实喝了 11 次,中间 38 秒没喝是手动循环喝药让魔力病一直挂着。
-		// 打 boss 没蓝又没喝时把原因记一笔(5 秒最多一条),/combat 状态里 mana_skip 也能看到
+		// 战斗没蓝又没喝时把原因记一笔(5 秒最多一条),/combat 状态里 mana_skip 也能看到
 		public static string LastManaSkip = "";
 		static uint _manaSkipLogAt;
 		static void ManaSkip(Player p, string why)
@@ -1108,7 +1159,7 @@ namespace AiTerra
 			LastManaSkip = why;
 			if (Main.GameUpdateCount - _manaSkipLogAt < 300) return;
 			_manaSkipLogAt = Main.GameUpdateCount;
-			DiagLog.Write($"[combat] 打 boss 没蓝({p.statMana}/{p.statManaMax2})但没喝:{why}");
+			DiagLog.Write($"[combat] {(BossOnField() ? "打 boss " : "战斗")}没蓝({p.statMana}/{p.statManaMax2})但没喝:{why}");
 		}
 
 		static bool BossOnField() => FirstNpc(n => n.active && n.boss) >= 0;
@@ -1345,7 +1396,11 @@ namespace AiTerra
 				int every = WeaponRotation.IsYoyo(weapon) || WeaponRotation.RampsUp(weapon) ? BossFire.BossChannelRepickTicks : BossFire.ChannelRepickTicks;
 				hold = WeaponRotation.Channel(weapon) && p.channel && ++_channelTicks % every != 0;
 			}
-			if (hold) p.controlUseItem = true;
+			if (hold)
+			{
+				EnsureChannelMana(p, weapon);
+				p.controlUseItem = true;
+			}
 		}
 
 		// 召唤物补满这一帧占不占手。占了返回 true(这一帧不打怪)

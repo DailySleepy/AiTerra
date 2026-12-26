@@ -178,6 +178,8 @@ namespace AiTerra
 			"inventory_full_boss_bag",
 			// 无便携宠物时身上金币达到分阶段大额线(AutoCoinBank)
 			"coins_high",
+			// 在用武器弹药或纯魔力药水库存不足(SupplyWatch)
+			"supply_low",
 			"died", "respawned", "teammate_died", "player_chat",
 			// 11-24:床边重生点失效(SpawnWatch)
 			"spawn_invalid",

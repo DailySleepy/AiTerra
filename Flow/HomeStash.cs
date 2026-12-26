@@ -17,9 +17,9 @@ namespace AiTerra
 	// mirror 参数:auto(默认,上面这套)/ on(照旧一律魔镜)/ off(一律寻路)。home_x/home_y(或 home:[x,y])可以直接指定家
 	public static class HomeStash
 	{
-		enum Ph { Idle, Recall, Walk, Stash, Unload, BankCoins, Done }
+		enum Ph { Idle, Recall, Walk, Stash, Unload, Restock, BankCoins, Done }
 		static Ph _ph = Ph.Idle;
-		static bool _coinBankTried, _coinDepositing;
+		static bool _restockTried, _coinBankTried, _coinDepositing;
 		static int _piggyX = -1, _piggyY = -1;
 		static string _pendingReason = "";
 		static string _keep = "";
@@ -42,7 +42,7 @@ namespace AiTerra
 
 		public static string Outcome = "idle";
 		public static string Reason = "";
-		public static bool IsRunning => _ph is Ph.Recall or Ph.Walk or Ph.Stash or Ph.Unload or Ph.BankCoins;
+		public static bool IsRunning => _ph is Ph.Recall or Ph.Walk or Ph.Stash or Ph.Unload or Ph.Restock or Ph.BankCoins;
 		// 12-02 鱼12:StashGuard 409 / /team doing 报阶段用(Recall/Walk/Stash/Unload)
 		public static string PhaseName => _ph.ToString();
 
@@ -78,7 +78,7 @@ namespace AiTerra
 			_sell = sell;
 			if (_only.Length > 0) DiagLog.Write($"[homestash] 只存点名的:{string.Join("|", Stash.SplitKeep(_only))}");
 			_rounds = 0; _fromPet = 0; _storedRounds = 0; _petWait = 0; _walkTries = 0; _travel = ""; _petNote = "";
-			_coinBankTried = false; _coinDepositing = false; _piggyX = -1; _piggyY = -1; _pendingReason = "";
+			_restockTried = false; _coinBankTried = false; _coinDepositing = false; _piggyX = -1; _piggyY = -1; _pendingReason = "";
 			Outcome = "running"; Reason = "";
 			if (_keep.Length > 0) DiagLog.Write($"[homestash] keep 名单:{string.Join("|", Stash.SplitKeep(_keep))}");
 
@@ -144,9 +144,26 @@ namespace AiTerra
 			Finish("stopped", why);
 		}
 
-		// 到家存箱收尾前:若身上有金币/铂金币、且家里有小猪存钱罐家具,顺路走过去存进去(不影响原本存箱结果)
+		// 到家存箱收尾前:① 顺手从家里箱子补取缺口弹药/纯蓝药;② 若身上有金币/铂金币、且家里有小猪存钱罐家具,顺路存进去(不影响原本存箱结果)
+		static bool TryRestockAtHome(Player p, string doneReason)
+		{
+			if (_restockTried || _only.Length > 0 || _all || !SupplyWatch.Enabled || !AtHome(p)) return false;
+			_restockTried = true;
+			if (!SupplyWatch.HasHomeChestStock(p, _radius)) return false;
+			if (!Stash.StartTakeWhere(SupplyWatch.HomeRestockPick(p), "缺口弹药/蓝药", _radius, out string why, knownOnly: true))
+			{
+				DiagLog.Write($"[homestash] 顺手从家箱补给跳过:{why}");
+				return false;
+			}
+			_pendingReason = doneReason ?? "";
+			_ph = Ph.Restock;
+			DiagLog.Write($"[homestash] 存箱收尾,顺手从家里箱子补取缺口弹药/蓝药(半径 {_radius})");
+			return true;
+		}
+
 		static bool TryBankCoinsAtHome(Player p, string doneReason)
 		{
+			if (TryRestockAtHome(p, doneReason)) return true;
 			if (_coinBankTried || _only.Length > 0 || !AutoCoinBank.Enabled || !AtHome(p)) return false;
 			if (!PetBank.CanFitCoins(p)) return false;
 			if (!PetBank.FindPiggyBankAround(_homeX, _homeY, TownCols, TownRows, out int tx, out int ty)) return false;
@@ -323,6 +340,15 @@ namespace AiTerra
 					string who = StashGuard.RecentNav();
 					Finish("failed", "回不了家:" + wwhy + (RecedingNav.LastStop == "stopped" ? "(寻路是被叫停的" + (who.Length > 0 ? "," + who : "") + ")" : ""));
 				}
+				return;
+			}
+			if (_ph == Ph.Restock)
+			{
+				if (Stash.IsRunning) return;
+				DiagLog.Write($"[homestash] 顺手补给结束:{Stash.Outcome} 取到 {Stash.Taken} 件 {Stash.Reason}".Trim());
+				string r = _pendingReason;
+				if (Stash.Taken > 0) r = string.IsNullOrEmpty(r) ? $"顺手从家箱补给 {Stash.Taken} 件({Stash.Reason})" : $"{r};顺手补给 {Stash.Taken} 件";
+				if (!TryBankCoinsAtHome(p, r)) Finish("done", r);
 				return;
 			}
 			if (_ph == Ph.BankCoins)

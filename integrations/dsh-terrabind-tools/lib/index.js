@@ -919,7 +919,7 @@ const URGENT_TYPES = new Set(['died', 'respawned', 'boss_spawned', 'boss_gone', 
   // 和模组 EventBus.Urgent 对齐:期间事件字数超了也先留这些
   'hunt_stuck', 'bound_npc_seen', 'hellevator_wait_water',
   'teammate_bag_full', 'trade_bag_full', 'sleep_woken',
-  'wof_platform', 'coins_high']);
+  'wof_platform', 'coins_high', 'supply_low']);
 const COMBAT_KIND = { start: '开打', end: '收手', dodge_on: '走位', dodge_off: '走位放手', target: '换目标', nav_pause: '让路', recall: '回城' };
 const EVENTS_BUDGET = 2000;          // 一段期间事件最多这么多字
 const KEY_ROOM_MIN = 700;            // 噪音行再多也给关键事件留这么多
@@ -1301,6 +1301,11 @@ function fmtEvent(e, inside = null) {
     case 'inventory_low': return `${t} 背包只剩 ${d.free} 格`;
     case 'inventory_full': return `${t} 背包满了`;
     case 'coins_high': return `${t} 身上钱较多（${d.pocket || '?'}，达到${d.stage || ''}大额线 ${d.threshold || '?'}）${d.hint ? `：${d.hint}` : ''}`;
+    case 'supply_low': {
+      const unit = d.kind === 'mana' ? '瓶' : '发';
+      const tag = d.critical ? (d.count === 0 ? '【断粮】' : '【告急】') : '【偏低】';
+      return `${t} 补给${tag}：${d.weapon || ''} 所需${d.label || '消耗品'}仅剩 ${d.count ?? '?'} ${unit}（预警线 ${d.threshold ?? '?'}）${d.hint ? `。${d.hint}` : ''}`;
+    }
     case 'picked_up': return `${t} 捡到 ${itemsText(d.items)}`;
     case 'dusk_soon': return `${t} 快天黑了（约 ${d.seconds_real} 秒）${d.surface ? '，人在地表' : ''}`;
     case 'hp_low': return `${t} 血低于 35%：${d.hp}/${d.max_hp}`;
@@ -1723,10 +1728,18 @@ function summarizeShort(st) {
   }
   groundRare.sort((a, b) => Math.hypot(a.gx - f.x, a.gy - f.y) - Math.hypot(b.gx - f.x, b.gy - f.y));
   const groundTxt = [groundRare.slice(0, 6).map((i) => `${i.name}x${i.stack}@(${i.gx},${i.gy})`).join(' · '), groundCopper ? `钱 ${moneyText(groundCopper)}` : ''].filter(Boolean).join('；');
+  const suppliesTxt = Array.isArray(p.supplies) && p.supplies.length
+    ? p.supplies.map((s) => {
+        const unit = s.kind === 'mana' ? '瓶' : '发';
+        const val = s.infinite ? '无尽' : `${s.count}${unit}${s.low ? `(**低于${s.warn}**)` : ''}`;
+        return `${s.label}(${s.weapon}) ${val}`;
+      }).join(' · ')
+    : '';
   return [
     `生命 ${p.hp}/${p.max_hp}  魔力 ${p.mana}/${p.max_mana}  防御 ${p.defense ?? '-'}  脚 (${f.x}, ${f.y})  ${p.biome ?? '-'}  ${w.clock ?? '-'}${w.day === false ? ' 夜里' : ''}`,
     ...(p.auto_combat === false ? ['自动战斗**关着，用 tb_call path=/combat body={"on":true} 打开**'] : []),
     `手持 ${held.name ?? '-'}（热键 ${eq.selected_slot ?? '-'}）  热键栏 ${hot || '空'}`,
+    ...(suppliesTxt ? [`补给 ${suppliesTxt}`] : []),
     `背包空 ${free ?? '-'} 格${free !== null && free < 5 ? '（快满了，先 tb_stash）' : ''}；关键物品 ${key.map((i) => `${i.slot}:${i.name}x${i.stack}`).join(' · ') || '无'}（其余 ${bag.length - key.length} 格略，full=true 看全部）`,
     `地上稀有 ${groundTxt || '无'}${ground.length ? `（地上共 ${ground.length} 件）` : ''}${p.auto_loot === false ? `（**${p.auto_loot_note || '自动拾取关着'}**）` : ''}`,
   ].join('\n');
