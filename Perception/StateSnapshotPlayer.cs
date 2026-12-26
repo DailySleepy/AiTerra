@@ -532,9 +532,18 @@ namespace AiTerra
 		}
 
 		// 【12-01】弹幕命中时 tML 已经调过 OnHitNPC(伤害已记),这里只记"哪把武器真打中了多少"(选武器按实测命中率,ShotLedger.HitRatio)
+		public override void OnHitNPCWithItem(Item item, NPC target, NPC.HitInfo hit, int damageDone)
+		{
+			if (Player == Main.LocalPlayer) WeaponDpsTracker.NoteMeleeHit(item, target, damageDone);
+		}
+
 		public override void OnHitNPCWithProj(Projectile proj, NPC target, NPC.HitInfo hit, int damageDone)
 		{
-			if (Player == Main.LocalPlayer) ShotLedger.Landed(proj, target, hit);
+			if (Player == Main.LocalPlayer)
+			{
+				ShotLedger.Landed(proj, target, hit);
+				WeaponDpsTracker.NoteProjHit(proj, target, damageDone);
+			}
 		}
 
 		// 死的那一刻(人还在死的地方)
@@ -567,6 +576,7 @@ namespace AiTerra
 			PhysicsSimulator.CaptureBaked(Player); // 速度类字段在 Player.Update 很靠后才乘上 moveSpeed,只有这里读到的可信
 			BossFire.Observe(Player);              // 打 boss 每秒账:ItemCheck 跑完才知道这一帧开没开枪
 			ShotLedger.Observe(Player);            // 每把射击武器实际打出去多少
+			WeaponDpsTracker.Observe(Player);      // 每把武器扣防后真实实战 DPS 统计
 			HuntMode.Tick(Player);                 // /hunt:附近没怪就寻路去找
 			EventValue.Tick();
 			PlatformStock.Tick();

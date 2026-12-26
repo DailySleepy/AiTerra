@@ -39,6 +39,9 @@ namespace AiTerra
 		static readonly Dictionary<string, List<int>> _types = new();
 		static readonly Dictionary<string, Dictionary<int, int>> _rank = new();
 		static readonly Dictionary<string, string> _players = new(StringComparer.OrdinalIgnoreCase);
+		static readonly WeaponPrefStore _prefs = new();
+		// 测试用覆写(null=读原版 NPC.downedBoss2)
+		public static bool? StrictOverride;
 		static JsonNode _notes;
 		static DateTime _mtime;
 		static uint _nextSwap;
@@ -163,17 +166,133 @@ namespace AiTerra
 			return MyRank(it.type, out r);
 		}
 
+		// 【角色独立偏好与邪恶 Boss 后严格职业限制】
+		public static bool StrictClassActive(Player p)
+		{
+			Ready();
+			bool downed = StrictOverride ?? NPC.downedBoss2;
+			return downed && Active(p);
+		}
+
+		public static bool IsUniversalUtility(Item it) =>
+			it != null && !it.IsAir && (SummonUse.IsSummonTool(it) || DebuffWeapon.Applies(it) || ShieldParry.IsShieldItem(it.type));
+
+		public static bool IsBanned(Player p, int type)
+		{
+			Ready();
+			return p != null && _prefs.IsBanned(p.name, type);
+		}
+
+		public static int PreferIndex(Player p, int type)
+		{
+			Ready();
+			return p != null ? _prefs.PreferIndex(p.name, type) : int.MaxValue;
+		}
+
+		public static List<int> PreferIdsOf(string playerName) { EnsureLoaded(); return _prefs.PreferIdsOf(playerName); }
+		public static List<int> BanIdsOf(string playerName) { EnsureLoaded(); return _prefs.BanIdsOf(playerName); }
+
+		// 身上(快捷栏+背包前 50 格)有没有至少一把当前可用的本职业主武器(或真人显式 prefer 且可用的)
+		public static bool HasUsableClassWeapon(Player p)
+		{
+			Ready();
+			if (!Active(p)) return false;
+			int end = Math.Min(50, p.inventory.Length);
+			for (int i = 0; i < end; i++)
+			{
+				var it = p.inventory[i];
+				if (it == null || it.IsAir || it.consumable || IsUniversalUtility(it) || IsBanned(p, it.type)) continue;
+				if (!MyRank(it.type, out _) && PreferIndex(p, it.type) == int.MaxValue) continue;
+				if (Combat.Usable(p, i)) return true;
+			}
+			return false;
+		}
+
+		// 这把武器在当前职业与进度规则下是否允许被自动战斗使用 / 换上热键栏
+		public static bool AllowWeapon(Player p, Item it)
+		{
+			Ready();
+			if (p == null || it == null || it.IsAir) return false;
+			bool banned = IsBanned(p, it.type);
+			bool util = IsUniversalUtility(it);
+			bool strict = StrictClassActive(p);
+			bool onClass = strict && MyRank(it.type, out _);
+			bool preferred = PreferIndex(p, it.type) < int.MaxValue;
+			bool hasClass = strict && !onClass && !preferred && HasUsableClassWeapon(p);
+			return WeaponPrefStore.AllowWeapon(banned, util, strict, onClass, preferred, hasClass);
+		}
+
+		// 【统一预估有效 DPS】(用职业/饰品加成后的真实面板 p.GetWeaponDamage × 出手频率，替代老代码傻比基础单发 it.damage)
+		public static float EstimatedDps(Player p, Item it)
+		{
+			if (p == null || it == null || it.IsAir || it.damage <= 0) return 0f;
+			float dmg = p.GetWeaponDamage(it);
+			if (it.useAmmo > AmmoID.None && p.PickAmmo(it, out _, out _, out int ammoDmg, out _, out _, true))
+				dmg = MathF.Max(dmg, ammoDmg);
+			int anim = Math.Max(1, CombinedHooks.TotalAnimationTime(it.useAnimation, p, it));
+			int frames = Math.Max(1, anim + 1 + Math.Max(0, it.reuseDelay));
+			int useT = Math.Max(1, CombinedHooks.TotalUseTime(it.useTime, p, it));
+			float shots = it.noMelee && useT < anim && !it.channel ? MathF.Max(1f, (float)anim / useT) : 1f;
+			if (WeaponRotation.Channel(it))
+				return dmg * 60f / useT;
+			return dmg * shots * 60f / frames;
+		}
+
 		// 【WeaponRotation 的钩子】cand 这一下每帧 candRate,当前最好的是 cur(每帧 curRate)。
 		// 返回 null = 不归排序管(没开、有一把打不到、两把排名一样),照旧比每帧伤害;true/false = 按排序定。只查两次缓存字典
 		public static bool? Prefer(Player p, Item cand, float candRate, Item cur, float curRate)
 		{
 			Ready();
+			if (p == null || cand == null || cur == null || candRate <= 0f || curRate <= 0f || p.whoAmI != Main.myPlayer) return null;
+			// 最高优先级：真人针对当前角色的 prefer 列表（同阶保护；跨阶领先 ≥15 名或有效 DPS ≥1.8x 时允许新武器自动让位超越）
+			int pc = PreferIndex(p, cand.type);
+			int pu = PreferIndex(p, cur.type);
+			if (pc != pu)
+			{
+				if (pc < int.MaxValue && pu < int.MaxValue) return pc < pu;
+				int rCand = MyRank(cand.type, out int ca) ? ca : int.MaxValue;
+				int rCur = MyRank(cur.type, out int cb) ? cb : int.MaxValue;
+				if (pc < int.MaxValue)
+					return !WeaponPrefStore.OutranksPreferred(rCand, candRate, rCur, curRate);
+				return WeaponPrefStore.OutranksPreferred(rCur, curRate, rCand, candRate);
+			}
+
 			var my = _my;
-			if (my == null || !Enabled || candRate <= 0f || cur == null || curRate <= 0f || p.whoAmI != Main.myPlayer) return null;
+			if (my == null || !Enabled) return null;
 			int rc = MyRank(cand.type, out int a) ? a : int.MaxValue;
 			int ru = MyRank(cur.type, out int b) ? b : int.MaxValue;
 			if (rc == ru) return null;
 			return rc < ru;
+		}
+
+		// 判断某把 prefer 武器是否已被身上现有的更高阶本职业武器甩开 ≥ PreferOverrideRankGap 名（用于热键栏换代不卡死）
+		static int BestOwnedClassRank(Player p)
+		{
+			if (!Active(p)) return int.MaxValue;
+			int best = int.MaxValue;
+			int end = Math.Min(50, p.inventory.Length);
+			for (int i = 0; i < end; i++)
+			{
+				var o = p.inventory[i];
+				if (o == null || o.IsAir || o.consumable || o.damage <= 0 || DebuffWeapon.Applies(o) || IsBanned(p, o.type)) continue;
+				if (MyRank(o.type, out int ro) && ro < best) best = ro;
+			}
+			return best;
+		}
+
+		static bool IsPreferOutdatedByRank(Player p, int type, int bestOwnedRank)
+		{
+			if (bestOwnedRank == int.MaxValue) return false;
+			return MyRank(type, out int r) && r - bestOwnedRank >= WeaponPrefStore.PreferOverrideRankGap;
+		}
+
+		public static bool IsPreferOutranked(Player p, Item prefItem, float prefRate, Item candItem, float candRate)
+		{
+			Ready();
+			if (p == null || prefItem == null || candItem == null) return false;
+			int rPref = MyRank(prefItem.type, out int pa) ? pa : int.MaxValue;
+			int rCand = MyRank(candItem.type, out int ca) ? ca : int.MaxValue;
+			return WeaponPrefStore.OutranksPreferred(rPref, prefRate, rCand, candRate);
 		}
 
 		// 【SummonUse 的钩子】召唤杖/哨兵杖按召唤表的顺序挑,表里没有的按原来的分(伤害×出手频率)排在后面
@@ -192,14 +311,16 @@ namespace AiTerra
 		public static void Gained(Item it, Player p, bool fresh = false)
 		{
 			Ready();
-			if (fresh && Enabled && p != null && p.whoAmI == Main.myPlayer && it != null && !it.IsAir && IsCatalogWeaponOrTool(it) && _my != null)
+			if (it == null || it.IsAir || p == null || p.whoAmI != Main.myPlayer || IsBanned(p, it.type)) return;
+			if (StrictClassActive(p) && !IsUniversalUtility(it) && !MyRank(it.type, out _) && PreferIndex(p, it.type) == int.MaxValue) return;
+			if (fresh && Enabled && IsCatalogWeaponOrTool(it) && _my != null)
 			{
 				_fresh.Add(it.type);
 				_pending = true;
 				_pendingCombatOnly = false;
 			}
 			var my = _my;
-			if (my == null || !Enabled || it == null || it.IsAir || it.damage <= 0 || p == null || p.whoAmI != Main.myPlayer || !MyRank(it.type, out _)) return;
+			if (my == null || !Enabled || it.damage <= 0 || (!MyRank(it.type, out _) && PreferIndex(p, it.type) == int.MaxValue)) return;
 			_pending = true;
 			_pendingCombatOnly = false;
 		}
@@ -215,13 +336,16 @@ namespace AiTerra
 		public static bool TopOwned(Player p, Item it)
 		{
 			Ready();
-			if (!Active(p) || it == null || it.IsAir || it.consumable || it.damage <= 0 || !MyRank(it.type, out int r)) return false;
+			if (p == null || it == null || it.IsAir || it.consumable || it.damage <= 0 || IsBanned(p, it.type)) return false;
 			int keep = Math.Max(1, HotbarKeep);
+			int bestOwnedRank = BestOwnedClassRank(p);
+			if (PreferIndex(p, it.type) < keep && !IsPreferOutdatedByRank(p, it.type, bestOwnedRank)) return true;
+			if (!Active(p) || !MyRank(it.type, out int r)) return false;
 			var better = new HashSet<int>();
 			for (int i = 0; i < 50 && i < p.inventory.Length; i++)
 			{
 				var o = p.inventory[i];
-				if (o == null || o.IsAir || o.type == it.type || o.consumable || o.damage <= 0 || DebuffWeapon.Applies(o)) continue;
+				if (o == null || o.IsAir || o.type == it.type || o.consumable || o.damage <= 0 || DebuffWeapon.Applies(o) || IsBanned(p, o.type)) continue;
 				if (MyRank(o.type, out int ro) && ro < r && better.Add(o.type) && better.Count >= keep) return false;
 			}
 			return true;
@@ -245,12 +369,21 @@ namespace AiTerra
 				if (moved == 2) { _pending = true; return _ownsRanked; }   // 挥到一半,过会儿再来
 			}
 			var rank = _my;
+			int bestOwnedRank = BestOwnedClassRank(p);
 			var owned = new List<(int slot, int type, int r)>();
 			for (int i = 0; i < 50; i++)
 			{
 				var it = p.inventory[i];
-				if (it == null || it.IsAir || it.consumable || !MyRank(it.type, out int r)) continue;
+				if (it == null || it.IsAir || it.consumable || IsBanned(p, it.type)) continue;
 				if (DebuffWeapon.Applies(it) || !Combat.Usable(p, i)) continue;
+				int prefIdx = PreferIndex(p, it.type);
+				if (prefIdx < int.MaxValue && !IsPreferOutdatedByRank(p, it.type, bestOwnedRank))
+				{
+					// 真人显式 prefer 的同阶武器排在最前（负名次，按 prefer 顺序）；已被跨代武器甩开 ≥15 名时自动回退正常名次
+					owned.Add((i, it.type, -10000 + prefIdx));
+					continue;
+				}
+				if (!MyRank(it.type, out int r)) continue;
 				owned.Add((i, it.type, r));
 			}
 			_ownsRanked = owned.Count > 0;
@@ -264,7 +397,8 @@ namespace AiTerra
 				for (int i = 0; i < 10; i++) if (p.inventory[i]?.type == t) { inBar = true; break; }
 				if (inBar) continue;
 				int src = owned.First(o => o.type == t && o.slot >= 10).slot;
-				int dst = HotbarSlotFor(p, rank, targets, RankOr(t), combat && t == targets[0], out string why);
+				int incomingR = owned.First(o => o.type == t).r;
+				int dst = HotbarSlotFor(p, rank, targets, incomingR, combat && t == targets[0], out string why);
 				if (dst < 0)
 				{
 					// 第 2、3 名放不下就算了(快捷栏满、它前面的都比它强);第 1 名放不下才记一笔,
@@ -389,11 +523,25 @@ namespace AiTerra
 		static int HotbarSlotFor(Player p, Dictionary<int, int> rank, List<int> targets, int incomingR, bool junkOk, out string why)
 		{
 			why = "";
+			// 优先顶掉快捷栏里被当前角色 ban 的武器，或邪恶 Boss 后严格锁职业时的跨职业主武器
+			bool strict = StrictClassActive(p);
+			for (int i = 0; i < 10; i++)
+			{
+				var it = p.inventory[i];
+				if (it == null || it.IsAir || it.favorited || IsUniversalUtility(it)) continue;
+				if (IsBanned(p, it.type)) return i;
+				if (strict && IsCatalogWeaponOrTool(it) && !MyRank(it.type, out _) && PreferIndex(p, it.type) == int.MaxValue && WeaponRotation.OnlyItem != it.type)
+					return i;
+			}
 			int worst = -1, worstR = -1, worse = -1, worseR = incomingR;
 			for (int i = 0; i < 10; i++)
 			{
 				var it = p.inventory[i];
-				if (it == null || it.IsAir || !MyRank(it.type, out int r)) continue;
+				if (it == null || it.IsAir) continue;
+				int prefIdx = PreferIndex(p, it.type);
+				int r;
+				if (prefIdx < int.MaxValue) r = -10000 + prefIdx;
+				else if (!MyRank(it.type, out r)) continue;
 				if (WeaponRotation.OnlyItem > 0 && it.type == WeaponRotation.OnlyItem) continue;
 				// 召唤杖/哨兵杖/黄金雨/雨云魔杖是专门用途,不当"排得靠后的"顶掉(和 PlaceAction.Special 同一条:那边定了它们不被别的武器挤)。
 				// 不跳过的话,魔法职业会把黄金雨、雨云换下去,召唤职业会为了放鞭子把召唤杖换下去
@@ -489,6 +637,7 @@ namespace AiTerra
 					string c = Norm(kv.Value?.GetValue<string>() ?? "");
 					if (c.Length > 0) _players[kv.Key] = c;
 				}
+			_prefs.LoadFrom(root["player_prefs"], ResolveEntry);
 			if (root["hotbar_keep"] is JsonValue hk && hk.TryGetValue(out int k)) HotbarKeep = Math.Clamp(k, 1, 8);
 			Bind();
 			_notes = root["说明"]?.DeepClone();
@@ -539,6 +688,8 @@ namespace AiTerra
 			string esc(string s) => System.Text.Json.JsonSerializer.Serialize(s ?? "", new System.Text.Json.JsonSerializerOptions { Encoder = System.Text.Encodings.Web.JavaScriptEncoder.UnsafeRelaxedJsonEscaping });
 			if (_notes != null) sb.Append("  \"说明\": ").Append(_notes.ToJsonString(new System.Text.Json.JsonSerializerOptions { Encoder = System.Text.Encodings.Web.JavaScriptEncoder.UnsafeRelaxedJsonEscaping, WriteIndented = true }).Replace("\n", "\n  ")).Append(",\n");
 			sb.Append("  \"players\": {").Append(string.Join(", ", _players.Select(kv => esc(kv.Key) + ": " + esc(kv.Value)))).Append("},\n");
+			if (_prefs.HasAny)
+				sb.Append("  \"player_prefs\": ").Append(_prefs.ToJsonObject().ToJsonString(new System.Text.Json.JsonSerializerOptions { Encoder = System.Text.Encodings.Web.JavaScriptEncoder.UnsafeRelaxedJsonEscaping, WriteIndented = true }).Replace("\n", "\n  ")).Append(",\n");
 			sb.Append("  \"hotbar_keep\": ").Append(HotbarKeep).Append(",\n");
 			for (int ci = 0; ci < Classes.Length; ci++)
 			{
@@ -559,6 +710,50 @@ namespace AiTerra
 			if (cls.Length == 0) _players.Remove(playerName); else _players[playerName] = cls;
 			Save();
 			Bind();
+		}
+
+		public static void PreferItem(string playerName, int type)
+		{
+			EnsureLoaded();
+			if (string.IsNullOrWhiteSpace(playerName) || type <= 0) return;
+			_prefs.Prefer(playerName, type, EntryText(type));
+			Save();
+			MarkPending();
+		}
+
+		public static bool UnpreferItem(string playerName, int type)
+		{
+			EnsureLoaded();
+			bool ok = _prefs.Unprefer(playerName, type);
+			if (ok) { Save(); MarkPending(); }
+			return ok;
+		}
+
+		public static void BanItem(string playerName, int type)
+		{
+			EnsureLoaded();
+			if (string.IsNullOrWhiteSpace(playerName) || type <= 0) return;
+			_prefs.Ban(playerName, type, EntryText(type));
+			if (WeaponRotation.OnlyItem == type && string.Equals(playerName, Main.LocalPlayer?.name, StringComparison.OrdinalIgnoreCase))
+				WeaponRotation.OnlyItem = 0;
+			Save();
+			MarkPending();
+		}
+
+		public static bool UnbanItem(string playerName, int type)
+		{
+			EnsureLoaded();
+			bool ok = _prefs.Unban(playerName, type);
+			if (ok) { Save(); MarkPending(); }
+			return ok;
+		}
+
+		public static void ClearPlayerPrefs(string playerName)
+		{
+			EnsureLoaded();
+			_prefs.ClearPlayer(playerName);
+			Save();
+			MarkPending();
 		}
 
 		// 把 type 挪到 cls 表的第 to 名(1 起);不在表里就插进去

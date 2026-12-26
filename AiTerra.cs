@@ -23,6 +23,7 @@ namespace AiTerra
 			else if (kind == ChatLog.Pk) ChatLog.Receive(reader, whoAmI);
 			else if (kind == SleepRate.Pk) SleepRate.Receive(reader, whoAmI);   // 睡觉固定倍率(11-24,Actions/SleepJob.cs)
 			else if (kind == MagicStorageNet.Pk) MagicStorageNet.Receive(reader, whoAmI);
+			else if (kind == WeaponBroadcast.Pk) WeaponBroadcast.Receive(reader, whoAmI);
 			else AgentNetwork.Receive(reader, whoAmI, kind);
 		}
 

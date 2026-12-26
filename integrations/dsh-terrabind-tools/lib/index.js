@@ -1030,7 +1030,7 @@ function moneyText(copper) {
 }
 // 反复出现的同类关键事件只留最后一条(+次数)。这些不折:死活、boss、聊天、任务/导航结束、丢事件提示…
 const FOLD_KEEP = new Set(['died', 'respawned', 'boss_spawned', 'boss_gone', 'boss_defeated', 'boss_fight_end', 'boss_loot_dropped', 'boss_bag',
-  'player_chat', 'task_done', 'nav_done', '_gap', 'teammate_died', 'bound_npc_seen', 'npc_moved_in', 'meteor_landed', 'wof_platform', 'dd2', 'idle']);
+  'player_chat', 'task_done', 'nav_done', '_gap', 'teammate_died', 'bound_npc_seen', 'npc_moved_in', 'meteor_landed', 'wof_platform', 'dd2', 'idle', 'weapon_advice_needed']);
 const THREAT_EXPAND = 20;       // 同时超过这么多只才展开来怪明细
 const HURT_EXPAND_HIT = 150;    // 单次掉血超过这么多才展开
 const HURT_EXPAND_PCT = 0.3;    // 或者累计掉血超过血上限的这么多
@@ -1297,6 +1297,8 @@ function fmtEvent(e, inside = null) {
     case 'npc_rescued': return `${t} 救出了 ${d.name}，它之后会住进有空房的地方`;
     case 'bag_supply': return `${t} 缺的东西先从自己虚空袋里取了：${(d.items || []).map((x) => `${x.name}x${x.count}`).join('、')}${(d.still_need || []).length ? `；还缺 ${d.still_need.map((x) => `${x.name}x${x.count}`).join('、')}，已跟队友要` : ''}`;
     case 'player_chat': return `${t} 队友「${d.from}」在游戏聊天里说：${d.text}`;
+    case 'weapon_advice_needed':
+      return `${t} 【武器伤害求助】自动战斗实测(${d.boss ? 'Boss' : '小怪'})：优先表靠前的「${d.weak}」实际扣防 DPS 仅 ${d.weak_dps}/s，已自动降权切到「${d.strong}」(${d.strong_dps}/s)。房主开启了武器求助开关，可向真人(${d.humans || '玩家'})在公屏简短问一句这两把该主用哪把（若真人不回或说随便就按自动降权结果继续打，绝不追问）`;
     case 'npc_moved_in': return `${t} NPC 入住：${d.name}`;
     case 'inventory_low': return `${t} 背包只剩 ${d.free} 格`;
     case 'inventory_full': return `${t} 背包满了`;
@@ -4135,6 +4137,75 @@ ${await whereNow()}`);
       async execute(args) {
         const r = await tb('/fight', args.type ? { type: args.type } : {});
         return TEXT(`战斗：${JSON.stringify(r)}`);
+      },
+    }));
+
+    tctx.tools.register(tool({
+      name: 'tb_weapon',
+      description: '查看或设置自动战斗的职业绑定、真人推荐武器（置顶）、真人禁用武器（拉黑）及单武器锁定，并查看各武器近期真实扣防 DPS。规则：1) 定好职业或真人指定职业后必须用 action=set_class 绑定（克脑/世吞后将严格只用本职业武器）；2) 严禁 AI 自己擅自修改武器偏好/拉黑/锁定，平时由模组按实测 DPS 自动降权切换；3) 联机中真人玩家在公屏指出某把武器实际伤害低/别用/换某把时，必须立刻用 action=ban / prefer / only 落地，且仅对当前角色生效不污染同职业队友的公共表。',
+      parameters: {
+        action: { type: 'string', description: 'status（默认，查职业/热键栏/实测DPS/偏好与禁用）、set_class（绑定职业）、prefer（置顶真人推荐武器）、unprefer、ban（拉黑真人否决的低伤武器）、unban、only（锁定只用某把武器）、unlock（解除锁定）、clear（清空当前角色偏好与禁用）' },
+        class: { type: 'string', description: 'action=set_class 时的职业：melee/战士/近战、yoyo/悠悠球、ranged/射手/远程、magic/法师/魔法、summon/召唤，空串 "" 取消绑定' },
+        item: { type: 'string', description: 'action=prefer/unprefer/ban/unban/only 时的武器名（中文/英文）或物品 id' },
+      },
+      output: TEXT_OUT,
+      isConcurrencySafe: () => true,
+      async execute(args) {
+        const act = String(args.action || 'status').trim().toLowerCase();
+        const fmtStatus = (st, extra = '') => {
+          const s = (st && st.status) ? st.status : (st || {});
+          const lines = [];
+          if (extra) lines.push(extra);
+          const clsText = s.class ? `${s.class_zh} (${s.class})` : '未绑定（请定好职业后用 action=set_class 绑定）';
+          const strictText = s.strict_class ? '已开启（邪恶Boss后严格同职业）' : (s.downed_evil_boss ? '邪恶Boss已击败但未绑职业' : '邪恶Boss前允许补位');
+          lines.push(`角色 ${s.player || '?'} | 职业：${clsText} | 同职业限制：${strictText} | 武器求助开关：${s.ask_human_advice ? '开' : '关'}`);
+          if (s.weapon_only > 0) lines.push(`单武器锁定：${s.weapon_only_name || s.weapon_only}`);
+          if (Array.isArray(s.player_prefer) && s.player_prefer.length) lines.push(`真人推荐置顶：${s.player_prefer.join(' > ')}`);
+          if (Array.isArray(s.player_ban) && s.player_ban.length) lines.push(`真人禁用拉黑：${s.player_ban.join('、')}`);
+          if (Array.isArray(st && st.hotbar) && st.hotbar.length) lines.push(`热键栏：${st.hotbar.join(' | ')}`);
+          if (s.last_pick) lines.push(`最近选武器：${s.last_pick}`);
+          if (Array.isArray(s.dps) && s.dps.length) {
+            const topDps = s.dps.slice(0, 6).map((x) => `${x.name}[${x.scope === 'boss' ? 'Boss' : '小怪'}]:${x.dps}/s(${x.seconds}s${x.demoted ? ',已自动降权' : ''})`);
+            lines.push(`实测扣防DPS：${topDps.join('；')}`);
+          }
+          return lines.join('\n');
+        };
+        if (act === 'set_class') {
+          if (args.class === undefined || args.class === null) return TEXT('tb_weapon(set_class) 需要传 class（战士/射手/法师/召唤/悠悠球，或空串取消）');
+          const r = await tb('/weapon_class', { class: String(args.class) });
+          if (!r || r.ok === false) return TEXT(`设置职业失败：${(r && r.error) || JSON.stringify(r)}`);
+          const p = await tb('/weapon_priority', { apply: true });
+          return TEXT(fmtStatus(p && p.ok !== false ? p : r, `已绑定职业：${r.class_zh || r.class || '已取消'}`));
+        }
+        if (act === 'prefer' || act === 'unprefer' || act === 'ban' || act === 'unban') {
+          if (!args.item) return TEXT(`tb_weapon(${act}) 需要传 item（武器中文名/英文名或 id）`);
+          const body = { [act]: String(args.item), apply: true };
+          const r = await tb('/weapon_priority', body);
+          if (!r || r.ok === false) return TEXT(`操作失败：${(r && r.error) || JSON.stringify(r)}`);
+          const label = { prefer: '已置顶真人推荐武器', unprefer: '已取消推荐置顶', ban: '已拉黑禁用武器', unban: '已解除拉黑' }[act];
+          return TEXT(fmtStatus(r, `${label}：${args.item}`));
+        }
+        if (act === 'only') {
+          if (!args.item) return TEXT('tb_weapon(only) 需要传 item（武器名或 id）');
+          const r = await tb('/weapon_only', { item: String(args.item) });
+          if (!r || r.ok === false) return TEXT(`锁定武器失败：${(r && r.error) || JSON.stringify(r)}`);
+          const warn = r.warning ? `\n注意：${r.warning}` : '';
+          const hnote = r.hotbar ? `（热键栏：${r.hotbar}）` : '';
+          return TEXT(`已锁定只用武器：${r.name || args.item}${hnote}${warn}`);
+        }
+        if (act === 'unlock') {
+          const r = await tb('/weapon_only', { item: '' });
+          if (!r || r.ok === false) return TEXT(`解除锁定失败：${(r && r.error) || JSON.stringify(r)}`);
+          return TEXT('已解除单武器锁定，恢复按职业与实测DPS自动选武器');
+        }
+        if (act === 'clear') {
+          const r = await tb('/weapon_priority', { clear_prefs: true, apply: true });
+          if (!r || r.ok === false) return TEXT(`清空失败：${(r && r.error) || JSON.stringify(r)}`);
+          return TEXT(fmtStatus(r, '已清空当前角色的推荐置顶与拉黑列表'));
+        }
+        const r = await tb('/weapon_priority', {});
+        if (!r || r.ok === false) return TEXT(`查询武器状态失败：${(r && r.error) || JSON.stringify(r)}`);
+        return TEXT(fmtStatus(r));
       },
     }));
 

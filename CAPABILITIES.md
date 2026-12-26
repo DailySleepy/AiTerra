@@ -228,8 +228,8 @@
 | `POST /dd2_start` | `site`、`x,y`、`crystals`、`max_returns`、`buy`、`sentry`、`force` | 撒旦军队守塔全流程。`/dd2_status`、`/dd2_stop`;`POST /dd2_skip` 跳过波间休息 |
 | `GET /dd2_check` | `site`、`x,y` | 守塔前检查:门位、难度、酒馆老板、钱、背包 |
 | `GET /dd2_scan` | `site`、`x0,x1,y0,y1`、`step` | 扫可以放水晶座的位置 |
-| `POST /weapon_class` | `class`(melee/yoyo/ranged/magic/summon,空=关)、`player` | 查看 / 设置职业 |
-| `POST /weapon_priority` | `class`、`all`、`move`+`to`、`hotbar_keep`、`apply` | 武器优先表查看 / 调整 |
+| `POST /weapon_class` | `class`(melee/yoyo/ranged/magic/summon,空=关)、`player` | 查看 / 绑定职业（击败克脑/世吞后严格只用本职业武器） |
+| `POST /weapon_priority` | `class`、`all`、`move`+`to`、`hotbar_keep`、`prefer`/`unprefer`、`ban`/`unban`、`clear_prefs`、`reset_dps`、`apply` | 武器优先表、角色独立推荐/禁用（不污染公共表）与实测扣防 DPS 查看/调整 |
 | `POST /weapon_only` | `item`(0 或 "" 恢复轮换) | 锁定只用一种武器 |
 | `POST /weapon_rotation` | `on` | 武器穿插轮换开关 |
 | `POST /field_skills` | `on`、`add`/`remove`/`move`+`to`、`order`、`enable`/`disable`、`gap` | 场地技能表(如召唤哨兵、法杖铺场)配置 |

@@ -175,6 +175,17 @@ Configs: {
 				- Buffered as overheard context for their next turn
 				'''
 		}
+
+		AskHumanWeaponAdvice: {
+			Label: Ask Human Players for Weapon Advice
+			Tooltip:
+				'''
+				Off by default (auto-combat silently demotes low-DPS weapons based on real post-defense DPS).
+				When enabled in multiplayer with human players online, AI may ask once in public chat when
+				a clear DPS discrepancy triggers auto-demotion (per-pair deduplicated, 15-minute cooldown).
+				Regardless of this toggle, AI always obeys human class/weapon advice given in chat.
+				'''
+		}
 	}
 
 	BossOverride: {

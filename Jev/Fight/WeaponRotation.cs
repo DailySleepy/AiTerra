@@ -183,7 +183,7 @@ namespace AiTerra
 		public static int Pick(Player p, NPC target)
 		{
 			if (!Enabled) return -1;
-			if (OnlyItem > 0)
+			if (OnlyItem > 0 && !WeaponPriority.IsBanned(p, OnlyItem))
 			{
 				_sniperOk = true;
 				int only = PickTier(p, target, wallTier: Combat.SupplementOnly(ContentSamples.ItemsByType.TryGetValue(OnlyItem, out var oi) ? oi : null), onlyType: OnlyItem);
@@ -332,9 +332,12 @@ namespace AiTerra
 				// 动画走完之前 itemTime 到 0 就赶得上这一发
 				else if (i == shooter && p.itemTime < frames) dealt += ShotValue(p, it, gap) * HitChance(it, target) * WormMult(it);
 				float rate = dealt / frames;
+				// 【真实扣防 DPS 校准】：武器已有足够实测样本时，用真实扣防 DPS 覆盖理论模型，解决高防刮痧或空弹虚高
+				if (rate > 0f && WeaponDpsTracker.TryGetEffectiveRatePerFrame(it.type, target, out float realRate))
+					rate = System.MathF.Max(0.01f, realRate);
 				if (rate > 0f) note.Append($"{it.Name}{rate:0.00} ");
-				// 【武器优先表】(11-19)打得到的几把里,本职业排序表靠前的先用;排名一样/不归排序管才比每帧伤害
-				if (PreferRanked(p, it, rate, best >= 0 ? p.inventory[best] : null, bestRate, gap)
+				// 【武器优先表 + 自动降权】打得到的几把里,真人偏好 > 优先表(实测明显低伤时自动降权) > 真实每帧伤害
+				if (PreferRanked(p, it, rate, best >= 0 ? p.inventory[best] : null, bestRate, gap, target)
 					?? (rate > bestRate || (rate == bestRate && rate > 0f && i == p.selectedItem)))
 				{
 					bestRate = rate;
@@ -349,7 +352,8 @@ namespace AiTerra
 		// 射击武器这一下打出去的伤害:实测过就用实测的(ShotLedger,散弹枪一枪好几颗、玛瑙爆破枪还带一发爆破弹),
 		// 没测过的先按模型、再乘 UntriedBoost 让它先用上两下测出真数。以前只按一颗子弹算,
 		// 玛瑙爆破枪被低估好几倍,掉星星的星怒反而"更划算"(11-07 主播:该用玛瑙的时候用星怒)
-		const float UntriedBoost = 3f;
+		// 未实测武器的试用小加成：从 3f 收敛到 1.2f，避免新捡低伤武器虚高 3 倍抢占出手
+		const float UntriedBoost = 1.2f;
 		// 持续开火的(星璇机枪):不看账本(账本只量第一下动画窗口里冒出来的弹幕),按"这段动画时间里每隔 useTime 一发子弹"算
 		const float GuidedTypicalGapPx = 18f * 16f;
 		static float ShotValue(Player p, Item it, float gap = GuidedTypicalGapPx) =>   // 12-04 #39:gap 给跟鼠标飞的按真实距离折算(见 GuidedShot.FlyFrames),没给按典型的 18 格
@@ -364,6 +368,7 @@ namespace AiTerra
 		// 挂 debuff 的武器(黄金雨)不进轮换:只在目标没挂上时由 DebuffWeapon 拿出来浇一下,挂上了换"能打到的武器"
 		// (11-06 主播)。不然和永夜刃每帧伤害打平(都是 1.58),贴身照样一直浇黄金雨
 		static bool Fits(Player p, int i) => Combat.Usable(p, i) && !p.inventory[i].consumable && !DebuffWeapon.Applies(p.inventory[i])
+			&& WeaponPriority.AllowWeapon(p, p.inventory[i])
 			// 12-03:打肉山远程分工不用鞭子(烈焰火鞭射程十来格,够得着时人已经贴着饿鬼了)
 			&& !(WofFight.NoWhips && IsWhip(p.inventory[i]));
 
@@ -518,15 +523,31 @@ namespace AiTerra
 		}
 		static float WormMult(Item it) => _wormTarget ? WormHits(it) : 1f;
 
-		static bool? PreferRanked(Player p, Item cand, float candRate, Item cur, float curRate, float gap)
+		static bool? PreferRanked(Player p, Item cand, float candRate, Item cur, float curRate, float gap, NPC target = null)
 		{
+			// 最高优先级：真人针对当前角色的 prefer 列表（同阶保护；跨阶领先 ≥15 名或有效 DPS ≥1.8x 时允许新武器直接超越）
+			if (cur != null)
+			{
+				int pc = WeaponPriority.PreferIndex(p, cand.type);
+				int pu = WeaponPriority.PreferIndex(p, cur.type);
+				if (pc != pu)
+				{
+					if (pc < int.MaxValue && pu < int.MaxValue) return pc < pu;
+					if (pc < int.MaxValue)
+						return !WeaponPriority.IsPreferOutranked(p, cand, candRate, cur, curRate);
+					return WeaponPriority.IsPreferOutranked(p, cur, curRate, cand, candRate);
+				}
+			}
 			// 蠕虫体节:穿透和不穿透的两把直接比乘过穿透数的每帧伤害(见 WormHits)
 			if (_wormTarget && cur != null && (WormHits(cand) > 1) != (WormHits(cur) > 1)) return null;
 			bool? r = WeaponPriority.Prefer(p, cand, candRate, cur, curRate);
 			if (r is not bool won) return null;
 			Item w = won ? cand : cur;
+			Item l = won ? cur : cand;
 			float wr = won ? candRate : curRate, lr = won ? curRate : candRate;
 			if (wr < lr && GuidedShot.FarFactor(p, w, gap) < 1f) return candRate > curRate;
+			// 真实扣防 DPS 自动降权：表里靠前的武器实测显著垫底时，自动让位给同职业高实测 DPS 武器
+			if (l != null && WeaponDpsTracker.ShouldDemote(p, w, l, lr, target)) return !won;
 			return r;
 		}
 
@@ -544,7 +565,9 @@ namespace AiTerra
 				// 星怒这类天上掉的,补刀位只在 StarfuryCells 格内算(镰刀按自己的实测射程,ShotLands 已经管了)
 				if (wall && !starRange && Combat.SkyFaller(it.type)) continue;
 				float rate = ShotValue(p, it, gap) * HitChance(it, target) * WormMult(it) / (float)System.Math.Max(CycleFrames(p, it, gap), CombinedHooks.TotalUseTime(it.useTime, p, it));
-				if (!(PreferRanked(p, it, rate, best >= 0 ? p.inventory[best] : null, bestRate, gap) ?? rate > bestRate)) continue;   // 武器优先表(11-19)
+				if (rate > 0f && WeaponDpsTracker.TryGetEffectiveRatePerFrame(it.type, target, out float realRate))
+					rate = System.MathF.Max(0.01f, realRate);
+				if (!(PreferRanked(p, it, rate, best >= 0 ? p.inventory[best] : null, bestRate, gap, target) ?? rate > bestRate)) continue;   // 武器优先表 + 自动降权
 				bestRate = rate;
 				best = i;
 			}

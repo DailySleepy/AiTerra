@@ -86,8 +86,17 @@ namespace AiTerra
 			var sb = new StringBuilder(2048);
 			int free = 0; for (int i = 0; i < 50; i++) if (Air(p.inventory[i])) free++;
 			string cls = "";
-			try { cls = GearAdvice.GuessClass(p) switch { "magic" => "法师", "summoner" => "召唤", "ranged" => "射手", "melee" => "战士", var c => c }; } catch { }
-			sb.Append("【身上】").Append(p.name).Append(cls.Length > 0 ? " " + cls : "")
+			string regCls = "";
+			try
+			{
+				regCls = WeaponPriority.ClassOf(p);
+				cls = GearAdvice.GuessClass(p) switch { "magic" => "法师", "summoner" => "召唤", "ranged" => "射手", "melee" => "战士", var c => c };
+			}
+			catch { }
+			string clsTag = regCls.Length > 0
+				? (WeaponPriority.StrictClassActive(p) ? $"{cls}(已绑定,邪恶Boss后严格同职业)" : $"{cls}(已绑定)")
+				: (cls.Length > 0 ? $"{cls}(未绑定-按热键栏猜,定好职业请用tb_weapon绑定)" : "未绑定职业");
+			sb.Append("【身上】").Append(p.name).Append(' ').Append(clsTag)
 			  .Append(" 血上限").Append(p.statLifeMax).Append(" 魔上限").Append(p.statManaMax)
 			  .Append(" 防御").Append((int)p.statDefense).Append(" 背包空").Append(free).Append("格");
 			try { sb.Append(" 钱").Append(ReforgeJob.Money(Utils.CoinsCount(out _, p.inventory))); } catch { }
@@ -135,7 +144,17 @@ namespace AiTerra
 					&& !(it.createTile >= 0))
 				.GroupBy(it => it.type).Select(g => g.OrderByDescending(x => x.damage).First())
 				.OrderByDescending(it => it.damage).Take(10).ToList();
-			sb.Append("【武器】").Append(weapons.Count > 0 ? string.Join("、", weapons.Select(it => $"{N(it)}({Cls(it)}{it.damage})")) : "没有").Append('\n');
+			sb.Append("【武器】").Append(weapons.Count > 0 ? string.Join("、", weapons.Select(it => $"{N(it)}({Cls(it)}{it.damage})")) : "没有");
+			try
+			{
+				var pref = WeaponPriority.PreferIdsOf(p.name).Select(NT).ToList();
+				var ban = WeaponPriority.BanIdsOf(p.name).Select(NT).ToList();
+				if (WeaponRotation.OnlyItem > 0) sb.Append($" [锁定:{NT(WeaponRotation.OnlyItem)}]");
+				if (pref.Count > 0) sb.Append($" [真人推荐:{string.Join("、", pref)}]");
+				if (ban.Count > 0) sb.Append($" [真人禁用:{string.Join("、", ban)}]");
+			}
+			catch { }
+			sb.Append('\n');
 
 			// 工具
 			var pick = Inv(p).Where(it => it.pick > 0).OrderByDescending(it => it.pick).FirstOrDefault();

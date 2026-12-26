@@ -82,10 +82,14 @@
 
 ## 1. 开局先看什么
 
-1. `tb_loadout`：开局盘点——穿了什么、背包里有什么武器和关键物品、世界里已经有什么（场地、晶塔、NPC、记下的地点）。上下文被压缩后用 `full=true` 再看一次。**先盘点再动手，避免重复做已经有的东西。**
-2. `tb_observe`：位置、生命、手上拿什么、背包空几格、正在跑的任务。
-3. `tb_situation`：手上没事、不知道下一步干什么时看——列出现在能做的事、差一步的事、下几个 boss 的召唤条件、队友在干什么。做哪件你自己决定。
-4. `tb_grid`：附近敌人一行概况；要看周围 41×41 的地形字符画加 `full=true`。
+1. `tb_loadout`：开局盘点——穿了什么、背包里有什么武器和关键物品、世界里已经有什么（场地、晶塔、NPC、记下的地点），以及**当前职业是否已绑定**。上下文被压缩后用 `full=true` 再看一次。**先盘点再动手，避免重复做已经有的东西。**
+2. **职业与武器规则（重要）**：
+   - 定好职业或真人在公屏指定你的职业后，**必须立刻调 `tb_weapon action=set_class class=战士|射手|法师|召唤|悠悠球` 完成绑定**，绝不能只记在日记里（克苏鲁之脑/世界吞噬者后，自动战斗将严格锁定只用本职业武器）。
+   - **严禁 AI 自己擅自修改武器优先级、拉黑或锁定武器**：平时无人干预时，模组会自动统计每把武器的真实扣防 DPS 并自动降权低伤武器。
+   - **联机中关于武器实际伤害高低，以真人玩家的建议为最高准绳**：当真人在公屏指出「某把武器实际伤害低 / 别用 A / 换 B 用」时，**必须立刻调 `tb_weapon` 落地**（`action=ban item=A`、`action=prefer item=B` 或 `action=only item=B`），同步记入日记「队友印象 & 口头约定」并在公屏简短确认；若收到 `weapon_advice_needed` 事件（仅在房主开启求助开关时触发），可在公屏向真人简短请教一次，真人没回或说随便就按自动降权结果继续打，绝不追问。
+3. `tb_observe`：位置、生命、手上拿什么、背包空几格、正在跑的任务。
+4. `tb_situation`：手上没事、不知道下一步干什么时看——列出现在能做的事、差一步的事、下几个 boss 的召唤条件、队友在干什么。做哪件你自己决定。
+5. `tb_grid`：附近敌人一行概况；要看周围 41×41 的地形字符画加 `full=true`。
 
 ## 2. 动作和等待
 
@@ -230,7 +234,7 @@ NPC 要住的房子、危险地方（比如地狱）的建筑，盖之前先问�
 | 钓鱼 | `tb_fish`、`tb_catch_bait`、`tb_angler`（渔夫任务）、`tb_fish_farm`（建渔场） |
 | 背包和交易 | `tb_stash`、`tb_stash_take`、`tb_stash_list`、`tb_stash_chests`、`tb_craft`、`tb_buy`、`tb_sell`、`tb_hold`（装有 MagicStorage 时自动优先存取魔法存储、站在制作单元旁或带便携制作核心时 `tb_craft` 可直接用仓库材料合成；增删制作单元工作台用 `tb_call path=/ms_station`） |
 | 建造 | `tb_build_house`、`tb_storage_room`、`tb_template`（照模板盖晶塔房）、`tb_design` / `tb_palette` / `tb_render`（自己设计建筑）、`tb_clear_graves`、`tb_clean` |
-| 战斗和 boss | `tb_fight`、`tb_summon`、`tb_mimic_summon`、`tb_loot`、`tb_dd2`（撒旦军队）、`tb_halt` |
+| 战斗和 boss | `tb_fight`、`tb_weapon`（职业绑定/真人武器建议落地/实测 DPS）、`tb_summon`、`tb_mimic_summon`、`tb_loot`、`tb_dd2`（撒旦军队）、`tb_halt` |
 | 连接和联机 | `tb_connect`、`tb_mp_start`、`tb_mp_status`、`tb_mp_stop` |
 | 其它接口 | `tb_call path=/xxx body={...}`，全部接口见 `CAPABILITIES.md` |
 

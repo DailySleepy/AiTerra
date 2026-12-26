@@ -1,0 +1,181 @@
+using System;
+using System.Collections.Generic;
+using System.Text.Json.Nodes;
+using AiTerra;
+
+int failed = 0;
+
+void Check(string name, bool ok, string detail = "")
+{
+	if (!ok) failed++;
+	Console.WriteLine($"{(ok ? "PASS" : "FAIL")} {name}{(string.IsNullOrEmpty(detail) ? "" : " | " + detail)}");
+}
+
+// 1. 邪恶 Boss 前后严格同职业限制决策
+{
+	// 邪恶 Boss 前：非本职业允许补位
+	Check("pre-evil-boss allows off-class",
+		WeaponPrefStore.AllowWeapon(isBanned: false, isUniversalUtility: false, strictClassActive: false, isOnClass: false, isExplicitlyPreferred: false, hasUsableClassWeapon: true));
+
+	// 邪恶 Boss 后：有可用本职业武器时，严禁跨职业
+	Check("post-evil-boss blocks off-class when class weapon usable",
+		!WeaponPrefStore.AllowWeapon(isBanned: false, isUniversalUtility: false, strictClassActive: true, isOnClass: false, isExplicitlyPreferred: false, hasUsableClassWeapon: true));
+
+	// 邪恶 Boss 后：本职业武器放行
+	Check("post-evil-boss allows on-class",
+		WeaponPrefStore.AllowWeapon(isBanned: false, isUniversalUtility: false, strictClassActive: true, isOnClass: true, isExplicitlyPreferred: false, hasUsableClassWeapon: true));
+
+	// 邪恶 Boss 后：通用辅助工具（召唤杖/灵液/盾牌格挡）始终放行
+	Check("post-evil-boss allows universal utility",
+		WeaponPrefStore.AllowWeapon(isBanned: false, isUniversalUtility: true, strictClassActive: true, isOnClass: false, isExplicitlyPreferred: false, hasUsableClassWeapon: true));
+
+	// 邪恶 Boss 后：身上 0 把可用本职业武器（弹药/蓝断档）时兜底保命
+	Check("post-evil-boss fallback when no usable class weapon",
+		WeaponPrefStore.AllowWeapon(isBanned: false, isUniversalUtility: false, strictClassActive: true, isOnClass: false, isExplicitlyPreferred: false, hasUsableClassWeapon: false));
+
+	// 真人禁用（ban）永远拒绝，即便在兜底状态或是本职业武器
+	Check("banned weapon always blocked",
+		!WeaponPrefStore.AllowWeapon(isBanned: true, isUniversalUtility: false, strictClassActive: false, isOnClass: true, isExplicitlyPreferred: true, hasUsableClassWeapon: false));
+}
+
+// 2. 真实扣防 DPS 统计、自动降权、采样破死锁与滑动衰减
+{
+	var core = new WeaponDpsCore
+	{
+		MinSampleTicks = 120f,
+		DecayTicks = 600f,
+		DemoteRatio = 0.60f,
+		ProbeRatio = 0.45f,
+		AdviceCooldownTicks = 1000UL,
+	};
+
+	const int HighRankLowDps = 101;
+	const int LowRankHighDps = 102;
+
+	// 样本不足 120 帧（2 秒）时不误降权
+	core.RecordUsage(HighRankLowDps, isBoss: true, ticks: 60f);
+	core.RecordHit(HighRankLowDps, isBoss: true, damageDone: 20);
+	bool d0 = core.ShouldDemote(HighRankLowDps, LowRankHighDps, 200f, isBoss: true, winnerLockedOrPreferred: false, canAskHuman: false, nowTick: 100, out var a0, out _);
+	Check("dps insufficient samples no demote", !d0 && a0 == null);
+
+	// 补足 120 帧：HighRankLowDps 仅打出 30/s；LowRankHighDps 还没样本但预估 200/s → 放行试用采样
+	core.RecordUsage(HighRankLowDps, isBoss: true, ticks: 60f);
+	core.RecordHit(HighRankLowDps, isBoss: true, damageDone: 40); // 共 60 伤 / 2s = 30/s
+	bool dProbe = core.ShouldDemote(HighRankLowDps, LowRankHighDps, 200f, isBoss: true, winnerLockedOrPreferred: false, canAskHuman: true, nowTick: 200, out var aProbe, out _);
+	Check("dps probe allows unmeasured challenger without asking human yet", dProbe && aProbe == null);
+
+	// 候选 LowRankHighDps 采样 2 秒打出 300 伤 = 150/s → 30 < 150 * 0.60 → 正式自动降权
+	core.RecordUsage(LowRankHighDps, isBoss: true, ticks: 120f);
+	core.RecordHit(LowRankHighDps, isBoss: true, damageDone: 300);
+
+	// 开关关闭（canAskHuman=false）→ 自动降权，但绝不发求助事件
+	bool dSilent = core.ShouldDemote(HighRankLowDps, LowRankHighDps, 200f, isBoss: true, winnerLockedOrPreferred: false, canAskHuman: false, nowTick: 300, out var aSilent, out _);
+	Check("dps demote silent when AskHumanWeaponAdvice off", dSilent && aSilent == null && core.IsDemoted(HighRankLowDps, true));
+
+	// 真人锁定/推荐（winnerLockedOrPreferred=true）→ 绝不自动降权
+	bool dPinned = core.ShouldDemote(HighRankLowDps, LowRankHighDps, 200f, isBoss: true, winnerLockedOrPreferred: true, canAskHuman: true, nowTick: 350, out var aPinned, out _);
+	Check("human preferred/locked weapon never auto-demoted", !dPinned && aPinned == null);
+
+	// 开关打开且有真人（canAskHuman=true）→ 触发 1 次求助事件
+	bool dAsk = core.ShouldDemote(HighRankLowDps, LowRankHighDps, 200f, isBoss: true, winnerLockedOrPreferred: false, canAskHuman: true, nowTick: 400, out var aAsk, out _);
+	Check("dps demote emits advice once when enabled", dAsk && aAsk != null && aAsk.WeakType == HighRankLowDps && aAsk.StrongType == LowRankHighDps);
+
+	// 同一武器对绝不重复求助
+	bool dAskAgain = core.ShouldDemote(HighRankLowDps, LowRankHighDps, 200f, isBoss: true, winnerLockedOrPreferred: false, canAskHuman: true, nowTick: 5000, out var aAskAgain, out _);
+	Check("same weapon pair never asks twice", dAskAgain && aAskAgain == null);
+
+	// 不同武器对在冷却期内也不求助，过冷却后才允许
+	const int OtherWeak = 201, OtherStrong = 202;
+	core.RecordUsage(OtherWeak, isBoss: false, ticks: 120f);
+	core.RecordHit(OtherWeak, isBoss: false, damageDone: 20);
+	core.RecordUsage(OtherStrong, isBoss: false, ticks: 120f);
+	core.RecordHit(OtherStrong, isBoss: false, damageDone: 240);
+	bool dCool = core.ShouldDemote(OtherWeak, OtherStrong, 120f, isBoss: false, winnerLockedOrPreferred: false, canAskHuman: true, nowTick: 900, out var aCool, out _);
+	Check("global cooldown blocks second pair too soon", dCool && aCool == null);
+	bool dAfter = core.ShouldDemote(OtherWeak, OtherStrong, 120f, isBoss: false, winnerLockedOrPreferred: false, canAskHuman: true, nowTick: 1500, out var aAfter, out _);
+	Check("global cooldown allows new pair after expiry", dAfter && aAfter != null && aAfter.WeakType == OtherWeak);
+
+	// Boss 桶与小怪桶隔离：Boss 桶低伤不污染小怪桶
+	Check("boss and mob buckets isolated", !core.TryGetDps(HighRankLowDps, isBoss: false, out _, out _));
+
+	// 滑动衰减：持续打出高伤后旧低伤衰减、DPS 上升
+	for (int k = 0; k < 12; k++)
+	{
+		core.RecordUsage(HighRankLowDps, isBoss: true, ticks: 120f);
+		core.RecordHit(HighRankLowDps, isBoss: true, damageDone: 400); // 200/s
+	}
+	bool hasNew = core.TryGetDps(HighRankLowDps, isBoss: true, out float newDps, out _);
+	bool dRecovered = core.ShouldDemote(HighRankLowDps, LowRankHighDps, 150f, isBoss: true, winnerLockedOrPreferred: false, canAskHuman: false, nowTick: 3000, out _, out _);
+	Check("decay recovers dps when gear/target changes", hasNew && newDps > 160f && !dRecovered && !core.IsDemoted(HighRankLowDps, true), $"newDps={newDps:0.0}");
+}
+
+// 3. 角色独立偏好隔离、冲突互斥与 JSON 往返向后兼容
+{
+	var idMap = new Dictionary<string, int>(StringComparer.OrdinalIgnoreCase)
+	{
+		["蜂膝弓 | BeesKnees"] = 2888,
+		["金阔剑 | GoldBroadsword"] = 3521,
+		["迷你鲨 | Minishark"] = 98,
+	};
+	int Resolve(string s) => idMap.TryGetValue(s, out int id) ? id : -1;
+
+	var store = new WeaponPrefStore();
+	// 兼容旧版：null 节点不报错
+	store.LoadFrom(null, Resolve);
+	Check("legacy json without player_prefs loads cleanly", !store.HasAny);
+
+	// 角色 A(HydroNeko) 拉黑金阔剑、置顶蜂膝弓；同职业角色 B(Fish) 完全不受影响
+	store.Ban("HydroNeko", 3521, "金阔剑 | GoldBroadsword");
+	store.Prefer("HydroNeko", 2888, "蜂膝弓 | BeesKnees");
+	Check("player prefs isolated across characters",
+		store.IsBanned("HydroNeko", 3521)
+		&& store.PreferIndex("HydroNeko", 2888) == 0
+		&& !store.IsBanned("Fish", 3521)
+		&& store.PreferIndex("Fish", 2888) == int.MaxValue);
+
+	// 同一把武器被 prefer 会自动移出 ban，反之亦然
+	store.Prefer("HydroNeko", 3521, "金阔剑 | GoldBroadsword");
+	Check("prefer clears prior ban on same weapon",
+		!store.IsBanned("HydroNeko", 3521) && store.PreferIndex("HydroNeko", 3521) == 0 && store.PreferIndex("HydroNeko", 2888) == 1);
+	store.Ban("HydroNeko", 3521, "金阔剑 | GoldBroadsword");
+	Check("ban clears prior prefer on same weapon",
+		store.IsBanned("HydroNeko", 3521) && store.PreferIndex("HydroNeko", 3521) == int.MaxValue && store.PreferIndex("HydroNeko", 2888) == 0);
+
+	// JSON 序列化往返一致性
+	var json = store.ToJsonObject().ToJsonString();
+	var store2 = new WeaponPrefStore();
+	store2.LoadFrom(JsonNode.Parse(json), Resolve);
+	Check("json roundtrip preserves prefer and ban",
+		store2.IsBanned("HydroNeko", 3521)
+		&& store2.PreferIndex("HydroNeko", 2888) == 0
+		&& !store2.IsBanned("Fish", 3521));
+
+	// Unban 精准移除且不误删其他条目
+	store2.Ban("HydroNeko", 98, "迷你鲨 | Minishark");
+	Check("unban removes exact item only",
+		store2.Unban("HydroNeko", 3521)
+		&& !store2.IsBanned("HydroNeko", 3521)
+		&& store2.IsBanned("HydroNeko", 98));
+}
+
+// 4. 方案 A：prefer 仅保护同阶武器，跨阶领先 ≥15 名或有效 DPS ≥1.8 倍时自动让位
+{
+	// 同阶段（静态表仅差 4 名，DPS 仅 1.3 倍）→ 不超越，维持真人 prefer 保护
+	Check("same-tier weapon does not override human prefer",
+		!WeaponPrefStore.OutranksPreferred(prefRank: 24, prefRate: 2.0f, candRank: 20, candRate: 2.6f));
+
+	// 跨阶段换代（静态表领先 15 名及以上，即使 DPS 尚未拉开）→ 允许新武器自动超越旧 prefer
+	Check("higher-tier weapon by rank gap >= 15 overrides old prefer",
+		WeaponPrefStore.OutranksPreferred(prefRank: 24, prefRate: 2.0f, candRank: 9, candRate: 2.1f));
+
+	// 跨代 DPS 碾压（例如表外新模组武器 DPS 达到旧 prefer 1.8 倍及以上）→ 允许新武器自动超越旧 prefer
+	Check("much stronger weapon by DPS >= 1.8x overrides old prefer",
+		WeaponPrefStore.OutranksPreferred(prefRank: int.MaxValue, prefRate: 2.0f, candRank: int.MaxValue, candRate: 3.6f));
+
+	// 边界值：差距 14 名且 DPS 1.79 倍 → 仍维持 prefer 保护
+	Check("boundary below gap 15 and 1.8x stays protected",
+		!WeaponPrefStore.OutranksPreferred(prefRank: 24, prefRate: 2.0f, candRank: 10, candRate: 3.58f));
+}
+
+Console.WriteLine(failed == 0 ? "ALL PASSED" : $"FAILED: {failed}");
+return failed == 0 ? 0 : 1;

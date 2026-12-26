@@ -233,6 +233,13 @@ namespace AiTerra
 		public bool MentionRouting = false;
 
 		public static bool MentionRoutingEnabled => I?.MentionRouting ?? false;
+
+		// 默认关闭:开启后当自动战斗实测发现同职业武器 DPS 明显分歧且房间内有真人玩家时,允许 AI 低频在公屏向真人请教一次武器选择。
+		// 无论此开关是否打开,真人主动在公屏提出的职业/武器建议 AI 都会立即听从并落盘。
+		[DefaultValue(false)]
+		public bool AskHumanWeaponAdvice = false;
+
+		public static bool AskHumanWeaponAdviceEnabled => I?.AskHumanWeaponAdvice ?? false;
 	}
 
 	// 背板必须等到 PostSetupContent 才铺:ContentSamples 在 SetupContent 之后才初始化(ModContent.cs:513),

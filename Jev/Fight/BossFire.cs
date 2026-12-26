@@ -263,7 +263,7 @@ namespace AiTerra
 			return best;
 		}
 
-		// 热键栏里分最高的一格:会射东西的先加 1000(远程优先),再比伤害;同分取靠前的。
+		// 热键栏里分最高的一格:先遵守职业限制与禁用列表，再按预估有效 DPS（会射东西的优先）比。
 		// 只挂 debuff 的(黄金雨,见 DebuffWeapon)不参加
 		static int BestWeapon(Player p, bool allowDrink = true)
 		{
@@ -273,8 +273,9 @@ namespace AiTerra
 			{
 				if (!Usable(p, slot, allowDrink)) continue;
 				Item it = p.inventory[slot];
-				if (DebuffWeapon.Applies(it)) continue;
-				float score = it.damage + (it.shoot > ProjectileID.None ? 1000f : 0f);
+				if (DebuffWeapon.Applies(it) || !WeaponPriority.AllowWeapon(p, it)) continue;
+				float score = WeaponPriority.EstimatedDps(p, it) + (it.shoot > ProjectileID.None ? 1000f : 0f);
+				if (WeaponPriority.PreferIndex(p, it.type) is int pi && pi < int.MaxValue) score += 100000f - pi * 100f;
 				if (!(score > top)) continue;
 				top = score;
 				pick = slot;

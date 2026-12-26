@@ -375,7 +375,9 @@ namespace AiTerra
 			{
 				// 11-11:只用一种武器。{"item":0} 或 {"item":""} 恢复轮换,{} 只看;不存档
 				int wanted = BodyInt(payload, "item") ?? WeaponFromText(BodyStr(payload, "item"));
-				if (wanted >= 0 && (payload ?? "").Contains("\"item\"")) WeaponRotation.OnlyItem = wanted;
+				int prev = WeaponRotation.OnlyItem;
+				bool changed = wanted >= 0 && (payload ?? "").Contains("\"item\"");
+				if (changed) WeaponRotation.OnlyItem = wanted;
 				int only = WeaponRotation.OnlyItem;
 				var o = new JsonObj().Bool("ok", true).Int("item", only).Str("name", only > 0 ? Lang.GetItemNameValue(only) : "");
 				// 12-07 K3:锁的武器不在快捷栏就挪进去(自动战斗只用快捷栏的),回包 hotbar 写挪到哪/为什么没挪
@@ -383,6 +385,18 @@ namespace AiTerra
 				{
 					o.Str("hotbar", mv.n);
 					if (mv.s < 0) o.Str("warning_hotbar", "锁的武器不在快捷栏,自动战斗用不上:" + mv.n);
+				}
+				if (changed && (only > 0 || prev > 0))
+				{
+					OnMain(() =>
+					{
+						string who = Main.LocalPlayer?.name ?? "?";
+						string msg = only > 0
+							? $"[AiTerra] {who} 已锁定只用武器：{Lang.GetItemNameValue(only)}"
+							: $"[AiTerra] {who} 已解除单武器锁定（恢复自动选武器）";
+						WeaponBroadcast.Announce(msg);
+						return true;
+					}, out _);
 				}
 				if (only > 0 && MouseSteered(only))
 					o.Bool("guided", true).Str("warning", "这类武器要跟鼠标引导,自动战斗打不准,必要时会临时换武器");

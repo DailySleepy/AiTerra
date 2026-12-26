@@ -33,6 +33,26 @@ public class TeamStatus : ModSystem
 	// 队友(按玩家编号)最近一次报来的 doing/intent 和时间
 	static readonly Dictionary<int, (string doing, string intent, long ms)> _mates = new();
 
+	// 联机房间里当前是否存在在线真人玩家(非自己、active、且不是发 TeamStatus 包的 AI 客户端)。
+	// 刚进世界前 4 秒宽限，避免还没收到 AI 队友的首包就把 AI 误判为真人。
+	public static List<string> HumanNames()
+	{
+		var names = new List<string>();
+		if (Main.netMode != NetmodeID.MultiplayerClient) return names;
+		if (_joinMs > 0 && EventBus.NowMs() - _joinMs < 4000) return names;
+		for (int i = 0; i < Main.maxPlayers; i++)
+		{
+			if (i == Main.myPlayer) continue;
+			var m = Main.player[i];
+			if (m == null || !m.active || string.IsNullOrWhiteSpace(m.name)) continue;
+			if (_mates.TryGetValue(i, out var st) && st.ms > 0) continue;
+			names.Add(m.name.Trim());
+		}
+		return names;
+	}
+
+	public static bool HasHumanOnline() => HumanNames().Count > 0;
+
 	// 队友在建的场地(11-12 帮忙建用):场地中心、负责哪半(-1/0/1)、当前在做哪一级(行,-1 = 没在做层)、是不是在帮忙
 	public readonly record struct MateArena(int SiteX, int SiteY, int Part, int Row, bool Help);
 	static readonly Dictionary<int, MateArena> _mateArena = new();

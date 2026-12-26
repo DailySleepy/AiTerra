@@ -341,18 +341,22 @@ namespace AiTerra
 			return hit;
 		}
 
-		// 快捷栏里最好的武器:纯武器(不带镐斧锤)压过工具,同类比伤害,一样高取靠前的。蓝不够放不出的法杖不算
+		// 快捷栏里最好的武器:遵守职业与禁用限制，纯武器(不带镐斧锤)压过工具，同类按预估有效 DPS 比。蓝不够放不出的法杖不算
 		// (1.4.5 魔力 V2 照样能放,由 ManaUsable 判)
 		static int BestWeaponSlot(Player p)
 		{
 			int pick = -1;
-			(bool pure, int dmg) top = (false, 0);
+			(bool pure, float dps) top = (false, 0f);
 			for (int s = 0; s < 10; s++)
 			{
 				var w = p.inventory[s];
 				if (w == null || w.IsAir || w.damage <= 0 || w.useStyle == 0 || !Port145Compat.ManaUsable(p, w)) continue;
-				var key = (pure: (w.pick | w.axe | w.hammer) == 0, dmg: w.damage);
-				bool better = key.pure != top.pure ? key.pure : key.dmg > top.dmg;
+				bool pure = (w.pick | w.axe | w.hammer) == 0;
+				if (pure && !WeaponPriority.AllowWeapon(p, w)) continue;
+				float score = WeaponPriority.EstimatedDps(p, w);
+				if (WeaponPriority.PreferIndex(p, w.type) is int pi && pi < int.MaxValue) score += 100000f - pi * 100f;
+				var key = (pure, dps: score);
+				bool better = key.pure != top.pure ? key.pure : key.dps > top.dps;
 				if (!better) continue;
 				top = key;
 				pick = s;

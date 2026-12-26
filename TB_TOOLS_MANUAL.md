@@ -1,6 +1,6 @@
 # AiTerra `tb_*` 工具与 HTTP 实现参考手册
 
-> 本手册面向开发者与人类玩家，完整收录 AiTerra MCP/插件暴露的全部 **54 个 `tb_*` 工具**、参数说明，以及每个工具在底层调用的 **HTTP 接口** 与 **C# 模组源码实现位置**。
+> 本手册面向开发者与人类玩家，完整收录 AiTerra MCP/插件暴露的全部 **55 个 `tb_*` 工具**、参数说明，以及每个工具在底层调用的 **HTTP 接口** 与 **C# 模组源码实现位置**。
 
 ## 调用链路与通用机制
 
@@ -72,6 +72,7 @@ Agent (Antigravity / Python SDK / DSH)
 | 工具名 | 用途简介 | 核心 HTTP 端点 / 实现方式 |
 |---|---|---|
 | [`tb_fight`](#tb_fight) | 攻击附近的敌人 | `POST /fight` |
+| [`tb_weapon`](#tb_weapon) | 查看或设置自动战斗职业绑定、角色独立武器推荐/拉黑、单武器锁定与实测扣防 DPS | `POST /weapon_class`、`POST /weapon_priority`、`POST /weapon_only` |
 | [`tb_halt`](#tb_halt) | 立即停止正在进行的动作（导航、挖掘、建造） | `POST /halt`、`POST /manual` |
 | [`tb_recall`](#tb_recall) | 回城：用魔镜传回出生点或床（冰雪镜、手机、贝壳电话也行，最后才用回忆药水） | `POST /recall`、`GET /recall_status`、`POST /recall_stop` |
 | [`tb_summon`](#tb_summon) | 用召唤物召 boss（机械魔眼、机械蠕虫、机械骷髅头、可疑眼球、明胶水晶……按名字或物品 id） | `POST /summon`、`GET /summon_status`、`POST /summon_stop` |

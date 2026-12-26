@@ -52,6 +52,10 @@ namespace AiTerra
 				string c = WeaponPriority.Norm(raw);
 				if (c.Length == 0 && raw.Trim().Length > 0 && raw.Trim() != "off" && raw.Trim() != "none") return Fail("unknown_class: 用 melee/yoyo/ranged/magic/summon 或 近战/悠悠球/远程/魔法/召唤,\"\" 关掉");
 				WeaponPriority.SetClass(who, c);
+				string msg = c.Length > 0
+					? $"[AiTerra] {who} 已绑定职业：{WeaponPriority.ClassZh[c]}（{(NPC.downedBoss2 ? "邪恶Boss已击败，严格限本职业已生效" : "克脑/世吞后严格限本职业")}）"
+					: $"[AiTerra] {who} 已取消职业绑定";
+				WeaponBroadcast.Announce(msg);
 			}
 			return Ok(Status(p, who));
 		}
@@ -60,16 +64,23 @@ namespace AiTerra
 		{
 			who ??= p.name;
 			string c = WeaponPriority.Players.TryGetValue(who, out var cc) ? cc : "";
+			var prefNames = WeaponPriority.PreferIdsOf(who).Select(Lang.GetItemNameValue).ToList();
+			var banNames = WeaponPriority.BanIdsOf(who).Select(Lang.GetItemNameValue).ToList();
 			return new
 			{
 				ok = true,
 				player = who,
 				@class = c,
-				class_zh = c.Length > 0 ? WeaponPriority.ClassZh[c] : "没设(按老规则:打得到的里每帧伤害最高)",
+				class_zh = c.Length > 0 ? WeaponPriority.ClassZh[c] : "未绑定(按预估有效DPS与实测扣防DPS选武器)",
 				on = WeaponPriority.Enabled,
 				active = who == p.name && WeaponPriority.Active(p),
+				strict_class = who == p.name && WeaponPriority.StrictClassActive(p),
+				downed_evil_boss = NPC.downedBoss2,
+				ask_human_advice = ServerConfig.AskHumanWeaponAdviceEnabled,
 				hotbar_keep = WeaponPriority.HotbarKeep,
 				players = WeaponPriority.Players,
+				player_prefer = prefNames,
+				player_ban = banNames,
 				file = WeaponPriority.FilePath,
 				load_error = WeaponPriority.LoadError,
 				last_swap = WeaponPriority.LastSwap,
@@ -79,6 +90,8 @@ namespace AiTerra
 				minions = Main.projectile.Where(pr => pr.active && pr.owner == p.whoAmI && pr.minion).GroupBy(pr => Lang.GetProjectileName(pr.type).Value).ToDictionary(g => g.Key, g => g.Count()),
 				last_pick = WeaponRotation.LastNote,
 				weapon_only = WeaponRotation.OnlyItem,
+				weapon_only_name = WeaponRotation.OnlyItem > 0 ? Lang.GetItemNameValue(WeaponRotation.OnlyItem) : "",
+				dps = WeaponDpsTracker.SnapshotObjects(),
 			};
 		}
 
@@ -86,8 +99,56 @@ namespace AiTerra
 		{
 			var p = Main.LocalPlayer;
 			WeaponPriority.EnsureLoaded(force: true);   // 主播手改过文件就在这里重读(只看一次修改时间);reload 也是这个
+			string who = Text(o, "player") ?? p.name;
 			if (Bool(o, "on") is bool on) { WeaponPriority.Enabled = on; WeaponPriority.MarkPending(); }
 			if (Int(o, "hotbar_keep") is long hk) { WeaponPriority.HotbarKeep = (int)Math.Clamp(hk, 1, 8); WeaponPriority.Save(); }
+			if (Bool(o, "reset_dps") == true) WeaponDpsTracker.Reset();
+			if (o.TryGetProperty("strict_override", out var so))
+			{
+				if (so.ValueKind is JsonValueKind.True or JsonValueKind.False) WeaponPriority.StrictOverride = so.GetBoolean();
+				else WeaponPriority.StrictOverride = null;
+			}
+			if (Bool(o, "clear_prefs") == true)
+			{
+				WeaponPriority.ClearPlayerPrefs(who);
+				WeaponBroadcast.Announce($"[AiTerra] {who} 已清空武器偏好（推荐置顶与拉黑）");
+			}
+
+			string pref = Text(o, "prefer");
+			if (!string.IsNullOrWhiteSpace(pref))
+			{
+				int type = HttpServerSystem.ResolveItemNamePublic(pref);
+				if (type <= 0) return Fail("unknown_item: " + pref);
+				WeaponPriority.PreferItem(who, type);
+				if (string.Equals(who, p.name, StringComparison.OrdinalIgnoreCase))
+					WeaponPriority.ForceToHotbar(p, type, out _);
+				WeaponBroadcast.Announce($"[AiTerra] {who} 已置顶推荐武器：{Lang.GetItemNameValue(type)}");
+			}
+			string unpref = Text(o, "unprefer");
+			if (!string.IsNullOrWhiteSpace(unpref))
+			{
+				int type = HttpServerSystem.ResolveItemNamePublic(unpref);
+				if (type <= 0) return Fail("unknown_item: " + unpref);
+				if (WeaponPriority.UnpreferItem(who, type))
+					WeaponBroadcast.Announce($"[AiTerra] {who} 已取消置顶推荐：{Lang.GetItemNameValue(type)}");
+			}
+			string ban = Text(o, "ban");
+			if (!string.IsNullOrWhiteSpace(ban))
+			{
+				int type = HttpServerSystem.ResolveItemNamePublic(ban);
+				if (type <= 0) return Fail("unknown_item: " + ban);
+				WeaponPriority.BanItem(who, type);
+				WeaponBroadcast.Announce($"[AiTerra] {who} 已拉黑禁用武器：{Lang.GetItemNameValue(type)}");
+			}
+			string unban = Text(o, "unban");
+			if (!string.IsNullOrWhiteSpace(unban))
+			{
+				int type = HttpServerSystem.ResolveItemNamePublic(unban);
+				if (type <= 0) return Fail("unknown_item: " + unban);
+				if (WeaponPriority.UnbanItem(who, type))
+					WeaponBroadcast.Announce($"[AiTerra] {who} 已解除武器拉黑：{Lang.GetItemNameValue(type)}");
+			}
+
 			string cls = WeaponPriority.Norm(Text(o, "class") ?? "");
 			if (cls.Length == 0) cls = WeaponPriority.ClassOf(p);
 			string mv = Text(o, "move");

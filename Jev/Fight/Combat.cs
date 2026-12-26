@@ -920,15 +920,19 @@ namespace AiTerra
 
 		static int BestWeapon(Player p, int from, int to, int distCells)
 		{
-			int best = -1, bestScore = int.MinValue;
+			int best = -1;
+			float bestScore = float.MinValue;
 			for (int i = from; i < to; i++)
 			{
 				if (!Usable(p, i) || DebuffWeapon.Applies(p.inventory[i])) continue;   // 黄金雨只用来挂 debuff,见 DebuffWeapon
 				var it = p.inventory[i];
-				int score = it.damage;
+				if (!WeaponPriority.AllowWeapon(p, it)) continue;
+				// 改用职业加成后的预估有效 DPS，不再傻比单发基础面板 it.damage
+				float score = WeaponPriority.EstimatedDps(p, it);
 				// 枪/弓/星怒（掉星星）都算。短剑也有 shoot，那是捅出去的刺，够不到远处
 				bool hasShot = it.shoot > 0 && it.useStyle != Terraria.ID.ItemUseStyleID.Rapier;
-				if (distCells > 6) score += hasShot ? 60 : -40;
+				if (distCells > 6) score *= hasShot ? 1.35f : 0.75f;
+				if (WeaponPriority.PreferIndex(p, it.type) is int pi && pi < int.MaxValue) score += 100000f - pi * 100f;
 				if (score > bestScore) { bestScore = score; best = i; }
 			}
 			return best;
@@ -946,21 +950,28 @@ namespace AiTerra
 			return hotbar;
 		}
 
-		static int Strongest(Player p, int from, int to)
+		static float Strongest(Player p, int from, int to)
 		{
-			int best = -1;
+			float best = -1f;
 			for (int i = from; i < to; i++)
-				if (Usable(p, i)) best = System.Math.Max(best, p.inventory[i].damage);
+			{
+				if (!Usable(p, i) || DebuffWeapon.Applies(p.inventory[i])) continue;
+				var it = p.inventory[i];
+				if (!WeaponPriority.AllowWeapon(p, it)) continue;
+				float s = WeaponPriority.EstimatedDps(p, it);
+				if (WeaponPriority.PreferIndex(p, it.type) is int pi && pi < int.MaxValue) s += 100000f - pi * 100f;
+				if (s > best) best = s;
+			}
 			return best;
 		}
 
 		// 热键栏没武器，或者背包里有更强的，就换上来。新做的武器常落在背包格，
-		// 不换上来就等于没做（1101 Deepseek 合出银阔剑，手里还是铜短剑）。按伤害比，不看距离，不然远近切换时来回换
+		// 不换上来就等于没做（1101 Deepseek 合出银阔剑，手里还是铜短剑）。按预估有效 DPS 比，且严格遵守职业与禁用规则
 		static void KeepBestInHotbar(Player p, int distCells)
 		{
-			if (WeaponPriority.KeepInHotbar(p, combat: true)) return;   // 设了职业就按主播的武器优先表换(11-19,WeaponPriority.cs)
-			if (Strongest(p, 0, 10) < 0) FetchWeapon(p, distCells);
-			else if (Strongest(p, 10, 50) > Strongest(p, 0, 10)) FetchWeapon(p, 0);
+			if (WeaponPriority.KeepInHotbar(p, combat: true)) return;   // 设了职业就按武器优先表与角色偏好换(WeaponPriority.cs)
+			if (Strongest(p, 0, 10) < 0f) FetchWeapon(p, distCells);
+			else if (Strongest(p, 10, 50) > Strongest(p, 0, 10) * 1.15f) FetchWeapon(p, 0);
 			else FetchBeeBow(p);
 		}
 
