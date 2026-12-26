@@ -55,9 +55,9 @@ try {
   const stEmpty = await req('/stash_take', {});
   check('stash-take-empty-400', stEmpty.code === 400 && stEmpty.body.error === 'bad_params', stEmpty);
 
-  // 5. /have 俗名别名（丛林蜥蜴电池、绳索、数字ID）与未知物品候选
+  // 5. /have 俗名别名（神庙电池、绳索、数字ID）与未知物品候选
   const hv1 = await req('/have', { item: '绳索' });
-  const hv2 = await req('/have', { name: '丛林蜥蜴电池' });
+  const hv2 = await req('/have', { name: '神庙电池' });
   const hv3 = await req('/have', { item: '188' });
   check('have-legacy-aliases', hv1.code === 200 && hv1.body.id === 965 && hv2.code === 200 && hv2.body.id === 1293 && hv3.code === 200 && hv3.body.id === 188, { hv1, hv2, hv3 });
   const hvBad = await req('/have', { item: '不存在的神秘武器XYZ' });

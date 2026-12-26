@@ -312,20 +312,13 @@ namespace AiTerra
 		{
 			["淘气礼物"] = ItemID.NaughtyPresent,          // 1958,开霜月
 			["地狱烙印"] = ItemID.DD2SquireDemonSword,     // 3823
-			["丛林蜥蜴电池"] = ItemID.LihzahrdPowerCell,   // 1293,中文常见译名→神庙电池/丛林蜥蜴电池
-			["神庙电池"] = ItemID.LihzahrdPowerCell,
+			["神庙电池"] = ItemID.LihzahrdPowerCell,       // 1293,正名「丛林蜥蜴电池」
 			["蜥蜴电池"] = ItemID.LihzahrdPowerCell,
 			["绳索"] = ItemID.Rope,                        // 965,原版中文名仅一字「绳」
 			["绳子"] = ItemID.Rope,
-			["生命水晶"] = ItemID.LifeCrystal,
-			["红心水晶"] = ItemID.LifeCrystal,
-			["神庙钥匙"] = ItemID.TempleKey,
-			["松露虫"] = ItemID.TruffleWorm,
-			["暗影珠"] = ItemID.ShadowOrb,
-			["魔镜"] = ItemID.MagicMirror,
-			["土块"] = ItemID.DirtBlock,
-			["泥土"] = ItemID.DirtBlock,
-			["石头"] = ItemID.StoneBlock,
+			["红心水晶"] = ItemID.LifeCrystal,             // 29,正名「生命水晶」
+			["泥土"] = ItemID.DirtBlock,                   // 2,正名「土块」
+			["石头"] = ItemID.StoneBlock,                  // 3,正名「石块」
 			// 常见 Wiki/旧译/俗名(均已核对 tML 1.4.4 zh_Hans 无正名冲突;星旋机枪/日耀喷发剑/星尘之龙法杖/原版永夜刃已是官方正名,无需冗余登记)
 			["幻象弓"] = ItemID.Phantasm,                  // 3540,正名「幻影弓」
 			["星旋发射器"] = ItemID.VortexBeater,          // 3475,正名「星旋机枪」
