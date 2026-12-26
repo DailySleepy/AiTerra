@@ -226,7 +226,7 @@ NPC 要住的房子、危险地方（比如地狱）的建筑，盖之前先问�
 | 移动 | `tb_nav`、`tb_poi`、`tb_recall`、`tb_dive` |
 | 采集 | `tb_mine`、`tb_mine_vein`、`tb_mine_lookup` → `tb_mine_item`、`tb_chop`、`tb_smash_orb` / `tb_bomb_orb`、`tb_gem_farm` |
 | 钓鱼 | `tb_fish`、`tb_catch_bait`、`tb_angler`（渔夫任务）、`tb_fish_farm`（建渔场） |
-| 背包和交易 | `tb_stash`、`tb_stash_take`、`tb_stash_list`、`tb_stash_chests`、`tb_craft`、`tb_buy`、`tb_sell`、`tb_hold` |
+| 背包和交易 | `tb_stash`、`tb_stash_take`、`tb_stash_list`、`tb_stash_chests`、`tb_craft`、`tb_buy`、`tb_sell`、`tb_hold`（装有 MagicStorage 时自动优先存取魔法存储、站在制作单元旁或带便携制作核心时 `tb_craft` 可直接用仓库材料合成；增删制作单元工作台用 `tb_call path=/ms_station`） |
 | 建造 | `tb_build_house`、`tb_storage_room`、`tb_template`（照模板盖晶塔房）、`tb_design` / `tb_palette` / `tb_render`（自己设计建筑）、`tb_clear_graves`、`tb_clean` |
 | 战斗和 boss | `tb_fight`、`tb_summon`、`tb_mimic_summon`、`tb_loot`、`tb_dd2`（撒旦军队）、`tb_halt` |
 | 连接和联机 | `tb_connect`、`tb_mp_start`、`tb_mp_status`、`tb_mp_stop` |

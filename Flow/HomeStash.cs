@@ -92,6 +92,20 @@ namespace AiTerra
 			_spawnHome = SpawnIsHome(p, out _spawnNote);
 			DiagLog.Write($"[homestash] 家 ({_homeX},{_homeY})({_homeSrc});{_spawnNote};mirror={_mirror}");
 
+			// 0. 背包持有有效范围内的便携存取核心且目标核心有空位:直接原地远程存,免回城
+			if (MagicStorageCompat.Loaded && MagicStorageCompat.BestPortableStorage(p) is { } port)
+			{
+				var snap = MagicStorageOps.CurrentSnapshot();
+				var ph = MagicStorageOps.ResolveHeartForPortable(snap, port);
+				if (ph != null && ph.Free > 0)
+				{
+					_travel = "portable_magic_storage";
+					DiagLog.Write($"[homestash] 背包有可达便携核心 {port.ItemName} → ({ph.X},{ph.Y}),免回城直接远程存入");
+					StashOnce(p);
+					if (_ph == Ph.Done && Outcome == "failed") { why = Reason; return false; }
+					return true;
+				}
+			}
 			// 1. 已经在家附近:直接存
 			if (AtHome(p))
 			{
@@ -180,6 +194,12 @@ namespace AiTerra
 		{
 			foreach (string n in new[] { "家", "home", "老家", "基地" })
 				if (Poi.Find(n) is { } pt) { src = $"兴趣点「{pt.Name}」(显式设置的家)"; return (pt.X, pt.Y); }
+			// ①.5 魔法存储核心(带容量或制作单元):玩家把核心建在家里,是最强的家锚点
+			if (MagicStorageOps.BestHomeHeart(p) is { } mh)
+			{
+				src = $"魔法存储核心({mh.used}/{mh.cap})";
+				return (mh.x, mh.y);
+			}
 			// 城镇 NPC:有家的按家,没家/家没同步的按站的地方
 			var town = new List<(int x, int y)>();
 			for (int i = 0; i < Main.maxNPCs; i++)
@@ -412,7 +432,7 @@ namespace AiTerra
 				else kinds[k] = (it.type, kinds[k].slots + 1, kinds[k].stack + it.stack);
 			}
 			if (kinds.Count == 0) { note = "宠物里剩下的都是钱/放置类增益物/要留身上的,不取"; return null; }
-			int room = Stash.ChestRoomNear(p, _radius);
+			int room = Stash.ChestRoomNear(p, _radius) + MagicStorageOps.FreeSlotsForHome(p, _radius);
 			int invFree = 0;
 			for (int i = 10; i < 50 && i < p.inventory.Length; i++) if (p.inventory[i] == null || p.inventory[i].IsAir) invFree++;
 			int budget = System.Math.Min(room, invFree);

@@ -78,13 +78,14 @@ namespace AiTerra
 			return live.OrderBy(c => c.dist).ToList();
 		}
 
-		// 账上的箱子里一共有几个这种东西(装备建议 /gear_advice 判"家里有没有")
+		// 账上的箱子里一共有几个这种东西(装备建议 /gear_advice 判"家里有没有"),同时累加魔法存储核心库存
 		public static int CountInChests(Player p, int type)
 		{
 			int n = 0;
 			foreach (var c in Live(p))
 				foreach (var it in Main.chest[c.idx].item.Take(ChestSlots))
 					if (it != null && !it.IsAir && it.type == type) n += it.stack;
+			n += MagicStorageOps.CountStored(type);
 			return n;
 		}
 
@@ -94,6 +95,15 @@ namespace AiTerra
 			foreach (var c in Live(p))
 				if (Main.chest[c.idx].item.Take(ChestSlots).Any(it => it != null && !it.IsAir && Stash.Matches(it, want)))
 					return (c.x, c.y, c.dist);
+			if (MagicStorageCompat.Loaded && MagicStorageOps.CurrentSnapshot() is { } snap)
+			{
+				foreach (var h in snap.Hearts)
+					if (h.Items.Any(e => Stash.MatchesType(e.Type, want)))
+					{
+						var (ax, ay, d) = MagicStorageOps.NearestAccess(p, h);
+						return (ax, ay, d);
+					}
+			}
 			return null;
 		}
 
@@ -160,13 +170,16 @@ namespace AiTerra
 				if (filter && items.Count == 0) continue;
 				parts.Add($"{{\"x\":{c.x},\"y\":{c.y},\"dist\":{c.dist},\"free\":{free},\"items\":{Obj(items)}}}");
 			}
+			string msJson = MagicStorageOps.StashListArrayJson(p, MagicStorageOps.CurrentSnapshot(), name, null, total);
 			return new StringBuilder("{\"ok\":true,\"live\":").Append(live ? "true" : "false")
 				// 11-26 P1-7:联机客户端读到的是本机上次打开这个箱子时的样子,队友拿走了这里看不出来(鱼 stash_list 报 58 个神圣锭,chest_take 一开是空的)
 				.Append(live ? "" : ",\"note\":\"联机:服务器查询未响应,内容是本机上次打开各箱子时看到的,未打开过的会显示为空,请勿当作空箱子;要准的就 /stash_take 去开一下\"")
 				.Append(",\"recorded\":").Append(chests.Count)
 				.Append(",\"count\":").Append(parts.Count)
 				.Append(",\"total\":").Append(Obj(total))
-				.Append(",\"chests\":[").Append(string.Join(",", parts)).Append("]}").ToString();
+				.Append(",\"chests\":[").Append(string.Join(",", parts)).Append("]")
+				.Append(msJson != "[]" ? ",\"magic_storage\":" + msJson : "")
+				.Append("}").ToString();
 		}
 
 		static string Obj(Dictionary<string, int> d) =>

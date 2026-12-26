@@ -852,7 +852,7 @@ const MACRO_TASKS = new Set(['mimic_summon', 'harvest', 'stash', 'collect_treasu
   'loot_go',
   // 放晶塔/工作站、重铸、站桩、清箱子、神庙、龙蛋、陨石、种树、帮挖直通车、救 NPC、开袋子、给东西、仙人掌、南瓜、守点、钩挖、空岛。
   // 不记成「在等」的话,任务做完了 tb_wait 也不会被叫醒,只能干等到超时
-  'place_station', 'reforge', 'farm', 'chest_purge', 'temple_mode', 'chillet_egg', 'meteor', 'plant_trees', 'hell_help',
+  'place_station', 'ms_station', 'reforge', 'farm', 'chest_purge', 'temple_mode', 'chillet_egg', 'meteor', 'plant_trees', 'hell_help',
   'rescue_npc', 'open_bags', 'give', 'cactus', 'pumpkin', 'guard', 'hook_dig', 'sky_climb', 'sky_side']);
 // 接口路径和任务名不一样的(tb_call 发它时记成在等哪个任务)
 const PATH_TASK = { pylon_place: 'place_station', mine_item: 'harvest', place_at: 'place' };
@@ -1670,10 +1670,11 @@ async function runStash(path, payload, label, signal) {
   if (d.aborted) { try { await tb('/stash_stop', {}); } catch {} return TEXT(`${label}：**已取消**，${await whereNow()}`); }
   if (d.timeout) { ev.pending.add('stash'); return TEXT(`${label}：${TASK_BLOCK_MS / 1000} 秒还没干完，${HANDOFF_NOTE('stash', '/stash_status')}，${await whereNow()}`); }
   const moved = Object.entries(d.moved || {}).map(([k, v]) => `${k}x${v}`).join(' · ') || '无';
+  const via = d.via_magic_storage ? '（魔法存储）' : '';
   return TEXT([
-    `${label}：${d.done ? '完成' : '没完成'}（${d.outcome}${d.reason ? `，${d.reason}` : ''}）`,
+    `${label}${via}：${d.done ? '完成' : '没完成'}（${d.outcome}${d.reason ? `，${d.reason}` : ''}）`,
     `搬了 ${moved}`,
-    `用了 ${d.chests} 个箱子，背包现在空 ${d.free} 格`,
+    `${d.via_magic_storage ? '用了魔法存储/容器' : '用了'} ${d.chests} 个，背包现在空 ${d.free} 格`,
     await whereNow(),
   ].join('\n'));
 }
@@ -3448,14 +3449,20 @@ ${await whereW()}`);
       isConcurrencySafe: () => true,
       async execute(args) {
         const r = await tb('/stash_list', { ...args });
-        const lines = (r.chests || []).map((c) => {
-          if (c.unopened) return `(${c.x}, ${c.y}) 未打开过（联机不透露未开野外宝箱内容）`;
-          if (c.truncated) return `(${c.x}, ${c.y}) 空 ${c.free} 格：明细因包体上限省略`;
-          return `(${c.x}, ${c.y}) 空 ${c.free} 格：${Object.entries(c.items || {}).map(([k, v]) => `${k}x${v}`).join(' · ') || '空箱子'}`;
-        });
+        const lines = [];
+        for (const h of (r.magic_storage || [])) {
+          const items = Object.entries(h.items || {}).map(([k, v]) => `${k}x${v}`).join(' · ') || '空核心';
+          const cas = (h.crafting_accesses || []).map(([x, y]) => `(${x},${y})`).join('、');
+          lines.push(`[魔法存储] 核心(${h.x}, ${h.y}) ${h.remote ? '便携可达' : `接口(${h.access?.[0]}, ${h.access?.[1]}) 距${h.dist}格`} 容 ${h.used}/${h.capacity}(空${h.free})${cas ? ` 制作单元:${cas}` : ''}：${items}`);
+        }
+        for (const c of (r.chests || [])) {
+          if (c.unopened) lines.push(`(${c.x}, ${c.y}) 未打开过（联机不透露未开野外宝箱内容）`);
+          else if (c.truncated) lines.push(`(${c.x}, ${c.y}) 空 ${c.free} 格：明细因包体上限省略`);
+          else lines.push(`(${c.x}, ${c.y}) 空 ${c.free} 格：${Object.entries(c.items || {}).map(([k, v]) => `${k}x${v}`).join(' · ') || '空箱子'}`);
+        }
         if (r.live === false) lines.push(`⚠ ${r.note || '联机未同步：未打开过的箱子读不到内容，请勿当作空箱子；要取东西直接用 tb_stash_take'}`);
         if (r.truncated) lines.push('⚠ 箱子太多触发包体上限，部分远处箱子明细已省略');
-        return TEXT(lines.join('\n') || (r.live === false ? `⚠ ${r.note || '联机未同步，请勿当作没有箱子'}` : '附近没有能用的箱子'));
+        return TEXT(lines.join('\n') || (r.live === false ? `⚠ ${r.note || '联机未同步，请勿当作没有箱子'}` : '附近没有能用的箱子或魔法存储'));
       },
     }));
 
@@ -3469,18 +3476,24 @@ ${await whereW()}`);
       isConcurrencySafe: () => true,
       async execute(args) {
         const r = await tb('/stash_chests', args.name ? { name: args.name } : {});
-        if (!r.recorded) {
+        const ms = r.magic_storage || [];
+        if (!r.recorded && ms.length === 0) {
           if (r.live === false) return TEXT(`⚠ 联机账本未同步（${r.note || '服务器未响应'}），不要误判为没有存过东西或箱子已空`);
-          return TEXT('还没有存过东西的箱子（用 tb_stash 存过一次才有记录），附近的箱子用 tb_stash_list 看');
+          return TEXT('还没有存过东西的箱子或魔法存储（用 tb_stash 存过一次才有记录），附近的箱子用 tb_stash_list 看');
         }
         const list = (items) => Object.entries(items || {}).map(([k, v]) => `${k}x${v}`).join(' · ');
         const head = args.name
-          ? `记录的箱子 ${r.recorded} 个，装着 ${args.name} 的 ${r.count} 个，一共 ${list(r.total) || '没有'}`
-          : `记录的箱子 ${r.recorded} 个`;
-        const lines = (r.chests || []).map((c) => {
-          if (c.truncated) return `(${c.x}, ${c.y}) 离人 ${c.dist} 格，空 ${c.free} 格：明细因包体上限省略`;
-          return `(${c.x}, ${c.y}) 离人 ${c.dist} 格，空 ${c.free} 格：${list(c.items) || '空箱子'}`;
-        });
+          ? `记录的箱子 ${r.recorded} 个${ms.length ? `，魔法存储 ${ms.length} 个` : ''}，命中 ${r.count + ms.length} 处，一共 ${list(r.total) || '没有'}`
+          : `记录的箱子 ${r.recorded} 个${ms.length ? `，魔法存储 ${ms.length} 个` : ''}`;
+        const lines = [];
+        for (const h of ms) {
+          const cas = (h.crafting_accesses || []).map(([x, y]) => `(${x},${y})`).join('、');
+          lines.push(`[魔法存储] 核心(${h.x}, ${h.y}) ${h.remote ? '便携可达' : `接口(${h.access?.[0]}, ${h.access?.[1]}) 离人 ${h.dist} 格`} 容 ${h.used}/${h.capacity}(空${h.free})${cas ? ` 制作单元:${cas}` : ''}：${list(h.items) || '空核心'}`);
+        }
+        for (const c of (r.chests || [])) {
+          if (c.truncated) lines.push(`(${c.x}, ${c.y}) 离人 ${c.dist} 格，空 ${c.free} 格：明细因包体上限省略`);
+          else lines.push(`(${c.x}, ${c.y}) 离人 ${c.dist} 格，空 ${c.free} 格：${list(c.items) || '空箱子'}`);
+        }
         if (r.live === false) lines.push(`⚠ ${r.note || '联机时没打开过的箱子读不到内容，可能不全'}`);
         if (r.truncated) lines.push('⚠ 箱子太多触发包体上限，部分远处箱子明细已省略');
         return TEXT([head, ...lines].join('\n'));
@@ -3561,6 +3574,8 @@ ${await whereW()}`);
       parameters: {
         item: { oneOf: [{ type: 'string' }, { type: 'integer' }], description: '物品内部名、中文名或 ID（兼容 name）' },
         amount: { type: 'integer', description: '要几件（兼容 count/qty），默认 1' },
+        source: { type: 'string', description: '可选：auto（默认，先原版，不行且在魔法制作单元旁/有便携制作核心则自动用仓库材料合）/ vanilla / magic_storage' },
+        to_storage: { type: 'boolean', description: '可选：通过魔法存储合成时 true=产物直接存回核心，默认 false 放进背包' },
       },
       timeoutMs: 30000,
       output: TEXT_OUT,
@@ -3579,10 +3594,14 @@ ${await whereW()}`);
           amount = n;
         }
         // 服务端字段是 item_name；失败时会回 available_names（中文/内部名）
-        const r = await tb('/craft', { item_name: String(item).trim(), amount });
+        const body = { item_name: String(item).trim(), amount };
+        if (args.source) body.source = args.source;
+        if (args.to_storage) body.to_storage = true;
+        const r = await tb('/craft', body);
         if (r && r.ok === false) {
           const avail = Array.isArray(r.available_names) ? r.available_names.join('、') : '';
-          return TEXT(`合成 ${item} 失败：${JSON.stringify(r)}${avail ? `\n当前可合成：${avail}` : ''}`);
+          const msHint = r.magic_storage_hint ? `\n💡 ${r.magic_storage_hint}` : '';
+          return TEXT(`合成 ${item} 失败：${JSON.stringify(r)}${msHint}${avail ? `\n当前可合成：${avail}` : ''}`);
         }
         return TEXT(`合成 ${item}：${JSON.stringify(r)}`);
       },

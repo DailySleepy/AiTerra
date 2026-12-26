@@ -19,7 +19,7 @@ namespace AiTerra
 	// 每动一格发 SyncChestItem
 	public static class Stash
 	{
-		enum Ph { Idle, Sell, Walk, Open, Work, Done }
+		enum Ph { Idle, Sell, Walk, Open, Work, MsWalk, MsWait, Done }
 
 		const int MaxTrips = 12, TakeSearchTrips = 24;
 		const int HotbarEnd = 10, InvEnd = 50, ChestSlots = 40;
@@ -39,7 +39,7 @@ namespace AiTerra
 
 		public static string Outcome = "idle";
 		public static string Reason = "";
-		public static bool IsRunning => _ph is Ph.Sell or Ph.Walk or Ph.Open or Ph.Work;
+		public static bool IsRunning => _ph is Ph.Sell or Ph.Walk or Ph.Open or Ph.Work or Ph.MsWalk or Ph.MsWait;
 		// 在跑的是取箱(/stash_take、按条件取)。StashGuard 报"在跑什么"用
 		public static bool IsTaking => IsRunning && _taking;
 		// 12-02 鱼12:StashGuard 409 / /team doing 报阶段用(Idle/Sell/Walk/Open/Work/Done)
@@ -62,13 +62,21 @@ namespace AiTerra
 		//   · 只存 only 里对上的(名字先落到一种物品上,见 PickType;id、类别名 souls/keys/summons/ammo 也认),别的一概不动、也不先卖;
 		//   · 快捷栏 0~9 里点名的也存(没点名时快捷栏照旧不动);收藏的、钱币、keep 里写了的不存;
 		//   · 快速堆叠也只堆点名的(QuickStackStorable 按 ToStore 挑格)
-		public static bool Start(int radius, string keep, out string why, bool all = false, bool sellFirst = true, string only = "")
+		// ───── MagicStorage 通道状态 ─────
+		static bool _viaMs, _msRemote, _msTried;
+		static int _msHeartX, _msHeartY, _msAccessX, _msAccessY, _msSeq, _msWaitTicks;
+		static List<(int slot, int type, int stack)> _msSentSlots;
+		static MagicStorageCompat.WorldSnapshot _msSnap;
+		const int MsWaitTimeoutTicks = 60 * 6;
+
+		public static bool Start(int radius, string keep, out string why, bool all = false, bool sellFirst = true, string only = "", MagicStorageCompat.WorldSnapshot msSnap = null)
 		{
 			var p = Main.LocalPlayer;
 			why = p == null || !p.active || p.dead ? "no_player" : "";
 			if (why.Length > 0) return false;
 			Stop();
 			StartNote = "";
+			_msSnap = msSnap;
 			_keep = SplitKeep(keep);
 			_all = all;
 			_radius = radius;
@@ -94,6 +102,7 @@ namespace AiTerra
 			if (sellFirst && SellJob.StartPolicyNear(radius, out sw, KeepTypesIn(p, _keep)))
 			{
 				Begin(false);
+				_msSnap = msSnap;
 				_all = all;
 				_ph = Ph.Sell;
 				_sellTicks = 0;
@@ -111,11 +120,50 @@ namespace AiTerra
 			why = "";
 			if (!ToStore(p).Any()) { why = "nothing_to_store"; if (_ph == Ph.Sell) Finish("done", "卖完没东西要存"); return false; }
 			bool selling = _ph == Ph.Sell;
+			var savedMsSnap = _msSnap;
 			if (!selling) Begin(false);
+			_msSnap = savedMsSnap;
+			_reachOnly = reachOnly;
+			int radius = _radius;
+
+			// 优先走 MagicStorage(便携核心可达直接远程存,否则走到最近接口存入;核心存满后自动回落普通箱子)
+			if (!_msTried && MagicStorageCompat.Loaded)
+			{
+				var wantTypes = ToStore(p).Select(i => p.inventory[i].type).Distinct();
+				var target = MagicStorageOps.BestStoreTarget(p, radius, reachOnly, wantTypes, _msSnap);
+				if (target != null)
+				{
+					_msTried = true;
+					_viaMs = true;
+					_msHeartX = target.HeartX; _msHeartY = target.HeartY;
+					_msAccessX = target.AccessX; _msAccessY = target.AccessY;
+					_msRemote = target.IsRemote;
+					TidyNote(p);
+					if (_msRemote || MagicStorageOps.CanInteractTile2x2(p, _msAccessX, _msAccessY))
+					{
+						DiagLog.Write($"[stash] 走魔法存储存入({(_msRemote ? "便携:" + target.PortableName : $"接口({_msAccessX},{_msAccessY})")}) → 核心({_msHeartX},{_msHeartY}) 空{target.FreeSlots}格");
+						ExecuteMsStore(p);
+						return true;
+					}
+					DiagLog.Write($"[stash] 走去魔法存储接口({_msAccessX},{_msAccessY})(距{target.Dist}格) → 核心({_msHeartX},{_msHeartY}) 空{target.FreeSlots}格");
+					if (target.Dist > radius)
+						StartNote = (StartNote.Length > 0 ? StartNote + ";" : "") + $"前往家里的魔法存储接口 ({_msAccessX},{_msAccessY})(距 {target.Dist} 格)";
+					_ph = Ph.MsWalk;
+					_navRetry = 0; _hijackedThis = false; _navStarted = true;
+					RecedingNav.Start(_msAccessX, _msAccessY, RecedingNav.Mode.Reach, -ReachMargin);
+					return true;
+				}
+			}
+
+			return BeginStoreNormalChests(p, out why, reachOnly);
+		}
+
+		static bool BeginStoreNormalChests(Player p, out string why, bool reachOnly)
+		{
+			why = "";
 			int radius = _radius;
 			// 11-21 D2:以前箱子都满了也报 no_chest_nearby(家里明明有箱子),分开报:半径内没箱子 / 有箱子但都满了
 			// reachOnly(BagRoom 腾格子用):只用站着就够得着的箱子,不走路
-			_reachOnly = reachOnly;
 			var near = Nearby(p, radius).Where(c => !reachOnly || Reach.CanInteract(p, c.x, c.y)).ToList();
 			foreach (var c in near.Where(c => Free(c) > 0)) _chests.Enqueue((c.x, c.y));
 			// 11-28 鱼8:半径里的都满了,或者半径里一个箱子都没有(单人实测 radius:10 直接回 no_chest_nearby),
@@ -134,7 +182,7 @@ namespace AiTerra
 				why = near.Count == 0
 					? (reachOnly ? "no_chest_nearby: 站着够得着的地方没有箱子" : $"no_chest_nearby: {radius} 格内没有能用的箱子(上锁的、陷阱箱不算),放大到 {System.Math.Max(radius, WidenMax)} 格也没找到家里有空位的箱子。{NearestChestText(p)}{FullReport(p)}")
 					: $"chests_full: 附近 {near.Count} 个箱子都满了,要放新箱子或先清箱子。{FullReport(p)}。{ClearAdvice(p, near)}。{FullChestsText(near)}";
-				_ph = Ph.Done; Outcome = "failed"; Reason = why; return false;
+				_ph = Ph.Done; Outcome = _stored > 0 ? "done" : "failed"; Reason = why; return _stored > 0;
 			}
 			DiagLog.Write($"[stash] 存箱 {ToStore(p).Count()} 格 附近箱子{_chests.Count}个");
 			TidyNote(p);
@@ -163,7 +211,7 @@ namespace AiTerra
 			return BeginStore(p, out why, reachOnly: true);
 		}
 
-		public static bool StartTake(string name, int count, int radius, out string why, ChestFinder.TakeLookup serverLookup = null)
+		public static bool StartTake(string name, int count, int radius, out string why, ChestFinder.TakeLookup serverLookup = null, MagicStorageCompat.WorldSnapshot msSnap = null)
 		{
 			var p = Main.LocalPlayer;
 			why = p == null || !p.active || p.dead ? "no_player" : string.IsNullOrWhiteSpace(name) ? "no_name" : "";
@@ -171,19 +219,24 @@ namespace AiTerra
 
 			Begin(true);
 			ClearOnly();
+			_msSnap = msSnap ?? MagicStorageOps.CurrentSnapshot();
 			_want = name.Trim();
 			_count = count <= 0 ? int.MaxValue : count;
 			// 【先把名字落到一种物品上】(11-18 联机第四天 bug:/stash_take {name:"石块"} 按"名字包含"取,取成了猩红石块,只能传 id "3")。
 			// 一模一样的名字优先;只有包含的,对上一种就是它、好几种挑名字最短的那个,最短的也并列就报歧义列出候选
+			var msIds = new List<int>();
+			if (_msSnap?.Hearts != null)
+				foreach (var h in _msSnap.Hearts)
+					foreach (var e in h.Items) msIds.Add(e.Type);
 			int wt;
 			string amb = "";
 			if (serverLookup != null && serverLookup.Queried)
 			{
 				wt = serverLookup.WantType;
 				amb = serverLookup.Amb ?? "";
-				if (wt == 0) wt = PickType(AllChestItems(), _want, out amb);
+				if (wt == 0) wt = PickTypeByIds(AllChestItems().Select(i => i.type).Concat(msIds), _want, out amb);
 			}
-			else wt = PickType(AllChestItems(), _want, out amb);
+			else wt = PickTypeByIds(AllChestItems().Select(i => i.type).Concat(msIds), _want, out amb);
 			if (wt < 0) { why = amb; _ph = Ph.Done; Outcome = "failed"; Reason = why; return false; }
 			_wantType = wt;
 			if (wt > 0 && amb.Length > 0) DiagLog.Write($"[stash] 取 {_want}:{amb}");
@@ -201,18 +254,25 @@ namespace AiTerra
 				}
 				if (count > 0 && room < count) StartNote = $"背包只放得下 {room} 个 {nm}(要 {count} 个),会只取 {room} 个,剩下的留在箱子里;要全拿先腾格子";
 			}
+
+			// 优先检查 MagicStorage(命中先去魔法存储取,不够的再顺延去普通箱子补)
+			(int x, int y, int dist, int count)? msFar = null;
+			var msHit = wt > 0 && MagicStorageCompat.Loaded
+				? MagicStorageOps.FindTakeTarget(p, wt, radius, _msSnap, out msFar)
+				: null;
+
 			string wantKey = wt > 0 ? wt.ToString() : _want;
 			if (serverLookup != null && serverLookup.Queried)
 			{
 				foreach (var pos in serverLookup.Targets) _chests.Enqueue(pos);
 				if (_chests.Count > 0)
 					DiagLog.Write($"[stash] 取 {_want}:联机服务端直接命中 {_chests.Count} 个目标箱子");
-				else if (serverLookup.Far is { } far)
+				else if (msHit == null && serverLookup.Far is { } far)
 				{
 					why = $"not_in_chests_nearby: {_want} 在 ({far.x},{far.y}) 的箱子里,离人 {far.dist} 格,radius 给到 {far.dist + 5} 再取";
 					_ph = Ph.Done; Outcome = "failed"; Reason = why; return false;
 				}
-				else if (serverLookup.Unopened.Count > 0)
+				else if (msHit == null && serverLookup.Unopened.Count > 0)
 				{
 					// 附近已知储物箱都确认没有,只去开还没人打开过的箱子(不再重复盲翻已查过的家里箱子)
 					var un = serverLookup.Unopened.Take(TakeSearchTrips).ToList();
@@ -224,13 +284,8 @@ namespace AiTerra
 			else
 			{
 				foreach (var c in Nearby(p, radius).Where(c => Has(c, wantKey))) _chests.Enqueue((c.x, c.y));
-				// 【12-07 #11:/stash_take 神圣钥匙先回 not_in_chests,随后又取到】联机客户端没打开过的箱子里是空的(内容要开箱时服务器才发),
-				// 钥匙那个箱子这一局还没开过,判"箱子里没有";之后 /home_stash 在家开箱/快速堆叠,服务器把附近箱子内容发过来,再取就有了。
-				// 现在联机下已知的箱子里都没有、账上也没有时,不当场报没有:把半径内"看着全空"(多半是没同步过)的箱子由近到远排上,挨个打开看(最多 MaxTrips 个)
-				if (_chests.Count == 0 && Main.netMode == NetmodeID.MultiplayerClient && StashLedger.Find(p, wantKey) == null)
+				if (msHit == null && _chests.Count == 0 && Main.netMode == NetmodeID.MultiplayerClient && StashLedger.Find(p, wantKey) == null)
 				{
-					// 12-08 实测:克这边 19 个箱子里有 13 个"有内容但不全"(别人快速堆叠时同步过一部分),只挑全空的漏掉了装磁球的两个。
-					// 改成附近的箱子都排上:看着全空的先开,其余的随后,由近到远;这种找法上限放到 TakeSearchTrips 个
 					var near = Nearby(p, radius);
 					var unknown = near.Where(c => Main.chest[c.idx].item.All(it => it == null || it.IsAir))
 						.Concat(near.Where(c => !Main.chest[c.idx].item.All(it => it == null || it.IsAir)))
@@ -244,12 +299,34 @@ namespace AiTerra
 					}
 				}
 			}
+
+			if (msHit != null)
+			{
+				_msTried = true; _viaMs = true;
+				_msHeartX = msHit.HeartX; _msHeartY = msHit.HeartY;
+				_msAccessX = msHit.AccessX; _msAccessY = msHit.AccessY;
+				_msRemote = msHit.IsRemote;
+				if (_msRemote || MagicStorageOps.CanInteractTile2x2(p, _msAccessX, _msAccessY))
+				{
+					DiagLog.Write($"[stash] 从魔法存储取 {_want}({wt}) x{count}({(_msRemote ? "便携:" + msHit.PortableName : $"接口({_msAccessX},{_msAccessY})")},库存 {msHit.Count})");
+					ExecuteMsTake(p);
+					return true;
+				}
+				DiagLog.Write($"[stash] 走去魔法存储接口({_msAccessX},{_msAccessY})(距{msHit.Dist}格) 取 {_want}({wt}) x{count}");
+				_ph = Ph.MsWalk;
+				_navRetry = 0; _hijackedThis = false; _navStarted = true;
+				RecedingNav.Start(_msAccessX, _msAccessY, RecedingNav.Mode.Reach, -ReachMargin);
+				return true;
+			}
+
 			if (_chests.Count == 0)
 			{
-				// 附近没有不代表没存过。账上远处的箱子有就说在哪,调用方加大 radius 再取
-				why = StashLedger.Find(p, wantKey) is { } far
-					? $"not_in_chests_nearby: {_want} 在 ({far.x},{far.y}) 的箱子里,离人 {far.dist} 格,radius 给到 {far.dist + 5} 再取"
-					: "not_in_chests";
+				if (msFar is { } mf)
+					why = $"not_in_chests_nearby: {_want} 在魔法存储接口 ({mf.x},{mf.y}) 里有 {mf.count} 个,离人 {mf.dist} 格,radius 给到 {mf.dist + 5} 再取";
+				else
+					why = StashLedger.Find(p, wantKey) is { } far
+						? $"not_in_chests_nearby: {_want} 在 ({far.x},{far.y}) 的箱子里,离人 {far.dist} 格,radius 给到 {far.dist + 5} 再取"
+						: "not_in_chests";
 				_ph = Ph.Done; Outcome = "failed"; Reason = why; return false;
 			}
 			DiagLog.Write($"[stash] 取 {_want}{(wt > 0 ? $"→{Lang.GetItemNameValue(wt)}({wt})" : "")} x{count} 有{_chests.Count}个箱子");
@@ -353,6 +430,7 @@ namespace AiTerra
 			_quickStacked = false; _idx = -1; _qsBefore = null; LastQuickStack = ""; LastTidy = "";
 			_tried.Clear(); _reachOnly = false; _widened = false; _widenedTo = 0; _reopen = 0;
 			_takeFull = false; _takeHave0 = 0; StartNote = ""; _navRetry = 0; _navHijack = ""; _navStarted = false;
+			_viaMs = false; _msRemote = false; _msTried = false; _msSeq = 0; _msWaitTicks = 0; _msSentSlots = null; _msSnap = null;
 			Outcome = "running";
 			Reason = "";
 		}
@@ -383,6 +461,16 @@ namespace AiTerra
 				if (SellJob.SoldText.Length > 0) _sellNote += $";卖掉 {SellJob.SoldText},得 {Shop.Coins(SellJob.Gained)}";
 				DiagLog.Write($"[stash] {_sellNote},接着存箱");
 				if (!BeginStore(p, out string sw) && _ph == Ph.Sell) Finish("failed", sw);
+				return;
+			}
+			if (_ph == Ph.MsWalk)
+			{
+				TickMsWalk(p);
+				return;
+			}
+			if (_ph == Ph.MsWait)
+			{
+				TickMsWait(p);
 				return;
 			}
 			if (_ph == Ph.Walk)
@@ -477,6 +565,242 @@ namespace AiTerra
 				if (_taking && _taken >= _count) _step = _work.Count;
 			}
 			if (_step >= _work.Count && _openTicks >= (_taking ? 30 : MinOpenTicks)) EndWork(p);
+		}
+
+		// ───── MagicStorage 寻路 / 执行 / 等待回包 ─────
+
+		static void TickMsWalk(Player p)
+		{
+			if (_navStarted && RecedingNav.Active && (RecedingNav.RequestedWx != _msAccessX || RecedingNav.RequestedWy != _msAccessY))
+			{
+				if (_navHijack.Length == 0 || !_navHijack.Contains($"({RecedingNav.RequestedWx},{RecedingNav.RequestedWy})"))
+				{
+					string who = StashGuard.RecentNav();
+					_navHijack = $"去魔法存储 ({_msAccessX},{_msAccessY}) 的寻路被换成去 ({RecedingNav.RequestedWx},{RecedingNav.RequestedWy}){(who.Length > 0 ? "(" + who + ")" : "")}";
+					DiagLog.Write("[stash] " + _navHijack + ",等它走完再接着去");
+				}
+				_hijackedThis = true;
+				return;
+			}
+			if (RecedingNav.Active) return;
+			if (_navStarted && !MagicStorageOps.CanInteractTile2x2(p, _msAccessX, _msAccessY) && (RecedingNav.LastStop == "stopped" || _hijackedThis) && _navRetry < MaxNavRetry)
+			{
+				_navRetry++; _hijackedThis = false;
+				if (RecedingNav.LastStop == "stopped" && _navHijack.Length == 0)
+					_navHijack = $"去魔法存储 ({_msAccessX},{_msAccessY}) 的寻路被停掉过";
+				RecedingNav.Start(_msAccessX, _msAccessY, RecedingNav.Mode.Reach, -ReachMargin);
+				return;
+			}
+			if (!MagicStorageOps.CanInteractTile2x2(p, _msAccessX, _msAccessY))
+			{
+				DiagLog.Write($"[stash] 魔法存储接口({_msAccessX},{_msAccessY})够不着:{RecedingNav.LastStop},回退普通箱子");
+				if (_taking) Next(p);
+				else BeginStoreNormalChests(p, out _, _reachOnly);
+				return;
+			}
+			if (_taking) ExecuteMsTake(p);
+			else ExecuteMsStore(p);
+		}
+
+		static void ExecuteMsStore(Player p)
+		{
+			var slots = ToStore(p).ToList();
+			if (slots.Count == 0) { Finish("done", "魔法存储:没有要存的物品"); return; }
+
+			if (Main.netMode != NetmodeID.MultiplayerClient)
+			{
+				if (!MagicStorageCompat.TryGetHeart(_msHeartX, _msHeartY, out var heart))
+				{
+					DiagLog.Write($"[stash] 单机找不到核心({_msHeartX},{_msHeartY}),回退普通箱子");
+					BeginStoreNormalChests(p, out _, _reachOnly);
+					return;
+				}
+				var items = slots.Select(s => p.inventory[s]).ToList();
+				var moved = MagicStorageCompat.DepositItemsAuthority(heart, p, items);
+				foreach (var m in moved)
+				{
+					_stored++;
+					_moved[m.name] = _moved.GetValueOrDefault(m.name) + m.stack;
+				}
+				if (moved.Count > 0)
+				{
+					_used++;
+					Terraria.Audio.SoundEngine.PlaySound(SoundID.Grab);
+					Recipe.FindRecipes();
+					MagicStorageNet.MaybeRefreshCacheAsync(0);
+				}
+				if (ToStore(p).Any())
+				{
+					DiagLog.Write($"[stash] 魔法存储核心({_msHeartX},{_msHeartY})已满,还有 {ToStore(p).Count()} 格未存,回退普通箱子");
+					BeginStoreNormalChests(p, out _, _reachOnly);
+					return;
+				}
+				Finish("done", _msRemote ? "通过便携核心存入魔法存储" : "已存入魔法存储");
+				return;
+			}
+
+			var batch = new List<(int slot, Item item)>(slots.Count);
+			_msSentSlots = new List<(int slot, int type, int stack)>(slots.Count);
+			foreach (int s in slots)
+			{
+				var it = p.inventory[s];
+				if (it == null || it.IsAir) continue;
+				batch.Add((s, it.Clone()));
+				_msSentSlots.Add((s, it.type, it.stack));
+			}
+			if (batch.Count == 0) { Finish("done", ""); return; }
+			_msSeq = MagicStorageNet.SendDepositAsync(_msHeartX, _msHeartY, batch);
+			_msWaitTicks = 0;
+			_ph = Ph.MsWait;
+		}
+
+		static void ExecuteMsTake(Player p)
+		{
+			if (_wantType <= 0) { Next(p); return; }
+			int room = RoomFor(p, _wantType);
+			if (room <= 0) { _takeFull = true; Finish(_taken > 0 ? "partial" : "failed", TakeLedger(p)); return; }
+			int wantNow = System.Math.Min(_count - _taken, room);
+			if (wantNow <= 0) { Finish("done", TakeLedger(p)); return; }
+
+			if (Main.netMode != NetmodeID.MultiplayerClient)
+			{
+				if (!MagicStorageCompat.TryGetHeart(_msHeartX, _msHeartY, out var heart))
+				{
+					DiagLog.Write($"[stash] 单机找不到核心({_msHeartX},{_msHeartY}),回退普通箱子");
+					Next(p);
+					return;
+				}
+				var got = MagicStorageCompat.WithdrawAuthority(heart, p, _wantType, wantNow);
+				ApplyMsWithdrawn(p, got, heart);
+				MagicStorageNet.MaybeRefreshCacheAsync(0);
+				AfterMsTake(p);
+				return;
+			}
+
+			_msSeq = MagicStorageNet.SendWithdrawAsync(_msHeartX, _msHeartY, _wantType, wantNow);
+			_msWaitTicks = 0;
+			_ph = Ph.MsWait;
+		}
+
+		static void TickMsWait(Player p)
+		{
+			if (++_msWaitTicks > MsWaitTimeoutTicks)
+			{
+				DiagLog.Write("[stash] 魔法存储服务端回包超时,安全回退普通箱子");
+				if (_taking) Next(p);
+				else BeginStoreNormalChests(p, out _, _reachOnly);
+				return;
+			}
+
+			if (!_taking)
+			{
+				if (!MagicStorageNet.TryTakeReply<MagicStorageNet.DepositReply>(_msSeq, out var rep)) return;
+				if (!rep.Ok)
+				{
+					DiagLog.Write($"[stash] 魔法存储存入失败({rep.Error}),回退普通箱子");
+					BeginStoreNormalChests(p, out _, _reachOnly);
+					return;
+				}
+				var leftBySlot = new Dictionary<int, Item>();
+				foreach (var l in rep.Leftovers) leftBySlot[l.slot] = l.leftover;
+				if (_msSentSlots != null)
+				{
+					foreach (var (slot, type, stack) in _msSentSlots)
+					{
+						if (slot < 0 || slot >= p.inventory.Length) continue;
+						var cur = p.inventory[slot];
+						if (cur == null || cur.IsAir || cur.type != type) continue;
+						if (leftBySlot.TryGetValue(slot, out var rem) && rem != null && !rem.IsAir)
+							p.inventory[slot] = rem;
+						else
+							p.inventory[slot].TurnToAir();
+						NetMessage.SendData(MessageID.SyncEquipment, -1, -1, null, p.whoAmI, slot);
+					}
+				}
+				foreach (var m in rep.Moved)
+				{
+					_stored++;
+					string nm = Lang.GetItemNameValue(m.type);
+					if (string.IsNullOrEmpty(nm)) nm = m.name;
+					_moved[nm] = _moved.GetValueOrDefault(nm) + m.stack;
+				}
+				if (rep.Moved.Count > 0)
+				{
+					_used++;
+					Terraria.Audio.SoundEngine.PlaySound(SoundID.Grab);
+					Recipe.FindRecipes();
+					MagicStorageNet.MaybeRefreshCacheAsync(0);
+				}
+				if (ToStore(p).Any())
+				{
+					DiagLog.Write($"[stash] 魔法存储核心({_msHeartX},{_msHeartY})已满,还有 {ToStore(p).Count()} 格未存,回退普通箱子");
+					BeginStoreNormalChests(p, out _, _reachOnly);
+					return;
+				}
+				Finish("done", _msRemote ? "通过便携核心存入魔法存储" : "已存入魔法存储");
+			}
+			else
+			{
+				if (!MagicStorageNet.TryTakeReply<MagicStorageNet.WithdrawReply>(_msSeq, out var rep)) return;
+				if (!rep.Ok)
+				{
+					DiagLog.Write($"[stash] 魔法存储取出失败({rep.Error}),回退普通箱子");
+					Next(p);
+					return;
+				}
+				ApplyMsWithdrawn(p, rep.Items, null);
+				MagicStorageNet.MaybeRefreshCacheAsync(0);
+				AfterMsTake(p);
+			}
+		}
+
+		static void ApplyMsWithdrawn(Player p, List<Item> items, object localHeart)
+		{
+			if (items == null || items.Count == 0) return;
+			_used++;
+			bool any = false;
+			foreach (var it in items)
+			{
+				if (it == null || it.IsAir || it.stack <= 0) continue;
+				string nm = it.Name;
+				int t = it.type;
+				int put = MagicStorageCompat.PutIntoInventory(p, it, out var leftover);
+				if (put > 0)
+				{
+					any = true;
+					_taken += put;
+					_moved[nm] = _moved.GetValueOrDefault(nm) + put;
+					ActionTags.Count("获取", t, put, nm);
+				}
+				if (leftover != null && !leftover.IsAir && leftover.stack > 0)
+				{
+					_takeFull = true;
+					// 放不下的退回魔法存储,避免丢在地上
+					if (localHeart != null)
+						MagicStorageCompat.DepositItemsAuthority(localHeart, p, new List<Item> { leftover });
+					else if (Main.netMode == NetmodeID.MultiplayerClient)
+						MagicStorageNet.SendDepositAsync(_msHeartX, _msHeartY, new List<(int, Item)> { (-1, leftover) });
+					else
+						p.QuickSpawnItem(p.GetSource_Misc("aiterra_ms_overflow"), leftover, leftover.stack);
+				}
+			}
+			if (any)
+			{
+				Terraria.Audio.SoundEngine.PlaySound(SoundID.Grab);
+				Recipe.FindRecipes();
+			}
+		}
+
+		static void AfterMsTake(Player p)
+		{
+			bool named = _pick == null;
+			if (_taken >= _count) { Finish("done", TakeLedger(p)); return; }
+			if (named && _takeFull) { Finish(_taken > 0 ? "partial" : "failed", TakeLedger(p)); return; }
+			if (_chests.Count > 0) { Next(p); return; }
+			Finish(_taken > 0 ? (named && _count != int.MaxValue && _taken < _count ? "partial" : "done") : "failed",
+				_taken > 0
+					? TakeLedger(p) + (_count != int.MaxValue && _taken < _count ? ";魔法存储里只有这么多" : "")
+					: $"魔法存储里没取到 {_want}");
 		}
 
 		static int StepEvery() => System.Math.Clamp((MaxOpenTicks - 60) / System.Math.Max(1, _work.Count), MinStepTicks, MaxStepTicks);
@@ -933,8 +1257,8 @@ namespace AiTerra
 		// 【只有带在身上才有用的】(11-25 鱼 六.1 / 克:虚空袋被 tb_stash 存进家里箱子,/void_bag 只报 no_void_bag;暗影钥匙也被 all 存走,开暗影箱时找不到)。
 		// 虚空袋(开/关两种)、暗影钥匙、金钥匙:all 也不存
 		// 11-30 传奇档第 22 条:鲸尾结(Ai娘皮肤的钓鱼饵,不消耗)也是。它的 bait 在小鲸鱼被抱去开存钱罐时会变 0,"鱼饵留身上"那条认不出它
-		public static bool BodyOnly(Item it) => it != null && !it.IsAir && it.type is ItemID.VoidLens or ItemID.ClosedVoidBag or ItemID.ShadowKey or ItemID.GoldenKey
-			|| TailFish.IsKnot(it);
+		public static bool BodyOnly(Item it) => it != null && !it.IsAir && (it.type is ItemID.VoidLens or ItemID.ClosedVoidBag or ItemID.ShadowKey or ItemID.GoldenKey
+			|| TailFish.IsKnot(it) || MagicStorageCompat.IsPortableOrLocator(it));
 
 		// all 模式也留身上的战斗消耗品:回血药(healLife,含治疗药水/蘑菇这类能吃回血的)、回魔药、鱼饵
 		public static bool AllKeeps(Item it) => it != null && !it.IsAir && (it.healLife > 0 || it.healMana > 0 || it.bait > 0);
@@ -1189,6 +1513,7 @@ namespace AiTerra
 			  .Append(",\"nav_note\":\"").Append(HttpServerSystem.JsonEscPublic(_navHijack)).Append('"')
 			  .Append(",\"reason\":\"").Append(HttpServerSystem.JsonEscPublic(Reason)).Append('"')
 			  .Append(",\"phase\":\"").Append(_ph).Append('"')
+			  .Append(",\"via_magic_storage\":").Append(_viaMs ? "true" : "false")
 			  .Append(",\"sell_first\":\"").Append(HttpServerSystem.JsonEscPublic(_sellNote)).Append('"')
 			  // 点名只存的那几样(11-19 鱼 bug 2),没给是 []
 			  .Append(",\"only\":[").Append(string.Join(",", _onlyNames.Select(k => "\"" + HttpServerSystem.JsonEscPublic(k) + "\""))).Append(']')
@@ -1213,8 +1538,12 @@ namespace AiTerra
 				string items = string.Join(",", totals.Select(kv => "\"" + HttpServerSystem.JsonEscPublic(kv.Key) + "\":" + kv.Value));
 				return $"{{\"x\":{c.x},\"y\":{c.y},\"free\":{Free(c)},\"items\":{{{items}}}}}";
 			});
+			string msJson = MagicStorageOps.StashListArrayJson(p, MagicStorageOps.CurrentSnapshot(), "", radius, null);
 			string note = live ? "" : ",\"note\":\"联机:服务器查询未响应(服务器 AiTerra 可能是旧版),以下内容是本机上次打开各箱子时看到的,未打开过的会显示为空,请勿当作空箱子;要取东西直接 /stash_take\"";
-			return "{\"ok\":true,\"live\":" + (live ? "true" : "false") + note + ",\"chests\":[" + string.Join(",", parts) + "]}";
+			return "{\"ok\":true,\"live\":" + (live ? "true" : "false") + note
+				+ ",\"chests\":[" + string.Join(",", parts) + "]"
+				+ (msJson != "[]" ? ",\"magic_storage\":" + msJson : "")
+				+ "}";
 		}
 	}
 }

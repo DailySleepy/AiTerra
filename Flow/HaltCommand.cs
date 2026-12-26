@@ -96,6 +96,7 @@ namespace AiTerra
 			yield return () => PylonBuy.Stop(why);
 			yield return () => PylonTravel.Stop(why);
 			yield return () => StationPlace.Stop(why);
+			yield return () => MagicStationJob.Stop(why);
 			yield return () => SummonJob.Stop(why);
 			yield return () => MimicSummon.Stop(why);   // 召宝箱怪(11-19):钥匙放进去还没关箱的先拿回来
 			yield return () => LootSweep.Stop(why);

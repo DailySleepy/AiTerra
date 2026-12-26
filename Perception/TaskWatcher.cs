@@ -88,6 +88,7 @@ namespace AiTerra
 			// 11-24 主播:"做完晶塔后就愣在原地,tb_wait 直接就是 110 秒"。这些任务以前做完不发 task_done,
 			// 鱼 tb_wait 等不到结束只能等满。名字和发起它的接口路径一样(/pylon_place 也是 place_station)
 			new("place_station", () => StationPlace.IsRunning ? "running" : StationPlace.Outcome, () => StationPlace.Reason),
+			new("ms_station", () => MagicStationJob.IsRunning ? "running" : MagicStationJob.Outcome, () => MagicStationJob.Reason),
 			new("pylon_buy", () => PylonBuy.IsRunning ? "running" : PylonBuy.Outcome, () => PylonBuy.Reason),
 			new("pylon_go", () => PylonTravel.IsRunning ? "running" : PylonTravel.Outcome, () => PylonTravel.Reason),
 			new("reforge", () => ReforgeJob.IsRunning ? "running" : ReforgeJob.Outcome, () => ReforgeJob.Reason),

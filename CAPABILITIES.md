@@ -356,6 +356,8 @@
 | `POST /summon_tp` | `on` | 召出 boss 后自动传到队友身边 |
 | `POST /team_bomb` | `on` | 队友的爆炸物不伤自己 |
 | `POST /ig_bags` | `op`(list/share/withdraw/auto/deposit)、`what`(potion/banner) | 「更好的体验」模组的药水袋 / 旗帜盒收纳(需加载该模组) |
+| `POST /ms_status` | — | MagicStorage(魔法存储)核心坐标、容量、制作单元与已放工作台、背包便携核心状态(需加载 MagicStorage;`/stash`、`/home_stash`、`/stash_take`、`/stash_list`、`/stash_chests`、`/craft` 已自动适配) |
+| `POST /ms_station` | `op`(list/deposit/withdraw)、`item`(工作台名或 id)、`x`/`y`(可选制作单元坐标) | 查看或向魔法制作单元放入/取出工作台。`/ms_station_status`、`/ms_station_stop`(task=ms_station) |
 
 ## 11. 配置开关
 

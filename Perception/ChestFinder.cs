@@ -198,7 +198,9 @@ namespace AiTerra
 			if (!p.useVoidBag()) Bank(p.bank4.item, "虚空袋", "虚空袋没开自动用,先把它打开或拿出来");
 			try
 			{
-				int inChests = StashLedger.CountInChests(p, key);
+				if (MagicStorageOps.FindAnywhere(p, key) is { } msAt)
+					where.Add($"魔法存储核心 ({msAt.heartX},{msAt.heartY}) 里有 {msAt.count} 把(距 {msAt.dist} 格),用 /stash_take 拿(name=" + Lang.GetItemNameValue(key) + ")");
+				int inChests = StashLedger.CountInChests(p, key) - MagicStorageOps.CountStored(key);
 				if (inChests > 0)
 				{
 					var at = StashLedger.Find(p, Lang.GetItemNameValue(key));
@@ -511,6 +513,7 @@ namespace AiTerra
 
 		public static string QueryStashList(int radius)
 		{
+			var msSnap = MagicStorageCompat.Loaded ? MagicStorageNet.QuerySnapshotSync(includeItems: true) : null;
 			if (Main.netMode != NetmodeID.MultiplayerClient)
 				return HttpServerSystem.OnMain(() => Stash.ListJson(radius), out string js, 2500) ? js : "{\"ok\":false,\"error\":\"game_busy\"}";
 			var (raw, err) = FetchStash(PkStashList, radius.ToString());
@@ -542,12 +545,18 @@ namespace AiTerra
 					}
 					parts.Add($"{{\"x\":{c.X},\"y\":{c.Y},\"free\":{c.Free},\"items\":{ItemsObj(totals)}}}");
 				}
-				return "{\"ok\":true,\"live\":true" + (raw.Truncated ? ",\"truncated\":true" : "") + ",\"chests\":[" + string.Join(",", parts) + "]}";
+				string msJson = MagicStorageOps.StashListArrayJson(Main.LocalPlayer, msSnap, "", radius, null);
+				return "{\"ok\":true,\"live\":true"
+					+ (raw.Truncated ? ",\"truncated\":true" : "")
+					+ ",\"chests\":[" + string.Join(",", parts) + "]"
+					+ (msJson != "[]" ? ",\"magic_storage\":" + msJson : "")
+					+ "}";
 			}, out string outJs, 2500) ? outJs : "{\"ok\":false,\"error\":\"game_busy\"}";
 		}
 
 		public static (int code, string body) QueryStashChests(string name)
 		{
+			var msSnap = MagicStorageCompat.Loaded ? MagicStorageNet.QuerySnapshotSync(includeItems: true) : null;
 			if (Main.netMode != NetmodeID.MultiplayerClient)
 			{
 				return HttpServerSystem.OnMain(() =>
@@ -592,12 +601,15 @@ namespace AiTerra
 					if (filter && items.Count == 0) continue;
 					parts.Add($"{{\"x\":{c.X},\"y\":{c.Y},\"dist\":{c.Dist},\"free\":{c.Free},\"items\":{ItemsObj(items)}}}");
 				}
+				string msJson = MagicStorageOps.StashListArrayJson(Main.LocalPlayer, msSnap, name, null, total);
 				var sb = new StringBuilder("{\"ok\":true,\"live\":true")
 					.Append(raw.Truncated ? ",\"truncated\":true" : "")
 					.Append(",\"recorded\":").Append(raw.Recorded)
 					.Append(",\"count\":").Append(parts.Count)
 					.Append(",\"total\":").Append(ItemsObj(total))
-					.Append(",\"chests\":[").Append(string.Join(",", parts)).Append("]}");
+					.Append(",\"chests\":[").Append(string.Join(",", parts)).Append("]")
+					.Append(msJson != "[]" ? ",\"magic_storage\":" + msJson : "")
+					.Append("}");
 				return (200, sb.ToString());
 			}, out var outRes, 2500) ? outRes : (503, "{\"ok\":false,\"error\":\"game_busy\"}");
 		}

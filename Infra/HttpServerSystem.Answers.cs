@@ -317,10 +317,15 @@ namespace AiTerra
 		// 不该合的两种情况(force:true 跳过):200 格内已有同种制作台(11-06 主播:别重复放);生命/魔力水晶已经吃满(11-24)
 		static string CraftRefusalJson(int target, string hintJson)
 		{
-			if (StationPlace.IsStation(target, out int stationTile)
-				&& StationPlace.FindExisting(Main.LocalPlayer, stationTile, StationPlace.ExistRadius) is { } near)
-				return "{\"ok\":false,\"error\":\"station_exists\",\"item_id\":" + target + ",\"at\":[" + near.x + "," + near.y + "],\"dist\":" + near.dist
-					+ ",\"tile\":" + QuoteEsc(near.name) + ",\"note\":\"" + StationPlace.ExistRadius + " 格内已经有了,走过去用;真要再做一个加 force:true\"" + hintJson + "}";
+			if (StationPlace.IsStation(target, out int stationTile))
+			{
+				if (StationPlace.FindExisting(Main.LocalPlayer, stationTile, StationPlace.ExistRadius) is { } near)
+					return "{\"ok\":false,\"error\":\"station_exists\",\"item_id\":" + target + ",\"at\":[" + near.x + "," + near.y + "],\"dist\":" + near.dist
+						+ ",\"tile\":" + QuoteEsc(near.name) + ",\"note\":\"" + StationPlace.ExistRadius + " 格内已经有了,走过去用;真要再做一个加 force:true\"" + hintJson + "}";
+				if (MagicStorageOps.FindStationInCraftingAccess(Main.LocalPlayer, stationTile) is { } msSt)
+					return "{\"ok\":false,\"error\":\"station_exists\",\"item_id\":" + target + ",\"at\":[" + msSt.x + "," + msSt.y + "],\"dist\":" + msSt.dist
+						+ ",\"tile\":" + QuoteEsc(msSt.name) + ",\"note\":\"魔法制作单元里已经有这个工作台了,走到制作单元旁即可直接 /craft;真要再做一个加 force:true\"" + hintJson + "}";
+			}
 
 			bool crystal = target == ItemID.ManaCrystal || target == ItemID.LifeCrystal;
 			if (!crystal || Main.LocalPlayer is not { } me || !AutoConsume.Maxed(me, target)) return null;
@@ -341,6 +346,34 @@ namespace AiTerra
 				return "{\"name\":" + QuoteEsc(m.Name) + ",\"count\":" + m.Count + prefix + "}";
 			});
 			return ",\"made\":" + QuoteEsc(CraftCoordinator.MadeNames()) + ",\"made_items\":[" + string.Join(",", entries) + "]";
+		}
+
+		// 魔法存储合成成功/失败回包(保持与 CraftAnswer 同口径字段,额外带 via="magic_storage" 与 to_storage)
+		static (int Status, string Body) MagicCraftAnswer(int target, int amount, MagicStationJob.CraftSyncResult ms)
+		{
+			string hint = StationPlace.Hint(target);
+			string hintJson = hint.Length == 0 ? "" : ",\"hint\":" + QuoteEsc(hint);
+			var tail = new StringBuilder()
+				.Append(",\"via\":\"magic_storage\"")
+				.Append(",\"to_storage\":").Append(ms.ToStorage ? "true" : "false")
+				.Append(ms.Remote ? ",\"remote\":true" : "")
+				.Append(",\"wanted\":").Append(amount)
+				.Append(",\"overflow\":").Append(ms.Overflow)
+				.Append(",\"stop\":").Append(QuoteEsc(ms.Stop))
+				.Append(",\"free_slots\":").Append(ms.FreeSlots)
+				.Append(hintJson)
+				.Append(CraftMadeItemsJson());
+			if (ms.Crafted > 0 && !ms.ToStorage && AutoConsume.IsUpgrade(target))
+				tail.Append(",\"note\":").Append(QuoteEsc(AutoConsume.Enabled
+					? "自动用消耗品(/auto_consume)开着:闲着时一两秒内会自己吃掉,不用再 /use_item"
+					: "自动用消耗品关着,要 /use_item 吃"));
+			string extra = tail.ToString();
+			if (ms.Crafted >= amount)
+				return (200, "{\"ok\":true,\"crafted\":" + ms.Crafted + ",\"in_slot\":" + ms.InSlot + extra + "}");
+			if (ms.Crafted > 0)
+				return (200, "{\"ok\":false,\"error\":\"partial\",\"crafted\":" + ms.Crafted + ",\"in_slot\":" + ms.InSlot + extra + "}");
+			string err = string.IsNullOrEmpty(ms.Error) ? "not_available" : ms.Error;
+			return (200, "{\"ok\":false,\"error\":" + QuoteEsc(err) + ",\"crafted\":0,\"item_id\":" + target + extra + "}");
 		}
 
 		// ═════════════ 穿戴 ═════════════

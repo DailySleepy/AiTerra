@@ -255,6 +255,8 @@ namespace AiTerra
 			// 11-30 传奇档 bug 4:自动拾取关了一整晚没人发现(观众问「小克为什么不捡小雪怪皮毛」才查到)
 			string lootOff = LootPickup.OffText();
 			if (lootOff.Length > 0) sb.Append("【注意】").Append(lootOff).Append('\n');
+			string msBrief = MagicStorageOps.SituationBrief(p);
+			if (!string.IsNullOrEmpty(msBrief)) sb.Append("【仓库】").Append(msBrief).Append('\n');
 			// 颠倒世界的分层(11-29,见 Terrain/RemixLayers.cs):只讲事实
 			if (Main.remixWorld)
 				sb.Append("【颠倒世界】家在地狱空洞(").Append(global::AiTerra.Terrain.RemixLayers.BandTop).Append("行以下,出生点那层);顶上 ").Append((int)Main.worldSurface)

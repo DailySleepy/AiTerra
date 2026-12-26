@@ -43,6 +43,10 @@ namespace AiTerra
 			"/chest_purge_stop" => SegKit.Reply(SegKit.MainStop(() => ChestPurge.Stop())),
 			"/stash_stop" => SegKit.Reply(SegKit.MainStop(() => Stash.Stop())),
 			"/stash_list" => SegB.StashList(payload),
+			"/ms_status" => SegB.MagicStorageStatus(),
+			"/ms_station" => SegB.MagicStorageStation(payload),
+			"/ms_station_status" => SegKit.Reply(SegKit.MainOr(MagicStationJob.StatusJson, SegKit.Running)),
+			"/ms_station_stop" => SegKit.Reply(SegKit.MainStop(() => MagicStationJob.Stop())),
 			"/loot" => SegB.Loot(payload),
 			"/banners" => SegB.Banners(payload),
 			"/quick_respawn" => SegB.QuickRespawnSwitch(payload),
@@ -450,9 +454,12 @@ namespace AiTerra
 				ChestFinder.TakeLookup lookup = !store && Main.netMode == Terraria.ID.NetmodeID.MultiplayerClient
 					? ChestFinder.LookupStashTake(take, radius)
 					: null;
+				MagicStorageCompat.WorldSnapshot msSnap = MagicStorageCompat.Loaded
+					? MagicStorageNet.QuerySnapshotSync(includeItems: true)
+					: null;
 				bool Go(out string why) => store
-					? Stash.Start(radius, keep, out why, all, sellFirst, only)
-					: Stash.StartTake(take, takeCount, radius, out why, lookup);
+					? Stash.Start(radius, keep, out why, all, sellFirst, only, msSnap)
+					: Stash.StartTake(take, takeCount, radius, out why, lookup, msSnap);
 				string why = "";
 				if (!OnMain(() => Go(out why), out bool started)) return Reply(SegKit.Busy);
 				if (!started) return Reply(SegKit.Fail(why));
@@ -538,6 +545,33 @@ namespace AiTerra
 			{
 				int radius = BodyInt(payload, "radius") ?? 80;
 				return Reply(ChestFinder.QueryStashList(radius));
+			}
+
+			// MagicStorage 状态查询:核心坐标、容量、制作单元与已放工作台、背包便携访问器
+			internal static (int, string) MagicStorageStatus()
+			{
+				if (!MagicStorageCompat.Loaded)
+					return Reply("{\"ok\":true,\"loaded\":false,\"hearts\":[],\"portables\":[]}");
+				var snap = MagicStorageNet.QuerySnapshotSync(includeItems: true);
+				return Reply(SegKit.MainOr(() => MagicStorageOps.StatusJson(Main.LocalPlayer, snap), SegKit.Busy));
+			}
+
+			// MagicStorage 制作单元工作台管理:{"op":"list"|"deposit"|"withdraw","item":"名字或id","x":...,"y":...}
+			internal static (int, string) MagicStorageStation(string payload)
+			{
+				if (!MagicStorageCompat.Loaded) return Reply(SegKit.Fail("no_magic_storage"));
+				string op = (BodyStr(payload, "op") ?? "list").Trim().ToLowerInvariant();
+				var snap = MagicStorageNet.QuerySnapshotSync(includeItems: false);
+				if (op == "list")
+					return Reply(SegKit.MainOr(() => MagicStorageOps.StatusJson(Main.LocalPlayer, snap), SegKit.Busy));
+				string item = BodyInt(payload, "item") is int iid ? iid.ToString()
+					: BodyInt(payload, "id") is int iid2 ? iid2.ToString()
+					: (BodyStr(payload, "item") ?? BodyStr(payload, "name") ?? "").Trim();
+				if (item.Length == 0)
+					return Reply(SegKit.Fail("no_item: deposit/withdraw 必须提供 item(工作台名或 id)"), 400);
+				int? x = BodyInt(payload, "x"), y = BodyInt(payload, "y");
+				return Reply(SegKit.MainStart((out string why) => MagicStationJob.Start(op, item, x, y, snap, out why),
+					"{\"ok\":true,\"started\":true,\"note\":\"poll /ms_station_status 或等 task_done(task=ms_station)\"}"));
 			}
 
 			// 闲着时捡掉落,默认开。
@@ -776,14 +810,58 @@ namespace AiTerra
 				SegKit.Raw("target", ItemUseCoordinator.TargetJson()));
 
 			// 参数名放宽(11-16 bug 10):item_id / id 填数字;item_name / item / name 填名字(纯数字也当 id);amount / count 都认
+			// 扩展(MagicStorage):source="auto"(默认)|"vanilla"|"magic_storage"; to_storage=true 直接把产物存回魔法存储核心
 			internal static (int, string) Craft(string payload)
 			{
 				var req = SegParse.CraftArgs(payload);
+				string source = (BodyStr(payload, "source") ?? "auto").Trim().ToLowerInvariant();
+				bool toStorage = SegKit.Says(payload, "to_storage", "true");
 				// 11-26 P0-3:刚 /shimmer 拆完马上合,材料还没进包;等微光产物收完(最多 6 秒)
 				int waited = ShimmerItems.WaitSettled(6000);
 				if (waited > 0) DiagLog.Write($"[craft] 等微光产物进包等了 {waited}ms 再合");
-				if (OnMain(() => CraftAnswer(req.Id, req.Name, req.Amount, req.Force), out var answer)) return answer;
-				return Reply("{\"ok\":false,\"error\":\"game_busy\",\"detail\":\"主线程没响应,游戏可能暂停了,这次什么都没合\"}", 503);
+
+				bool forceMs = source is "magic_storage" or "ms" or "storage" || toStorage;
+				if (forceMs && MagicStorageCompat.Loaded)
+				{
+					int target = -1;
+					string refusal = null;
+					if (!OnMain(() =>
+					{
+						target = req.Id >= 0 ? req.Id : req.Name.Length > 0 ? ResolveItemName(req.Name) : -1;
+						if (target < 0) return false;
+						string hint = StationPlace.Hint(target);
+						string hintJson = hint.Length == 0 ? "" : ",\"hint\":" + Q(hint);
+						if (!req.Force) refusal = CraftRefusalJson(target, hintJson);
+						return true;
+					}, out bool resolved))
+						return Reply("{\"ok\":false,\"error\":\"game_busy\",\"detail\":\"主线程没响应,游戏可能暂停了,这次什么都没合\"}", 503);
+					if (!resolved)
+						return OnMain(() => CraftUnknownAnswer(req.Name, req.Name.Length > 0), out var unk) ? unk : Reply(SegKit.Busy, 503);
+					if (refusal != null) return Reply(refusal);
+					var ms = MagicStationJob.CraftSync(target, req.Amount, toStorage, explicitMs: true);
+					return OnMain(() => MagicCraftAnswer(target, req.Amount, ms), out var msAns) ? msAns : Reply(SegKit.Busy, 503);
+				}
+
+				if (!OnMain(() => CraftAnswer(req.Id, req.Name, req.Amount, req.Force), out var answer))
+					return Reply("{\"ok\":false,\"error\":\"game_busy\",\"detail\":\"主线程没响应,游戏可能暂停了,这次什么都没合\"}", 503);
+
+				// source=auto 且原版没合成出来(缺料或缺台子):尝试魔法存储制作单元合成,或在回包里附带制作单元坐标提示
+				if (source != "vanilla" && MagicStorageCompat.Loaded && answer.Status == 200
+					&& answer.Body.Contains("\"crafted\":0")
+					&& (answer.Body.Contains("\"error\":\"not_available\"") || answer.Body.Contains("\"error\":\"missing_station\"")))
+				{
+					int target = -1;
+					OnMain(() => { target = req.Id >= 0 ? req.Id : req.Name.Length > 0 ? ResolveItemName(req.Name) : -1; return true; }, out _);
+					if (target > 0)
+					{
+						var ms = MagicStationJob.CraftSync(target, req.Amount, toStorage: false, explicitMs: false);
+						if (ms.Crafted > 0)
+							return OnMain(() => MagicCraftAnswer(target, req.Amount, ms), out var msAns) ? msAns : answer;
+						if (!string.IsNullOrEmpty(ms.Hint) && answer.Body.EndsWith("}"))
+							return (answer.Status, answer.Body.Substring(0, answer.Body.Length - 1) + ",\"magic_storage_hint\":" + Q(ms.Hint) + "}");
+					}
+				}
+				return answer;
 			}
 
 			// 把目标递归展开到叶子:要去世界上弄到哪些东西、按什么顺序合、要哪些台子。纯查表,不该一层层过 HTTP。

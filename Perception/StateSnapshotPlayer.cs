@@ -215,6 +215,7 @@ namespace AiTerra
 			_ => HomeStash.Tick(),       // 回城/存箱/宠物,要排在 Stash 前
 			_ => ChestPurge.Tick(),      // 清仓:箱子里的垃圾拿出来卖(11-15)
 			_ => StationPlace.Tick(),
+			_ => MagicStationJob.Tick(),
 			_ => ReforgeJob.Tick(),
 			_ => ShimmerReroll.Tick(),   // 微光刷词条(11-26)
 			_ => PylonTravel.Tick(),
@@ -225,6 +226,7 @@ namespace AiTerra
 			_ => CactusJob.Tick(),       // 11-22
 			_ => PumpkinFarm.Tick(),     // 11-22
 			_ => Stash.Tick(),
+			_ => MagicStorageNet.MaybeRefreshCacheAsync(),
 			_ => FishFarm.Tick(),
 			_ => HousePlan.Tick(),
 			_ => TemplateBuild.Tick(),   // 照模板盖房;砸野生墙那步自己按键

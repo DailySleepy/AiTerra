@@ -887,6 +887,7 @@ namespace AiTerra
                     // 12-07 #2:{"home":[x,y],"remember":true} 把这个家记成兴趣点「家」,以后不传 home 也认它(HomeTile 第一条)
                     bool hsRemember = obj.TryGetProperty("remember", out var hsRemV) && hsRemV.ValueKind == JsonValueKind.True;
                     if (hsRemember && hsX >= 0 && hsY >= 0) MainThread.Queue(() => { Poi.Add("家", "home", hsX, hsY, "/home_stash remember"); DiagLog.Write($"[homestash] 记下家 ({hsX},{hsY}) 为兴趣点「家」"); });
+                    if (MagicStorageCompat.Loaded) MagicStorageNet.QuerySnapshotSync(includeItems: true);
                     return Game(() => HomeStash.Start(keep, radius, out string why, all, only, hsMirror, hsX, hsY, hsSell, hsForce)
                         ? (200, "{\"ok\":true,\"accepted\":true,\"note\":\"poll /home_stash_status\",\"status\":" + HomeStash.StatusJson() + "}")
                         : Day2Http.Fail(why, 409));
