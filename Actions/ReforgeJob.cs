@@ -281,7 +281,8 @@ namespace AiTerra
 			if (shimmerTip.Length > 0 && !force)
 			{
 				why = "use_shimmer_reroll";
-				json += ",\"hint\":\"" + J(shimmerTip + "。没开工、没花钱;真要在哥布林那花钱重铸加 \"force\":true") + "\",\"next\":\"/shimmer_reroll\"";
+				string retry = $"{{\"item\":\"{J(itemArg)}\",\"force\":true,\"budget_gold\":100}}";
+				json += ",\"hint\":\"" + J(shimmerTip + $"。没开工、没花钱;真要在哥布林那花钱重铸请重发 /reforge {retry}") + "\",\"retry_example\":" + retry + ",\"next\":\"/shimmer_reroll\",\"help\":\"GET /help?op=reforge\"";
 				DiagLog.Write($"[reforge] 不开工:{ItemNames.Full(item)} 能在微光里免费刷,提示改用 /shimmer_reroll(force:true 才照样重铸)");
 				return false;
 			}
@@ -323,7 +324,13 @@ namespace AiTerra
 				budget = System.Math.Clamp(money / 4, 20L * 10000, 100L * 10000);
 				json += $",\"default_budget\":{budget},\"default_budget_text\":\"{Money(budget)}(没给 budget_gold,按身上钱的 1/4 封顶;要多刷就写 budget_gold)\"";
 			}
-			if (budget > 0 && price > budget) { why = "budget_too_low"; return false; }
+			if (budget > 0 && price > budget)
+			{
+				why = "budget_too_low";
+				long needGold = (price + 9999) / 10000;
+				json += $",\"hint\":\"单次重铸需 {Money(price)},高于预算 {Money(budget)};请提高预算重发: /reforge {{\\\"item\\\":\\\"{J(itemArg)}\\\",\\\"budget_gold\\\":{Math.Max(needGold * 3, 100)}}}\",\"help\":\"GET /help?op=reforge\"";
+				return false;
+			}
 			if (!p.CanAfford(price)) { why = "insufficient_funds"; return false; }
 
 			_item = item; _where = where; _name = item.Name; _who = who; _startPrefix = item.prefix;

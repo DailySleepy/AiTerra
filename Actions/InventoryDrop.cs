@@ -93,6 +93,32 @@ namespace AiTerra
                 note = $"连着丢的东西排队,每 {GapTicks / 60.0:0.#} 秒丢一个(联机连丢太快会丢失),这件排第 {pos} 个;结果看 /drop_status 的 queue_done" }, Day2Http.JsonOpt);
         }
 
+        // /drop {"slots":[12,13,14]}:按格号批量排队丢弃(自动去重，严格按原格号丢弃不波及他格)
+        public static (int Status, string Body) DropManySlots(List<int> slots, bool allowFav, bool allowBuild, bool nearShimmer)
+        {
+            var p = Main.LocalPlayer;
+            if (Main.gameMenu || p == null || !p.active || p.dead) return Fail("no_player", -1);
+            var accepted = new List<object>();
+            var rejected = new List<object>();
+            var seen = new HashSet<int>();
+            foreach (int s in slots)
+            {
+                if (!seen.Add(s)) continue;
+                string why = s < 0 || s >= 58 ? "slot_out_of_range"
+                    : (p.inventory[s] == null || p.inventory[s].IsAir) ? "empty_slot"
+                    : p.inventory[s].favorited && !allowFav ? "favorited"
+                    : IsBuildingStaple(p.inventory[s].type) && !allowBuild ? "building_material" : null;
+                if (why != null) { rejected.Add(new { slot = s, error = why, detail = Explain(why) }); continue; }
+                var q = Enqueue(p, null, s, null, allowFav, allowBuild, nearShimmer, false);
+                accepted.Add(new { slot = s, item = Lang.GetItemNameValue(q.Type), id = q.Seq, position = _q.IndexOf(q) + 1 });
+            }
+            if (accepted.Count > 0 && _q.Count > 0 && (!_everDropped || Main.GameUpdateCount - _lastDropTick >= GapTicks)) RunNext();
+            string body = JsonSerializer.Serialize(new { ok = accepted.Count > 0, accepted = accepted.Count > 0, queued = accepted, rejected,
+                note = $"按格号每 {GapTicks / 60.0:0.#} 秒丢一格,结果看 /drop_status 的 queue_done"
+                    + (rejected.Count > 0 ? ";rejected 里的没排上(土石加 allow_building:true、收藏加 allow_favorited:true)" : "") }, Day2Http.JsonOpt);
+            return (accepted.Count > 0 ? 200 : 409, body);
+        }
+
         // /drop {"items":[...]}:一次排好几样。每样先查一遍,查不过的写进 rejected,查过的排队(第一样能马上丢就马上丢)
         public static (int Status, string Body) DropMany(List<(string item, int? count)> items, bool allowFav, bool allowBuild, bool nearShimmer)
         {
@@ -129,8 +155,10 @@ namespace AiTerra
             else
             {
                 AllowNearShimmer = q.NearShimmer;
-                // 排队期间背包可能挪了格:按种类重新找
-                int s = q.Slot >= 0 && q.Slot < 58 && p.inventory[q.Slot] is { IsAir: false } it && it.type == q.Type ? q.Slot : FindSlot(p, q.Type.ToString(), q.AllowFav);
+                // 按格号丢(!q.ByName)严禁 fallback 到别格同种物品，按名字丢才重找
+                int s = q.Slot >= 0 && q.Slot < 58 && p.inventory[q.Slot] is { IsAir: false } it && it.type == q.Type
+                    ? q.Slot
+                    : (q.ByName ? FindSlot(p, q.Type.ToString(), q.AllowFav) : -1);
                 r = s < 0 ? Fail("item_not_in_inventory", q.Slot, extra: Lang.GetItemNameValue(q.Type))
                     : q.ByName && q.Count.HasValue ? DropByName(q.Type.ToString(), q.Count, q.AllowFav, q.AllowBuild)
                     : Drop(s, q.Count, q.AllowFav, q.AllowBuild);
@@ -379,9 +407,11 @@ namespace AiTerra
         static (int Status, string Body) Fail(string reason, int slot, int status = 409, string extra = null)
         {
             // 12-07 K2:建材被拦时 hint 直接写怎么改(插件/PowerShell 409 常常只显示 error 和 hint)
-            string hint = reason == "building_material" ? "建材要加 allow_building:true(土块/石块默认不丢)" : reason == "favorited" ? "收藏的要加 allow_favorited:true" : null;
+            string hint = reason == "building_material"
+                ? $"土块/石块默认受保护;确定要丢请重发加上 \"allow_building\":true(批量丢用 {{\"items\":[\"{extra ?? "土块"}\"],\"allow_building\":true}})"
+                : reason == "favorited" ? "收藏的要加 \"allow_favorited\":true" : null;
             string body = JsonSerializer.Serialize(new { ok = false, accepted = false, outcome = "failed", running = false, error = reason, reason, slot,
-                item = extra, detail = Explain(reason), hint }, Day2Http.JsonOpt);
+                item = extra, detail = Explain(reason), hint, help = "GET /help?op=drop" }, Day2Http.JsonOpt);
             System.Threading.Volatile.Write(ref _last, body);
             return (status, body);
         }

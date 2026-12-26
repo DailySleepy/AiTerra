@@ -862,6 +862,58 @@ ev.pendingAt = new Map();   // 任务名 → 发出时间
 // tb_call 发了一个模组接单(accepted:true)、但插件不认识名字的任务:接下来 3 秒内第一个开始的顶层任务就是它
 ev.claim = null;
 function addPending(task) { ev.pending.add(task); ev.pendingAt.set(task, Date.now()); }
+const WAIT_EVENT_TYPES = new Set([
+  'task_done', 'task_started', 'nav_done', 'boss_end', 'boss',
+  'boss_spawned', 'boss_gone', 'boss_defeated', 'boss_fight_end', 'boss_loot_dropped',
+  'boss_bag', 'boss_dawn_risk', 'boss_regroup', 'died', 'respawned', 'player_chat',
+  'hp_low', 'hazard', 'survival', 'inventory_full', 'npc_moved_in', 'bound_npc_seen',
+  'dusk_soon', 'dawn', 'sleep_woken', 'idle', 'afk', 'hunt_stuck', 'teammate_bag_full',
+  'trade_bag_full', 'trade_dropped', 'trade_request', 'shimmer_done', 'game_resumed',
+  'world_event', 'angler_invite', 'hellevator_wait_water', 'wof_platform', 'coins_high',
+  'log_sentinel', 'receive', 'place', 'mine', 'item_use', 'drop', 'settle', 'hop_up',
+  'walk_place', 'place_walls', 'platform_down', 'void_bag', 'pet_bank',
+]);
+const WAIT_TYPE_ALIASES = {
+  boss_start: 'boss_spawned',
+  boss_appear: 'boss_spawned',
+  boss_kill: 'boss_end',
+  boss_killed: 'boss_end',
+  boss_dead: 'boss_end',
+  boss_win: 'boss_end',
+  boss_over: 'boss_end',
+  nav: 'nav_done',
+  death: 'died',
+  respawn: 'respawned',
+  chat: 'player_chat',
+  bag_full: 'inventory_full',
+};
+function normKeyName(k) { return String(k || '').toLowerCase().replace(/[_-]/g, ''); }
+function normalizeStrList(v) {
+  if (v == null) return '';
+  if (Array.isArray(v)) return v.map((x) => String(x ?? '').trim()).filter(Boolean).join(',');
+  return String(v).trim();
+}
+function findUnknownArgs(args, allowed) {
+  const allowSet = new Set(allowed.map(normKeyName));
+  return Object.keys(args || {}).filter((k) => !allowSet.has(normKeyName(k)));
+}
+function pickArg(args, aliases) {
+  if (!args || typeof args !== 'object') return undefined;
+  const want = new Set(aliases.map(normKeyName));
+  for (const alias of aliases) {
+    if (alias in args && args[alias] !== undefined) return args[alias];
+  }
+  for (const [k, v] of Object.entries(args)) {
+    if (want.has(normKeyName(k)) && v !== undefined) return v;
+  }
+  return undefined;
+}
+function parseStrictInt(v) {
+  if (v == null || typeof v === 'boolean' || typeof v === 'object') return null;
+  if (typeof v === 'string' && v.trim() === '') return null;
+  const n = Number(v);
+  return Number.isFinite(n) && Number.isInteger(n) ? n : null;
+}
 const OK_OUTCOMES = new Set(['done', 'placed', 'removed', 'used', 'ok', 'arrived']);
 const URGENT_TYPES = new Set(['died', 'respawned', 'boss_spawned', 'boss_gone', 'boss_defeated', 'boss_fight_end', 'boss_loot_dropped', 'hp_low', 'hazard', 'inventory_full', '_gap',
   // 和模组 EventBus.Urgent 对齐:期间事件字数超了也先留这些
@@ -2305,11 +2357,27 @@ export function apply(ctx, config = {}) {
       timeoutMs: (waitMaxLong + 30) * 1000,
       output: TEXT_OUT,
       async execute(args, exec) {
+        const rawTypes = String(args.types || '').split(',').map((s) => s.trim()).filter(Boolean);
+        const want = new Set();
+        const invalidTypes = [];
+        for (const rt of rawTypes) {
+          const low = rt.toLowerCase();
+          const mapped = WAIT_TYPE_ALIASES[low] || low;
+          if (WAIT_EVENT_TYPES.has(mapped) || MACRO_TASKS.has(mapped)) {
+            want.add(mapped);
+          } else {
+            invalidTypes.push(rt);
+          }
+        }
+        if (invalidTypes.length > 0) {
+          const commonEvents = 'boss_end, task_done, nav_done, died, respawned, boss_spawned, boss_fight_end, boss_loot_dropped, boss_bag, player_chat, hp_low, hazard, inventory_full, teammate_bag_full, trade_dropped, dusk_soon, dawn, idle, afk';
+          const commonTasks = [...MACRO_TASKS].slice(0, 20).join(', ');
+          return TEXT(`tb_wait 参数错误：不存在的事件/任务名「${invalidTypes.join('、')}」，已拒绝死等。\n常用事件：${commonEvents}\n常用任务名：${commonTasks}（更多见 GET /help?op=events）`);
+        }
         const runWait = async () => {
         if (exec && exec.agent && exec.agent.id) ev.sessionId = exec.agent.id;
         try { await ensureCursor(); }
         catch (e) { return TEXT(`游戏接口连不上（${getState().base}，${String((e && e.message) || e).slice(0, 80)}）。游戏开着、进了世界才有事件可等`); }
-        const want = new Set(String(args.types || '').split(',').map((s) => s.trim()).filter(Boolean));
         // boss 战里 tb_wait 每次几秒就被「队友血低 / boss 换位 / 保命反射」叫醒,连发十来次回包几乎一样,输出容易退化。
         // types=boss_end:一直等到这场打完(boss_fight_end)才回,上限按宿主 maxWaitSec（DSH 300 / AG APP 150）
         const bossEnd = want.has('boss_end') || want.has('boss');
@@ -2375,9 +2443,9 @@ export function apply(ctx, config = {}) {
           return note + await whereNow();
         };
         // 刚发的任务在上一个工具返回前就做完了(结束事件已经附在那个结果里),模型没注意又来等:
-        // 30 秒内又来 tb_wait:不等,直接说它已经结束了
+        // 30 秒内又来 tb_wait:只有未指定 types 或指定的正好是这个任务时才直接返回（避免打断 boss_end / 其他类型）
         const lo = ev.lastOwnDone;
-        if (lo && !lo.told && Date.now() - lo.t < 30000 && !ev.pending.size && !ev.navPending) {
+        if (lo && !lo.told && Date.now() - lo.t < 30000 && !ev.pending.size && !ev.navPending && ((!bossEnd && !want.size) || want.has(lo.task))) {
           lo.told = true;
           return TEXT(`**你发的 ${lo.task} 已经结束了（${hhmmss(lo.t)}）：${lo.outcome}${lo.reason ? `（${String(lo.reason).slice(0, 120)}）` : ''}**，不用再等，${OK_OUTCOMES.has(lo.outcome) ? '接着做下一步' : '看原因决定重试还是换办法'}
 ${await whereW()}`);
@@ -2394,16 +2462,16 @@ ${await whereW()}`);
               if (isPassiveChat(e)) return false;
               return HUMAN_RE ? HUMAN_RE.test(String(d.from || '')) : true;
             }
-            if ((e.type === 'task_done' || e.type === 'nav_done') && e._pend && !e._kind?.startsWith('inner')) return true;
+            // boss_end 期间屏蔽无关历史任务通知及内部子步骤，只有显式写在 want 中的任务/事件才打断
             if (e.type === 'task_done' && want.has(String(d.task || ''))) return true;
-            return want.has(e.type) && !STEER_TYPES.has(e.type);
+            if (e._kind === 'step' || e._kind === 'inner' || e._kind === 'start') return false;
+            return want.has(e.type);
           }
           if (e.type === 'player_chat' && isPassiveChat(e)) return false;
           if (STEER_TYPES.has(e.type)) return true;
           if (e.type === 'task_done' && want.has(String(d.task || ''))) return true;
-          // 自己发出的任务结束、自己发的导航到没到,
-          // 不管 types 写的是什么都叫醒(内部步骤不算:它们不在 pending 里)
-          if ((e.type === 'task_done' || e.type === 'nav_done') && e._pend) return true;
+          // 只有未显式指定 types 时，才按 pending 任意任务结束叫醒；显式指定了 types 时屏蔽无关历史任务
+          if (!want.size && (e.type === 'task_done' || e.type === 'nav_done') && e._pend) return true;
           if (e._kind === 'step' || e._kind === 'inner' || e._kind === 'start') return false;
           if (!want.size) return !isNoise(e);
           return want.has(e.type);
@@ -2415,9 +2483,9 @@ ${await whereW()}`);
           return [main, over].filter(Boolean).join('\n\n');
         };
         const bossHead = () => (bossEnd ? `（boss_end：${bossSeen ? '' : '开始时和期间都没看到 boss 在场；'}等了 ${Math.round((Date.now() - (deadline - total)) / 1000)} 秒）\n` : '');
-        // 点了名的宏任务(arena_build、gem_farm…),加上自己发出、还没结束的宏任务:隔 30 秒查一次状态接口。
-        // 结束事件丢了、或老版本模组不推时,状态接口说停了就马上返回,不干等满
-        const tasks = [...new Set([...want, ...ev.pending])].filter((k) => MACRO_TASKS.has(k) && k !== 'hell_help').slice(0, 3);
+        // 显式指定 types 或 boss_end 时，只轮询显式指定的任务，不轮询历史残留的无关 ev.pending 任务
+        const pollPool = (bossEnd || want.size > 0) ? [...want] : [...ev.pending];
+        const tasks = [...new Set(pollPool)].filter((k) => MACRO_TASKS.has(k) && k !== 'hell_help').slice(0, 3);
         // 第一次 1 秒后就查:结束事件可能在 tb_wait 开始前已经被推送或别的工具取走,
         // 只靠事件就要干等满;状态接口说已经停了就马上返回
         let nextPoll = Date.now() + 1000;
@@ -2666,15 +2734,20 @@ ${await whereW()}`);
       name: 'tb_nav',
       description: '让角色走到世界格 (gx, gy)，gy 是脚所在行。AiTerra 会自己跳、挖、搭方块，路上自动还手。平时路线离水至少 1 格、不下水，目标在水里时停在最近的岸上；**下水模式**（tb_call path=/nav_caps body={"water":true}）打开后所有导航都不避水、目标在水里也直接去（戴海神贝壳/月亮贝壳在水里不掉气，没戴深水会被氧气保护拉回来）；**岩浆模式**（{"lava":true}）打开后所有导航都不避岩浆（没免疫照样烫，记得黑曜石皮）。两个默认关，用完关掉。直接给最终目标，不用一小段一小段走。最多等 20 秒：到了或失败就带结果返回；没到就继续在后台走，到了会推送 nav_done（游戏暂停会提前返回，点停止可以立刻取消），返回时带当前位置。远路优先传 noWait=true：发出就返回，到了或失败会有 nav_done 事件自动推送过来，也可以 tb_wait 等它、tb_nav_status 看进度；期间可以干别的。失败看 reason：water_blocked 是只有下水才到得了，oxygen 是水里待不住要换路，died 是死了要重发，stopped 是被叫停。',
       parameters: {
-        gx: { type: 'integer', required: true, description: '目标格 x' },
-        gy: { type: 'integer', required: true, description: '目标格 y，脚所在行' },
+        gx: { type: 'integer', description: '目标格 x（兼容误传 x）' },
+        gy: { type: 'integer', description: '目标格 y，脚所在行（兼容误传 y）' },
         noWait: { type: 'boolean', description: 'true 时发出就返回，不等走完。默认 false' },
         noDig: { type: 'boolean', description: 'true 时这趟绝不挖方块，只走现成的路和搭方块，挖才过得去就报 no_route。默认 false' },
       },
       timeoutMs: NAV_GO_WAIT_MS + 30000,
       output: TEXT_OUT,
       async execute(args, exec) {
-        return TEXT(await navTo(args.gx, args.gy, { ...args, signal: exec.signal }));
+        const gx = parseStrictInt(pickArg(args, ['gx', 'x']));
+        const gy = parseStrictInt(pickArg(args, ['gy', 'y']));
+        if (gx == null || gy == null) {
+          return TEXT('tb_nav 需要数字目标格坐标 gx 和 gy（也兼容 x / y，不能为空或布尔值）。');
+        }
+        return TEXT(await navTo(gx, gy, { ...args, gx, gy, signal: exec.signal }));
       },
     }));
 
@@ -2790,7 +2863,15 @@ ${await whereW()}`);
       timeoutMs: NAV_WAIT_MS + 30000,
       output: TEXT_OUT,
       async execute(args, exec) {
-        return runHarvest('/mine_tile', { x: args.x, y: args.y, noWait: args.noWait }, `挖 (${args.x}, ${args.y})`, exec.signal);
+        if (args.item != null || args.want != null) {
+          return TEXT('tb_mine 只按格坐标 (x, y) 挖单格；按物品名/id 批量挖矿或找生命水晶请用 tb_mine_item（先用 tb_mine_lookup 查 id）。');
+        }
+        const mx = parseStrictInt(pickArg(args, ['x', 'gx']));
+        const my = parseStrictInt(pickArg(args, ['y', 'gy']));
+        if (mx == null || my == null) {
+          return TEXT('tb_mine 需要数字坐标 x 与 y；挖身边矿脉请用 tb_mine_vein，按物品名/id 挖请用 tb_mine_item。');
+        }
+        return runHarvest('/mine_tile', { x: mx, y: my, noWait: args.noWait }, `挖 (${mx}, ${my})`, exec.signal);
       },
     }));
 
@@ -2956,17 +3037,27 @@ ${await whereW()}`);
       description: '找 NPC 买东西：自己走到 NPC 身边（NPC 会走动；开店失败会重读它的位置再走，最多 4 轮，失败时写最后一次原因），打开商店，按名字买，买完关掉。npc 写 NPC 的职业名，比如 商人、爆破专家、渔夫。不写 item 时只列出货物和价格。虫网在商人这里买。背包满了买不进来，先 tb_stash。',
       parameters: {
         npc: { type: 'string', required: true, description: 'NPC 职业名或名字，包含就算' },
-        item: { type: 'string', description: '物品名，包含就算，不写就只看货' },
-        amount: { type: 'integer', description: '买几个，默认 1' },
+        item: { oneOf: [{ type: 'string' }, { type: 'integer' }], description: '物品名、英文名或数字 ID，不写就只看货；优先精确匹配，命中多个候选会拒买并列出' },
+        amount: { type: 'integer', description: '买几个（兼容 count/qty），默认 1' },
       },
       timeoutMs: NAV_WAIT_MS + 30000,
       output: TEXT_OUT,
       async execute(args, exec) {
+        const npcQuery = String(pickArg(args, ['npc', 'npc_name']) ?? '').trim();
+        if (!npcQuery) return TEXT('买东西：缺少 NPC 名字 npc（如 商人、爆破专家）。');
+        const wantItemRaw = pickArg(args, ['item', 'name', 'item_name', 'id']);
+        const rawAmt = pickArg(args, ['amount', 'count', 'qty']);
+        let wantAmount = 1;
+        if (rawAmt !== undefined) {
+          const parsedAmt = parseStrictInt(rawAmt);
+          if (parsedAmt == null || parsedAmt < 1 || parsedAmt > 9999) {
+            return TEXT(`买东西：数量 amount/count/qty 必须是 1~9999 的正整数，收到 ${JSON.stringify(rawAmt)}`);
+          }
+          wantAmount = parsedAmt;
+        }
         const st = await tb('/state');
-        const npc = (st.town_npcs || []).find((n) => `${n.display_name}${n.name}`.includes(args.npc));
-        if (!npc) return TEXT(`买东西：世界里没有 ${args.npc}。现在有 ${(st.town_npcs || []).map((n) => n.display_name || n.name).join('、') || '无'}`);
-        // NPC 可能住在走不到的地方(比如地狱),/shop_open 回 409 out_of_reach 时 tb() 抛错,只试一次的话整个工具直接失败。
-        // 现在每轮:重读 NPC 位置(它会走动)→ 寻路到它旁边(reach:够得着就停)→ 开店;开店失败记下原因再来一轮
+        const npc = (st.town_npcs || []).find((n) => `${n.display_name}${n.name}`.includes(npcQuery));
+        if (!npc) return TEXT(`买东西：世界里没有 ${npcQuery}。现在有 ${(st.town_npcs || []).map((n) => n.display_name || n.name).join('、') || '无'}`);
         let shop = null;
         let lastErr = '';
         const buyDeadline = Date.now() + Math.min(Math.max(30000, hostCaps.maxWaitSec * 1000), 150000);
@@ -2975,7 +3066,7 @@ ${await whereW()}`);
           const remMs = buyDeadline - Date.now();
           if (remMs <= 2000) { lastErr = '已达单次寻路开店耗时上限'; break; }
           const now = ((await tb('/state')).town_npcs || []).find((n) => n.who === npc.who);
-          if (!now) { lastErr = `${args.npc} 不见了（死了或搬走了）`; break; }
+          if (!now) { lastErr = `${npcQuery} 不见了（死了或搬走了）`; break; }
           const gx = Math.floor(now.pos.x / 16), gy = Math.floor(now.pos.y / 16);
           try {
             await tb('/nav_recede', { gx, gy, reach: true });
@@ -2986,32 +3077,73 @@ ${await whereW()}`);
           try {
             await tb('/shop_open', { who: npc.who });
           } catch (e) {
-            lastErr = `开店失败（第 ${tries + 1} 次，NPC 在 (${gx},${gy})）：${String((e && e.message) || e).slice(0, 400)}`;
-            continue;   // out_of_reach 多半是 NPC 走开了:下一轮重读位置再走
+            const msg = String((e && e.message) || e).slice(0, 400);
+            lastErr = `开店失败（第 ${tries + 1} 次，NPC 在 (${gx},${gy})）：${msg}`;
+            if (/mod_npc_custom_shop|no_shop/.test(msg)) break;   // 模组/无商店NPC无需白走4轮
+            continue;
           }
           await new Promise((r) => setTimeout(r, 400));
           const state = await tb('/shop_state');
           if (state.open) shop = state;
           else lastErr = '开店后商店没打开';
         }
-        if (!shop) return TEXT(`买东西：走不到 ${args.npc} 身边或开不了店（试了 4 轮）${lastErr ? `，最后一次：${lastErr}` : ''}，${await whereNow()}`);
-        const list = (shop.items || []).map((i) => `${i.name}${i.price_text ? ` ${i.price_text}` : ''}`).join(' · ');
-        if (!args.item) { await tb('/shop_close', {}); return TEXT(`${args.npc} 卖：${list}`); }
-        const offer = (shop.items || []).find((i) => i.name.includes(args.item));
-        if (!offer) { await tb('/shop_close', {}); return TEXT(`买东西：${args.npc} 不卖 ${args.item}。在卖：${list}`); }
-        let buyErr = '';
-        try { await tb('/shop_buy', { item: offer.type, amount: args.amount || 1 }); }
-        catch (e) { buyErr = String((e && e.message) || e).replace(/^\/shop_buy -> /, '').slice(0, 500); }
-        if (buyErr) { try { await tb('/shop_close', {}); } catch {} return TEXT(`买东西：${offer.name} 没买成（${buyErr}），${await whereNow()}`); }
-        await new Promise((r) => setTimeout(r, 500));
-        const done = await tb('/shop_state');
-        await tb('/shop_settle', {});
-        await new Promise((r) => setTimeout(r, 300));
-        await tb('/shop_close', {});
-        await new Promise((r) => setTimeout(r, 300));
-        const after = await tb('/shop_state');
-        const stuck = after.open ? '，背包满了东西还在手上，先腾地方' : '';
-        return TEXT(`买东西：${offer.name}（${done.state}）${stuck}，${await whereNow()}`);
+        if (!shop) return TEXT(`买东西：走不到 ${npcQuery} 身边或开不了店${lastErr ? `（${lastErr}）` : ''}，${await whereNow()}`);
+        const closeShopQuiet = async () => { try { await tb('/shop_close', {}); } catch {} };
+        try {
+          const offers = shop.items || [];
+          const list = offers.map((i) => `${i.name}${i.price_text ? ` ${i.price_text}` : ''}`).join(' · ');
+          if (wantItemRaw == null || String(wantItemRaw).trim() === '') return TEXT(`${npcQuery} 卖：${list}`);
+          const q = String(wantItemRaw).trim();
+          const qLow = q.toLowerCase();
+          const qNum = /^\d+$/.test(q) ? Number(q) : NaN;
+          let offer = null;
+          if (Number.isFinite(qNum)) {
+            offer = offers.find((i) => Number(i.type) === qNum) || null;
+          }
+          if (!offer) {
+            // 1. 优先精确匹配显示名或英文内部名
+            offer = offers.find((i) => String(i.name || '').toLowerCase() === qLow || String(i.internal || i.internal_name || '').toLowerCase() === qLow) || null;
+          }
+          if (!offer) {
+            // 2. 通过模组 /item_info 解析英文内部名/俗名（真实回包字段是 type，同时兼容 id）
+            try {
+              const info = await tb('/item_info', { item: q }, 4000);
+              const resolvedType = Number(info && (info.type ?? info.id));
+              if (Number.isFinite(resolvedType) && resolvedType > 0) {
+                offer = offers.find((i) => Number(i.type) === resolvedType) || null;
+              }
+            } catch {}
+          }
+          if (!offer) {
+            // 3. 子串匹配：仅唯一命中时采用，命中多个禁止静默选第一个
+            const subs = offers.filter((i) => String(i.name || '').toLowerCase().includes(qLow) || String(i.internal || i.internal_name || '').toLowerCase().includes(qLow));
+            if (subs.length === 1) offer = subs[0];
+            else if (subs.length > 1) {
+              const cands = subs.map((i) => `${i.name}(id:${i.type}${i.price_text ? `, ${i.price_text}` : ''})`).join('、');
+              return TEXT(`买东西：「${q}」命中多个在售商品，已拒绝静默购买：${cands}。请传完整商品名或数字 ID 重试。`);
+            }
+          }
+          if (!offer) return TEXT(`买东西：${npcQuery} 不卖 ${q}。在卖：${list}`);
+          let buyRes = null;
+          let buyErr = '';
+          try { buyRes = await tb('/shop_buy', { item: offer.type, amount: wantAmount }); }
+          catch (e) { buyErr = String((e && e.message) || e).replace(/^\/shop_buy -> /, '').slice(0, 500); }
+          if (!buyErr && buyRes && (buyRes.ok === false || buyRes.bought === 0)) {
+            buyErr = buyRes.reason || buyRes.error || `仅买到 ${buyRes.bought ?? 0}/${wantAmount}（可能余额不足或背包空间不足）`;
+          }
+          if (buyErr) return TEXT(`买东西：${offer.name} 没买成（${buyErr}），${await whereNow()}`);
+          await new Promise((r) => setTimeout(r, 500));
+          const done = await tb('/shop_state');
+          await tb('/shop_settle', {});
+          await new Promise((r) => setTimeout(r, 300));
+          await closeShopQuiet();
+          await new Promise((r) => setTimeout(r, 300));
+          const after = await tb('/shop_state');
+          const stuck = after.open ? '，背包满了东西还在手上，先腾地方' : '';
+          return TEXT(`买东西：${offer.name} x${buyRes?.bought ?? wantAmount}（${done.state}）${stuck}，${await whereNow()}`);
+        } finally {
+          await closeShopQuiet();
+        }
       },
     }));
 
@@ -3178,17 +3310,28 @@ ${await whereW()}`);
       parameters: {
         count: { type: 'integer', description: '抓多少只，默认 10' },
         radius: { type: 'integer', description: '找多远，默认 60' },
-        seconds: { type: 'integer', description: '最多抓多少秒，默认 120' },
+        seconds: { type: 'integer', description: '最多抓多少秒，默认 120（开巡逻默认 420）' },
+        only: { oneOf: [{ type: 'string' }, { type: 'integer' }], description: '只抓指定小动物，如 松露虫、七彩草蛉、英文名或 NPC id' },
+        patrol: { oneOf: [{ type: 'boolean' }, { type: 'integer' }, { type: 'array', items: { type: 'array', items: { type: 'integer' } } }], description: '巡逻方式：true=左右各40格，数字=左右半径，或 [[x1,y1],[x2,y2]] 自定义路径点（默认巡逻撞墙时推荐自定义路径点）' },
       },
       timeoutMs: NAV_WAIT_MS + 30000,
       output: TEXT_OUT,
       async execute(args, exec) {
-        const r = await tb('/catch_bait', { ...args });
-        if (r.ok === false) return TEXT(`抓鱼饵：没开始（${r.error}）`);
+        const body = {};
+        if (args.count != null) body.count = args.count;
+        if (args.radius != null) body.radius = args.radius;
+        if (args.seconds != null) body.seconds = args.seconds;
+        if (args.only != null && String(args.only).trim() !== '') body.only = args.only;
+        if (args.patrol != null) body.patrol = args.patrol;
+        const r = await tb('/catch_bait', body);
+        if (r.ok === false) return TEXT(`抓鱼饵：没开始（${r.error}${r.detail ? `：${r.detail}` : ''}）`);
         const d = await waitDone('/catch_bait_status', TASK_BLOCK_MS, exec.signal);
         if (d.aborted) { try { await tb('/catch_bait_stop', {}); } catch {} return TEXT(`抓鱼饵：**已取消**，${await whereNow()}`); }
         if (d.timeout) { ev.pending.add('catch_bait'); return TEXT(`抓鱼饵：${TASK_BLOCK_MS / 1000} 秒还在抓，${HANDOFF_NOTE('catch_bait', '/catch_bait_status')}，${await whereNow()}`); }
-        return TEXT(`抓鱼饵：${d.done ? '完成' : '没完成'}（${d.outcome}${d.reason ? `，${d.reason}` : ''}），抓了 ${d.caught} 只，身上共 ${d.bait} 个鱼饵\n${await whereNow()}`);
+        const wallHint = (!d.done && /no_route|stuck|blocked|撞墙|走不到/i.test(String(d.reason || '')))
+          ? '\n提示：默认水平巡逻易撞墙，可传 patrol=[[x1,y1],[x2,y2]] 自定义开阔路径点重试。'
+          : '';
+        return TEXT(`抓鱼饵：${d.done ? '完成' : '没完成'}（${d.outcome}${d.reason ? `，${d.reason}` : ''}），抓了 ${d.caught} 只，身上共 ${d.bait} 个鱼饵${wallHint}\n${await whereNow()}`);
       },
     }));
 
@@ -3235,9 +3378,9 @@ ${await whereW()}`);
       name: 'tb_stash',
       description: '背包快满时用：把用不上的东西存进箱子，一个箱子满了换下一个。热键栏和收藏的不动，留在身上的有最好的镐斧锤和钓竿、虫网、鱼饵、最强的武器、穿墙武器、弹药、药水和吃的、火把、绳、平台、各种木材、炸弹、魔镜、土块、石块、Boss 召唤物、魂、钥匙(夜光/光明/金/暗影/各群系钥匙)；其余都存，包括矿、锭、材料、家具、多余的工具和装备。buff 药水和吃的不用存也不用手动喝：buff 没了模组会自己用掉一个（黑曜石皮药水除外，留着下地狱）。旗子不存，会自动挂到身边。这次还想留别的就写在 keep 里。到了箱子旁会先按原版的「快速堆叠至附近的宝箱」，再打开箱子一格一格存（2~8 秒），存完关上。all=true 时不按上面的留身上规则，除了热键栏、收藏的、虚空袋和钱，背包里的全存（没用的饰品、多余武器、药水都会存）;但魂、钥匙、boss 召唤物、在用的武器和它的弹药 all 也留着。**only=只存点名的**(比如放宝箱怪的箱子只放钥匙):别的一概不动、不先卖,快捷栏里点名的也存(想把快捷栏里的武器放回家就用 only)。keep 也认类别名 souls/keys/summons/ammo。**默认回家存**：先用魔镜回城（不跑回去），存进家里（出生点附近）的箱子，顺便把宠物里的东西也清进去；存完人在家，要回去干活自己 tb_nav 走回去。**不要存进野外的箱子**（洞里、地牢、神庙那些天然箱子不是自己的）。只有人已经站在家里或自己盖的储物室旁边时才用 here=true 存身边的箱子。出生点设在别处的床（比如世纪之花场地）时魔镜回的是那张床，那里没箱子会报 no_chest_nearby。',
       parameters: {
-        keep: { type: 'string', description: '这次要留在身上的东西，名字包含就算，逗号分开，可选，比如 铁锭,凝胶' },
+        keep: { oneOf: [{ type: 'string' }, { type: 'array', items: { type: 'string' } }], description: '这次要留在身上的东西（逗号串或字符串数组均可），比如 铁锭,凝胶 或 ["铁锭","凝胶"]' },
         all: { type: 'boolean', description: 'true = 背包（热键栏以外）全存，收藏的、虚空袋、钱、魂、钥匙、召唤物、在用的武器弹药除外。默认 false 按留身上规则' },
-        only: { type: 'string', description: '只存这几样(名字或 id,逗号分开),别的都不动;快捷栏里点名的也存。和 here 一起用就是只往身边箱子放这几样' },
+        only: { oneOf: [{ type: 'string' }, { type: 'array', items: { type: 'string' } }], description: '只存这几样（逗号串或字符串数组均可），别的都不动；快捷栏里点名的也存' },
         here: { type: 'boolean', description: 'true = 不回城，存进身边的箱子（只在家里或自己的储物室旁边用）。默认 false 回家存' },
         radius: { type: 'integer', description: 'here=true 时上下左右找多远的箱子，默认 80；回家存时是回城点周围多远，默认 40' },
         noWait: { type: 'boolean', description: 'true 时发出就返回，用 tb_wait 等结束（回家存是 types=home_stash，here 是 types=stash）。默认 false' },
@@ -3245,25 +3388,53 @@ ${await whereW()}`);
       timeoutMs: NAV_WAIT_MS + 30000,
       output: TEXT_OUT,
       async execute(args, exec) {
-        const { here, ...rest } = args || {};
-        if (here) return runStash('/stash', { ...rest }, '存箱（身边）', exec.signal);
-        return runHomeStash(rest, exec.signal);
+        const { here, keep, only, ...rest } = args || {};
+        const norm = { ...rest };
+        if (keep != null) norm.keep = normalizeStrList(keep);
+        if (only != null) norm.only = normalizeStrList(only);
+        if (here) return runStash('/stash', norm, '存箱（身边）', exec.signal);
+        return runHomeStash(norm, exec.signal);
       },
     }));
 
     tctx.tools.register(tool({
       name: 'tb_stash_take',
-      description: '从附近的箱子取东西：按名字找到放着它的箱子，走过去取回背包。名字包含就算，比如 铁锭。不知道存在哪就先用 tb_stash_chests（以前存过的，不限距离）或 tb_stash_list（附近的）。附近没有但远处存过时，结果会说在哪个箱子、radius 给多少。最多等 30 秒；没完就在后台继续，结束时推送 task_done 事件。',
+      description: '从附近的箱子取东西：按名字找到放着它的箱子，走过去取回背包（兼容 item/name、qty/count；传未识别参数会直接报错拒绝，绝不误全取）。不知道存在哪就先用 tb_stash_chests 或 tb_stash_list。最多等 30 秒；没完就在后台继续，结束时推送 task_done 事件。',
       parameters: {
-        name: { type: 'string', required: true, description: '物品名，包含就算' },
-        count: { type: 'integer', description: '取多少，不填全取' },
+        name: { type: 'string', description: '物品名或 ID（兼容 item）' },
+        count: { type: 'integer', description: '取多少（兼容 qty），不填全取' },
         radius: { type: 'integer', description: '上下左右找多远的箱子，默认 80' },
         noWait: { type: 'boolean', description: 'true 时发出就返回，用 tb_wait 等结束。默认 false' },
       },
       timeoutMs: NAV_WAIT_MS + 30000,
       output: TEXT_OUT,
       async execute(args, exec) {
-        return runStash('/stash_take', { ...args }, `取 ${args.name}`, exec.signal);
+        const unknown = findUnknownArgs(args, ['name', 'item', 'item_name', 'id', 'item_id', 'count', 'qty', 'amount', 'radius', 'noWait']);
+        if (unknown.length > 0) {
+          return TEXT(`tb_stash_take 拒绝执行：存在未识别参数 ${unknown.join(', ')}（防止忽略数量导致整组全取）。正确用法：tb_stash_take(name="铁锭", count=20, radius=80)（兼容 item/qty）。`);
+        }
+        const name = pickArg(args, ['name', 'item', 'item_name', 'id', 'item_id']);
+        if (name == null || String(name).trim() === '') {
+          return TEXT('tb_stash_take 缺少物品名 name（或 item）。用法：tb_stash_take(name="铁锭", count=20)');
+        }
+        const rawCount = pickArg(args, ['count', 'qty', 'amount']);
+        const payload = { name: String(name).trim() };
+        if (rawCount !== undefined) {
+          const n = parseStrictInt(rawCount);
+          if (n == null || n < 0) {
+            return TEXT(`tb_stash_take 参数错误：count/qty 必须为非负整数，收到 ${JSON.stringify(rawCount)}`);
+          }
+          payload.count = n;
+        }
+        const radius = pickArg(args, ['radius']);
+        if (radius !== undefined) {
+          const r = parseStrictInt(radius);
+          if (r == null || r < 1) return TEXT(`tb_stash_take 参数错误：radius 必须为正整数，收到 ${JSON.stringify(radius)}`);
+          payload.radius = r;
+        }
+        const noWait = pickArg(args, ['noWait', 'no_wait']);
+        if (noWait !== undefined) payload.noWait = Boolean(noWait);
+        return runStash('/stash_take', payload, `取 ${payload.name}`, exec.signal);
       },
     }));
 
@@ -3388,20 +3559,32 @@ ${await whereW()}`);
       name: 'tb_craft',
       description: '合成物品（内部名或中文名，如 IronAnvil、工作台）。需要站在对应工作台旁。要多件直接传 amount（比如 30 个魔粉传 amount=30），不要连调多次。失败时返回 missing（缺的工作站/材料）和 available_names（当前能合成的）。',
       parameters: {
-        item: { type: 'string', required: true, description: '物品内部名或显示名' },
-        amount: { type: 'integer', description: '要几件，默认 1' },
+        item: { oneOf: [{ type: 'string' }, { type: 'integer' }], description: '物品内部名、中文名或 ID（兼容 name）' },
+        amount: { type: 'integer', description: '要几件（兼容 count/qty），默认 1' },
       },
       timeoutMs: 30000,
       output: TEXT_OUT,
       async execute(args) {
+        const item = pickArg(args, ['item', 'name', 'item_name', 'id']);
+        if (item == null || String(item).trim() === '') {
+          return TEXT('tb_craft 缺少物品名 item（或 name）。用法：tb_craft(item="铁砧", amount=1)');
+        }
+        const rawAmt = pickArg(args, ['amount', 'count', 'qty']);
+        let amount = 1;
+        if (rawAmt !== undefined) {
+          const n = parseStrictInt(rawAmt);
+          if (n == null || n < 1 || n > 999) {
+            return TEXT(`tb_craft 参数错误：amount/count/qty 必须为 1~999 的正整数，收到 ${JSON.stringify(rawAmt)}`);
+          }
+          amount = n;
+        }
         // 服务端字段是 item_name；失败时会回 available_names（中文/内部名）
-        const amount = Math.max(1, Math.min(args.amount || 1, 999));
-        const r = await tb('/craft', { item_name: args.item, amount });
+        const r = await tb('/craft', { item_name: String(item).trim(), amount });
         if (r && r.ok === false) {
           const avail = Array.isArray(r.available_names) ? r.available_names.join('、') : '';
-          return TEXT(`合成 ${args.item} 失败：${JSON.stringify(r)}${avail ? `\n当前可合成：${avail}` : ''}`);
+          return TEXT(`合成 ${item} 失败：${JSON.stringify(r)}${avail ? `\n当前可合成：${avail}` : ''}`);
         }
-        return TEXT(`合成 ${args.item}：${JSON.stringify(r)}`);
+        return TEXT(`合成 ${item}：${JSON.stringify(r)}`);
       },
     }));
 
@@ -3925,16 +4108,22 @@ ${await whereNow()}`);
 
     tctx.tools.register(tool({
       name: 'tb_halt',
-      description: '立即停止正在进行的动作（导航、挖掘、建造）。自动战斗不受影响，会继续还手。',
-      parameters: {},
+      description: '立即停止正在进行的动作（导航、挖掘、建造）。自动战斗不受影响，会继续还手。若还有排队的 /give 或开启中的 /hunt，会一并提示，传 all=true 可全部停止。',
+      parameters: {
+        all: { type: 'boolean', description: 'true 时连同排队中的 /give 与 /hunt 狩猎一并停止，默认 false' },
+      },
       output: TEXT_OUT,
       isConcurrencySafe: () => true,
-      async execute() {
-        await tb('/halt');
+      async execute(args) {
+        const wantAll = args && args.all === true;
+        const r = await tb('/halt', wantAll ? { all: true } : {});
         // /halt 下一帧才生效，还会把自动战斗切成手动。自动战斗任何时候都不能关，等它执行完切回来
-        await new Promise((r) => setTimeout(r, 200));
+        await new Promise((r2) => setTimeout(r2, 200));
         await tb('/manual', { on: false });
-        return TEXT('已停止导航、挖掘和建造，自动战斗还开着');
+        const still = Array.isArray(r && r.still_active) && r.still_active.length > 0
+          ? `\n注意：以下独立任务未受普通急停影响，仍在运行：${r.still_active.join('；')}`
+          : '';
+        return TEXT((wantAll ? '已全停导航、挖掘、建造及 /give 队列与 /hunt，自动战斗还开着' : '已停止导航、挖掘和建造，自动战斗还开着') + still);
       },
     }));
 
@@ -4114,16 +4303,22 @@ ${await whereNow()}`);
 
     tctx.tools.register(tool({
       name: 'tb_call',
-      description: '直接调用 AiTerra 的任意 HTTP 原语（高级）。path 以 / 开头，body 可选 JSON 对象。/hunt 与 /damage_meter 的回包默认精简，要原样 JSON 加 full=true。',
+      description: '直接调用 AiTerra 的任意 HTTP 原语（高级）。path 以 / 开头，body 可选 JSON 对象或 JSON 字符串。/hunt 与 /damage_meter 的回包默认精简，要原样 JSON 加 full=true。',
       parameters: {
         path: { type: 'string', required: true },
-        body: { type: 'string', description: 'JSON 字符串，可选' },
+        body: { oneOf: [{ type: 'string' }, { type: 'object' }], description: 'JSON 对象或 JSON 字符串，可选' },
         full: { type: 'boolean', description: '回包原样给，不精简。默认 /hunt 略去零值与明细、/damage_meter 给可读复盘摘要，原样 JSON 要 full=true' },
       },
       timeoutMs: 60000,
       output: TEXT_OUT,
       async execute(args) {
-        const payload = args.body ? JSON.parse(args.body) : null;
+        const cleanPath = String(args.path || '').trim().split('?')[0].replace(/\/+$/, '').toLowerCase();
+        if (cleanPath === '/nav' || cleanPath === '/nav2' || cleanPath === 'nav' || cleanPath === 'nav2') {
+          return TEXT(`没有 ${args.path} 这个接口：寻路请直接用 tb_nav(gx, gy)；确需底层调用时用 /nav2/go 或 /nav_recede。`);
+        }
+        const payload = args.body == null || (typeof args.body === 'string' && args.body.trim() === '')
+          ? null
+          : (typeof args.body === 'object' ? args.body : JSON.parse(args.body));
         // 直接 POST 一个宏任务(/arena_build、/gem_farm…)也记成「等它结束」:结束时自动推送、tb_wait types=任务名 能等到
         const pathName = String(args.path || '').replace(/^\//, '').split(/[?/]/)[0];
         // 接口名和任务名不一样的按 PATH_TASK 对;帮挖直通车({"help":true})等的是 hell_help;

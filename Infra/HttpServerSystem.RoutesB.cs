@@ -415,17 +415,44 @@ namespace AiTerra
 			// 存:用不上的收进附近箱子;取:按名字从箱子拿回来。进度看 /stash_status
 			internal static (int, string) StashStart(bool store, string payload)
 			{
-				int radius = BodyInt(payload, "radius") ?? 80;
-				bool all = SegKit.Says(payload, "all", "true");
-				bool sellFirst = !SegKit.Says(payload, "sell", "false");   // 存之前先按出售策略卖(11-15 主播),{"sell":false} 跳过
-				string keep = StashKeep(payload), take = StashTakeName(payload);
-				string only = store ? StashOnly(payload) : "";
+				if (!JsonReq.TryParse(payload, out var req, out var jerr))
+					return HttpParams.BadJson(jerr, payload);
+				string op = store ? "stash" : "stash_take";
+				string usage = store
+					? "POST /stash {\"radius\":80,\"all\":false,\"sell\":true,\"keep\":\"铁锭,凝胶\"|[\"铁锭\"],\"only\":\"...\"}"
+					: "POST /stash_take {\"name\":\"铁锭\"(兼容item/id),\"count\":20(兼容qty,0=全部),\"radius\":80}";
+				var unknown = store
+					? req.UnknownKeys("radius", "all", "sell", "keep", "only", "items")
+					: req.UnknownKeys("name", "item", "item_name", "id", "item_id", "count", "qty", "amount", "radius");
+				if (unknown.Count > 0)
+					return JsonReq.UnknownKeysFail(op, unknown, usage);
+
+				int radius = req.Int("radius") ?? 80;
+				bool all = req.Bool("all") == true;
+				bool sellFirst = req.Bool("sell") != false;
+				string keep = store ? string.Join(",", req.StrList("keep")) : "";
+				string take = !store ? (req.Str("name", "item", "item_name", "id", "item_id") ?? "") : "";
+				int takeCount = 0;
+				if (!store)
+				{
+					if (take.Length == 0)
+						return Day2Http.Fail("bad_params", 400, new { detail = "缺少要取的物品名 name/item", usage, help = "GET /help?op=stash_take" });
+					if (req.Has("count", "qty", "amount"))
+					{
+						int? c = req.Int("count", "qty", "amount");
+						if (!c.HasValue || c.Value < 0)
+							return Day2Http.Fail("bad_params", 400, new { detail = "count/qty 必须为非负整数(0=全部)", usage, help = "GET /help?op=stash_take" });
+						takeCount = c.Value;
+					}
+				}
+				var onlyList = store ? req.StrList("only").Concat(req.StrList("items")).Where(s => s.Length > 0).ToList() : new List<string>();
+				string only = string.Join(",", onlyList);
 				ChestFinder.TakeLookup lookup = !store && Main.netMode == Terraria.ID.NetmodeID.MultiplayerClient
 					? ChestFinder.LookupStashTake(take, radius)
 					: null;
 				bool Go(out string why) => store
 					? Stash.Start(radius, keep, out why, all, sellFirst, only)
-					: Stash.StartTake(take, BodyInt(payload, "count") ?? 0, radius, out why, lookup);
+					: Stash.StartTake(take, takeCount, radius, out why, lookup);
 				string why = "";
 				if (!OnMain(() => Go(out why), out bool started)) return Reply(SegKit.Busy);
 				if (!started) return Reply(SegKit.Fail(why));

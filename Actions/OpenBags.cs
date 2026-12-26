@@ -450,18 +450,25 @@ namespace AiTerra
 				if (p.bank?.item != null) foreach (var it in p.bank.item.Take(40)) if (Kind(it, "all")) stored.Add("{\"in\":\"pet\",\"name\":\"" + HttpServerSystem.JsonEscPublic(it.Name) + "\",\"stack\":" + it.stack + "}");
 				sb.Append(",\"stored\":[").Append(string.Join(",", stored)).Append(']');
 				sb.Append(",\"mounted\":").Append(p.mount.Active ? "true" : "false");
-				sb.Append(",\"inventory_free\":").Append(FreeSlots(p)).Append(",\"openable\":[");
+				int free = FreeSlots(p);
+				sb.Append(",\"inventory_free\":").Append(free).Append(",\"openable\":[");
 				bool first = true;
+				int minShortage = int.MaxValue;
 				for (int i = 0; i < 58; i++)
 				{
 					var it = p.inventory[i];
 					if (!Kind(it, "all")) continue;
 					if (!first) sb.Append(',');
 					first = false;
+					int need = NeedFree(p, it);
+					int shortage = System.Math.Max(0, need - free);
+					if (shortage < minShortage) minShortage = shortage;
 					sb.Append("{\"slot\":").Append(i).Append(",\"name\":\"").Append(HttpServerSystem.JsonEscPublic(it.Name)).Append("\",\"stack\":").Append(it.stack)
-						.Append(",\"kind\":\"").Append(ItemID.Sets.BossBag[it.type] ? "boss" : ItemID.Sets.IsFishingCrate[it.type] ? "crate" : "other").Append("\",\"need_free\":").Append(NeedFree(it)).Append('}');
+						.Append(",\"kind\":\"").Append(ItemID.Sets.BossBag[it.type] ? "boss" : ItemID.Sets.IsFishingCrate[it.type] ? "crate" : "other")
+						.Append("\",\"need_free\":").Append(need).Append(",\"shortage\":").Append(shortage).Append('}');
 				}
 				sb.Append(']');
+				if (minShortage != int.MaxValue) sb.Append(",\"min_slot_shortage\":").Append(minShortage);
 			}
 			return sb.Append('}').ToString();
 		}

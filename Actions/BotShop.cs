@@ -51,17 +51,26 @@ public static class BotShop
     // shopName is the registered short name; most shops use "Shop".
     public static bool Open(int npcWho, string shopName = "Shop")
     {
-        if (Main.gameMenu || Main.dedServ || (uint)npcWho >= (uint)Main.maxNPCs)
-            return false;
+        Why = "";
+        if (Main.gameMenu) { Why = "game_menu"; return false; }
+        if (Main.dedServ) { Why = "server"; return false; }
+        if ((uint)npcWho >= (uint)Main.maxNPCs) { Why = "invalid_npc_index"; return false; }
 
         Player p = Main.LocalPlayer;
         NPC npc = Main.npc[npcWho];
-        if (!p.active || p.dead || !npc.active || !InTalkRange(p, npc))
-            return false;
+        if (!p.active) { Why = "player_inactive"; return false; }
+        if (p.dead) { Why = "player_dead"; return false; }
+        if (!npc.active) { Why = "npc_inactive"; return false; }
+        if (!InTalkRange(p, npc)) { Why = "out_of_range"; return false; }
 
         string fullName = NPCShopDatabase.GetShopName(npc.type, shopName);
         if (!NPCShopDatabase.TryGetNPCShop(fullName, out _))
+        {
+            Why = npc.ModNPC != null
+                ? $"mod_npc_custom_shop({npc.FullName} 是模组NPC且未注册标准NPCShopDatabase商店,无法通过 /shop_open 直接打开)"
+                : $"no_shop({npc.FullName} 没有商店功能)";
             return false;
+        }
 
         Main.CancelHairWindow();
         Main.InGuideCraftMenu = Main.InReforgeMenu = false;

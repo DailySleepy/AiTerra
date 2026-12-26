@@ -294,8 +294,9 @@ namespace AiTerra
                 // 右键这一格(祭坛、拉杆、门……):{"x":..,"y":..,"seconds":60}。够不着先走过去。进度 /tile_use_status,停 /tile_use_stop
                 if (path == "/tile_use")
                 {
-                    int? ux = (int?)Number(obj, "x") ?? (int?)Number(obj, "tile_x"), uy = (int?)Number(obj, "y") ?? (int?)Number(obj, "tile_y");
-                    if (!ux.HasValue || !uy.HasValue) return Day2Http.Fail("coordinates_required", 400);
+                    int? ux = (int?)Number(obj, "x") ?? (int?)Number(obj, "gx") ?? (int?)Number(obj, "tile_x");
+                    int? uy = (int?)Number(obj, "y") ?? (int?)Number(obj, "gy") ?? (int?)Number(obj, "tile_y");
+                    if (!ux.HasValue || !uy.HasValue) return Day2Http.Fail("coordinates_required", 400, new { usage = "POST /tile_use {\"x\":X,\"y\":Y}(兼容 gx/gy)", help = "GET /help?op=tile_use" });
                     int usec = (int)(Number(obj, "seconds") ?? 0);
                     return Game(() => TileUse.Start(ux.Value, uy.Value, usec, out string why)
                         ? (200, "{\"ok\":true,\"accepted\":true,\"note\":\"" + (TileUse.IsBed
@@ -898,12 +899,13 @@ namespace AiTerra
                 if (path == "/reforge")
                 {
                     string item = Text(obj, "item");
+                    if (item.Length == 0) item = Text(obj, "name");
                     int slot = (int)(Number(obj, "slot") ?? -1);
                     string target = Text(obj, "target");
                     long budget = Number(obj, "budget") ?? (Number(obj, "budget_gold") ?? 0) * 10000;
                     int maxTries = (int)(Number(obj, "max_tries") ?? 0);
                     bool quote = obj.TryGetProperty("quote", out var qv) && qv.ValueKind == JsonValueKind.True;
-                    if (item.Length == 0 && slot < 0) return Day2Http.Fail("bad_params", 400, "要 item 或 slot");
+                    if (item.Length == 0 && slot < 0) return Day2Http.Fail("bad_params", 400, new { detail = "需要 item(或 name) 或 slot", usage = "POST /reforge {\"item\":\"武器名\",\"target\":\"虚幻\",\"accept\":[\"致命\",\"恶魔\"],\"budget_gold\":100,\"force\":false}", help = "GET /help?op=reforge" });
                     // accept:"致命|恶魔" 或 ["致命","恶魔"]:次一档也接受,刷到就停(11-20);target 也认 "top2"/"前两档"
                     string accept = obj.TryGetProperty("accept", out var accv) && accv.ValueKind == JsonValueKind.Array
                         ? string.Join("|", accv.EnumerateArray().Select(e => e.ValueKind == JsonValueKind.String ? e.GetString() : e.GetRawText()))
@@ -921,13 +923,14 @@ namespace AiTerra
                 if (path == "/pylon_go")
                 {
                     string to = Text(obj, "to");
-                    int gx = (int)(Number(obj, "gx") ?? 0), gy = (int)(Number(obj, "gy") ?? 0);
+                    if (to.Length == 0) to = Text(obj, "name");
+                    int gx = (int)(Number(obj, "gx") ?? Number(obj, "x") ?? 0), gy = (int)(Number(obj, "gy") ?? Number(obj, "y") ?? 0);
                     return Game(() => PylonTravel.Start(to, gx, gy, out string why)
                         ? (200, "{\"ok\":true,\"accepted\":true,\"note\":\"poll /pylon_go_status\",\"status\":" + PylonTravel.StatusJson() + "}")
                         // 已经在那座塔旁边:不是失败(11-20 鱼:寻路自动坐塔刚把人传过去,回 error 像误报)
                         : why.StartsWith("already_there:")
                         ? (200, "{\"ok\":true,\"already_there\":true,\"detail\":\"" + HttpServerSystem.JsonEscPublic(why.Substring("already_there:".Length)) + "\"}")
-                        : (200, "{\"ok\":false,\"error\":\"" + HttpServerSystem.JsonEscPublic(why) + "\"}"));
+                        : (200, "{\"ok\":false,\"error\":\"" + HttpServerSystem.JsonEscPublic(why) + "\",\"help\":\"GET /help?op=pylon_go\"}"));
                 }
                 if (path == "/pylon_go_status") return (200, PylonTravel.StatusJson());
                 if (path == "/pylon_go_stop") return Game(() => { PylonTravel.Stop(); return (200, PylonTravel.StatusJson()); });

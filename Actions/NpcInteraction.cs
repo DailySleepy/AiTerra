@@ -135,8 +135,15 @@ namespace AiTerra
                 if (RescueTarget(npc.type) >= 0) return Day2Http.Fail("rescue_required",409,new { npc_id=npc.whoAmI, note="POST /npc_talk first; retry the shop once rescue_pending is false" });
                 bool opened = BotShop.Open(npc.whoAmI);
                 HttpServerSystem.ShopLast = opened ? "opened" : "open_failed:" + BotShop.Why;
-                return opened ? Day2Http.Ok(new { ok = true, accepted = true, npc_id = npc.whoAmI, name = npc.FullName, shop = ShopState() })
-                    : Day2Http.Fail("shop_open_failed", 409, BotShop.Why);
+                if (opened) return Day2Http.Ok(new { ok = true, accepted = true, npc_id = npc.whoAmI, name = npc.FullName, shop = ShopState() });
+                string hint = BotShop.Why.StartsWith("mod_npc_custom_shop")
+                    ? "该模组NPC使用自定义对话/多商店机制，无法直接 /shop_open；可先 /npc_talk 查看对话按钮或改用其它NPC"
+                    : BotShop.Why.StartsWith("no_shop")
+                    ? $"{npc.FullName} 本身不是商店NPC，无需反复开店"
+                    : BotShop.Why == "out_of_range"
+                    ? "离NPC太远，请先走近后重试"
+                    : "确认存活、在对话距离内且未被其他界面占用";
+                return Day2Http.Fail("shop_open_failed", 409, new { reason = BotShop.Why, npc_id = npc.whoAmI, name = npc.FullName, is_mod_npc = npc.ModNPC != null, hint, help = "GET /help?op=shop_open" });
             }
             _lifeAtTalk = p.statLife; _lifeAtTalkNpc = npc.whoAmI;
             OpenTalk(p, npc);

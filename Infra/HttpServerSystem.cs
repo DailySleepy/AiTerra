@@ -59,6 +59,8 @@ namespace AiTerra
 		public static void QueueTeleport(int x, int y) => _tpQueue.Enqueue((x, y));
 
 		static volatile bool _haltPending;        // /halt:下一帧急停
+		static volatile bool _haltAllPending;     // /halt {"all":true}:同时停 /give 队列与 /hunt
+		static volatile string _haltLastReport = "";
 		static volatile bool _lootAllRequested;   // /loot_all:下一帧把开着的箱子掏空
 		// /interact 的结果。拒绝的原因也写在这里,调用方从 /state 的 last_interact 读
 		public static volatile string LastInteract = "idle";
@@ -131,7 +133,29 @@ namespace AiTerra
 			if (!AnnounceOnce()) return;
 			if (Main.LocalPlayer is not { active: true }) return;
 
-			if (_haltPending) { _haltPending = false; Halt.AllAndPause(); }
+			if (_haltPending)
+			{
+				bool haltAll = _haltAllPending;
+				_haltPending = false;
+				_haltAllPending = false;
+				string rep = Halt.AllAndPause();
+				if (haltAll)
+				{
+					var extra = new List<string>();
+					if (GiveJob.IsRunning || GiveJob.QueueCount > 0 || GiveJob.RecvRunning)
+					{
+						GiveJob.StopAll("halt(all)");
+						extra.Add("交易(/give)");
+					}
+					if (HuntMode.On)
+					{
+						HuntMode.SetOn(false);
+						extra.Add("狩猎(/hunt)");
+					}
+					if (extra.Count > 0) rep += "；已一并停止:" + string.Join("、", extra);
+				}
+				_haltLastReport = rep;
+			}
 			while (_mainWork.TryDequeue(out var job)) job();
 
 			EventBus.Heartbeat();    // /events 靠这个判断游戏还在跑
@@ -457,6 +481,7 @@ namespace AiTerra
 
 		static readonly DispatchForward[] DispatchForwards =
 		{
+			new(HelpHttp.Handles, (p, b, q) => HelpHttp.Dispatch(p, b, q, System.IO.Path.Combine(Main.SavePath ?? "", "ModSources", "AiTerra", "CAPABILITIES.md"))), // GET /help?op=... 按需单接口规格卡
 			new(EventsHttp.Handles, (p, b, q) => EventsHttp.Dispatch(p, b, q)),
 			new(IdleWatcher.Handles, (p, b, q) => IdleWatcher.Dispatch(p, b)),             // 闲下来事件(Infra/IdleWatcher.cs)
 			new(BuffTable.Handles, (p, b, q) => BuffTable.Dispatch(p, b)),                 // 无尽 buff 表

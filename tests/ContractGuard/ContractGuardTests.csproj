@@ -1,0 +1,12 @@
+<Project Sdk="Microsoft.NET.Sdk">
+  <PropertyGroup>
+    <OutputType>Exe</OutputType>
+    <TargetFramework>net8.0</TargetFramework>
+    <LangVersion>latest</LangVersion>
+  </PropertyGroup>
+  <ItemGroup>
+    <Compile Include="Program.cs.txt" />
+    <Compile Include="../../Infra/JsonReq.cs" Link="JsonReq.cs" />
+    <Compile Include="../../Infra/HelpHttp.cs" Link="HelpHttp.cs" />
+  </ItemGroup>
+</Project>

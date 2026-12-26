@@ -727,11 +727,26 @@ namespace AiTerra
 
 			static (int Status, string Body) HaltNow(string payload)
 			{
-				// 急停要停几十个原语、动控制权锁,只置位交给主线程。急停会切 Manual,自动战斗跟着停;
-				// 11-04 停完以为还在自动打差点被打死,所以回包写明怎么恢复
+				// 急停要停几十个原语、动控制权锁,只置位交给主线程。支持 {"all":true} 一并停 /give 队列与 /hunt
+				bool haltAll = false;
+				if (JsonReq.TryParse(payload, out var req, out _))
+					haltAll = req.Bool("all") == true;
+				var stillActive = new List<string>();
+				if (!haltAll)
+				{
+					if (GiveJob.IsRunning || GiveJob.QueueCount > 0 || GiveJob.RecvRunning)
+						stillActive.Add($"give(运行中/排队{GiveJob.QueueCount}单{(GiveJob.RecvRunning ? "/收货中" : "")},用 /give_stop 或 /halt {{\"all\":true}} 停止)");
+					if (HuntMode.On)
+						stillActive.Add("hunt(狩猎开启中,用 /hunt {\"on\":false} 或 /halt {\"all\":true} 停止)");
+				}
+				_haltAllPending = haltAll;
 				_haltPending = true;
-				return Ok(new JsonObj().Bool("ok", true).Bool("manual", true).Bool("combat_paused", true)
-					.Str("note", "自动战斗和走位已暂停,恢复用 POST /combat {\"on\":true}").Done());
+				var j = new JsonObj().Bool("ok", true).Bool("manual", true).Bool("combat_paused", true).Bool("all", haltAll)
+					.Str("note", haltAll ? "已请求全停(含 /give 队列与 /hunt),自动战斗已暂停,恢复用 POST /combat {\"on\":true}"
+						: "自动战斗和走位已暂停,恢复用 POST /combat {\"on\":true}");
+				if (stillActive.Count > 0)
+					j.Raw("still_active", "[" + string.Join(",", stillActive.Select(s => "\"" + JsonEsc(s) + "\"")) + "]");
+				return Ok(j.Done());
 			}
 
 			static (int Status, string Body) Teleport(string payload)
@@ -950,18 +965,29 @@ namespace AiTerra
 
 			static (int Status, string Body) Have(string payload)
 			{
-				// 身上有几个某物品。{"id":N},11-28 起也认 {"name":"日耀碎片"}、{"item":...}、{"id":"3458"}
-				string flat = Flat(payload);
-				string idText = Digits(flat, "id", signed: false);
-				string name = idText != null ? null : BodyStr(payload, "name") ?? BodyStr(payload, "item") ?? BodyStr(payload, "id");
-				int id = idText != null ? int.Parse(idText) : ItemIdFromText(name);
+				// 身上有几个某物品。兼容 id / item_id / item / name / item_name 与 n / count
+				if (!JsonReq.TryParse(payload, out var req, out var jerr))
+					return HttpParams.BadJson(jerr, payload);
+				int id = 0;
+				string rawName = null;
+				foreach (var k in new[] { "id", "item_id", "item", "name", "item_name" })
+				{
+					if (!req.TryGet(out var el, k) || el.ValueKind == JsonValueKind.Null) continue;
+					rawName = HttpParams.AsText(el) ?? el.GetRawText();
+					if (string.IsNullOrWhiteSpace(rawName)) continue;
+					if (JsonReq.TryLong(el, out long numId))
+						id = numId > 0 && numId <= int.MaxValue ? (int)numId : -1;
+					else
+						id = ItemIdFromText(rawName);
+					break;
+				}
 				if (id <= 0)
 				{
-					if (string.IsNullOrWhiteSpace(name)) return Bad(BadParams);
-					return Bad(new JsonObj().Str("error", "unknown_item").Str("name", name)
-						.Raw("candidates", ItemFuzzy.CandidatesJson(name)).Done());   // 12-04 #45:给候选
+					if (string.IsNullOrWhiteSpace(rawName)) return Bad("{\"error\":\"bad_params\",\"usage\":\"POST /have {\\\"item\\\":\\\"名字或id\\\",\\\"n\\\":1}\",\"help\":\"GET /help?op=have\"}");
+					return Bad(new JsonObj().Str("error", "unknown_item").Str("name", rawName)
+						.Raw("candidates", ItemFuzzy.CandidatesJson(rawName)).Str("help", "GET /help?op=have").Done());
 				}
-				int want = Num(flat, "n", 1, signed: false);
+				int want = Math.Max(1, req.Int("n", "count", "qty") ?? 1);
 				// 11-28:在主线程数(背包、虚空袋、宠物、箱子、地上),细节见 Predicates.HaveJson
 				if (!OnMain(() => Predicates.HaveJson(id, want), out string body)) return (503, BusyOk);
 				return Ok(body);

@@ -1,0 +1,92 @@
+using System;
+using System.Collections.Specialized;
+using System.IO;
+using System.Text.Json;
+using AiTerra;
+
+public static class Program
+{
+	static int pass, fail;
+	static void Test(string name, Action run)
+	{
+		try { run(); pass++; Console.WriteLine("PASS " + name); }
+		catch (Exception e) { fail++; Console.WriteLine("FAIL " + name + ": " + e.Message); }
+	}
+	static void Assert(bool cond, string msg) { if (!cond) throw new Exception(msg); }
+
+	public static int Main()
+	{
+		Test("JsonReq normalizes camelCase and snake_case", () =>
+		{
+			Assert(JsonReq.TryParse("{\"findOnly\":true,\"min_price\":120,\"budgetGold\":\"200.0\"}", out var r, out _), "parse ok");
+			Assert(r.Bool("find_only") == true, "findOnly -> find_only");
+			Assert(r.Int("minPrice") == 120, "min_price -> minPrice");
+			Assert(r.Int("budget_gold") == 200, "budgetGold string float -> 200");
+		});
+
+		Test("JsonReq rejects unknown keys while allowing frontend passthrough keys", () =>
+		{
+			Assert(JsonReq.TryParse("{\"item\":\"木材\",\"qty\":5,\"noWait\":true,\"here\":true}", out var okReq, out _), "parse ok");
+			var u1 = okReq.UnknownKeys("item", "name", "count", "qty");
+			Assert(u1.Count == 0, "passthrough keys allowed, got: " + string.Join(",", u1));
+
+			Assert(JsonReq.TryParse("{\"item\":\"木材\",\"who\":\"A\",\"typo_key\":1}", out var badReq, out _), "parse ok");
+			var u2 = badReq.UnknownKeys("item", "to", "who", "count");
+			Assert(u2.Count == 1 && u2[0] == "typo_key", "expected typo_key, got: " + string.Join(",", u2));
+			var (st, body) = JsonReq.UnknownKeysFail("give", u2, "POST /give {...}");
+			Assert(st == 400 && body.Contains("unknown_params") && body.Contains("GET /help?op=give"), "bad fail body: " + body);
+		});
+
+		Test("JsonReq StrList supports both comma string and JSON array", () =>
+		{
+			Assert(JsonReq.TryParse("{\"keep\":[\"铁锭\",\"凝胶\",188]}", out var r1, out _), "parse array");
+			var l1 = r1.StrList("keep");
+			Assert(l1.Count == 3 && l1[0] == "铁锭" && l1[2] == "188", "array mismatch");
+
+			Assert(JsonReq.TryParse("{\"keep\":\"铁锭, 凝胶、木材\"}", out var r2, out _), "parse csv");
+			var l2 = r2.StrList("keep");
+			Assert(l2.Count == 3 && l2[1] == "凝胶" && l2[2] == "木材", "csv mismatch");
+		});
+
+		Test("JsonReq TryPoint supports both gx/gy and x/y", () =>
+		{
+			Assert(JsonReq.TryParse("{\"x\":1200,\"y\":450}", out var r1, out _), "parse xy");
+			Assert(r1.TryPoint(out int x1, out int y1) && x1 == 1200 && y1 == 450, "xy failed");
+
+			Assert(JsonReq.TryParse("{\"gx\":\"800\",\"gy\":300.0}", out var r2, out _), "parse gxgy");
+			Assert(r2.TryPoint(out int x2, out int y2) && x2 == 800 && y2 == 300, "gxgy failed");
+		});
+
+		Test("JsonReq rejects non-object JSON or malformed JSON", () =>
+		{
+			Assert(!JsonReq.TryParse("[1,2,3]", out _, out var e1) && e1 != null, "array should fail");
+			Assert(!JsonReq.TryParse("{\"a\":", out _, out var e2) && e2 != null, "bad json should fail");
+		});
+
+		Test("HelpHttp returns index, builtin card, alias card, capabilities slice, and 404", () =>
+		{
+			string capPath = Path.GetFullPath(Path.Combine(AppContext.BaseDirectory, "..", "..", "..", "..", "..", "CAPABILITIES.md"));
+			var (s0, b0) = HelpHttp.Dispatch("/help", "{}", new NameValueCollection(), capPath);
+			Assert(s0 == 200 && b0.Contains("\"ops\":") && b0.Contains("\"give\""), "index fail: " + b0);
+
+			var q1 = new NameValueCollection { ["op"] = "give" };
+			var (s1, b1) = HelpHttp.Dispatch("/help", "{}", q1, capPath);
+			Assert(s1 == 200 && b1.Contains("\"source\":\"builtin\"") && b1.Contains("slot"), "give card fail: " + b1);
+
+			var q2 = new NameValueCollection { ["op"] = "tb_wait" };
+			var (s2, b2) = HelpHttp.Dispatch("/help", "{}", q2, capPath);
+			Assert(s2 == 200 && b2.Contains("\"op\":\"events\"") && b2.Contains("boss_fight_end"), "alias fail: " + b2);
+
+			var q3 = new NameValueCollection { ["op"] = "lunar_towers" };
+			var (s3, b3) = HelpHttp.Dispatch("/help", "{}", q3, capPath);
+			Assert(s3 == 200 && b3.Contains("\"source\":\"capabilities\"") && b3.Contains("天界柱"), "cap slice fail: " + b3);
+
+			var q4 = new NameValueCollection { ["op"] = "no_such_route_xyz" };
+			var (s4, b4) = HelpHttp.Dispatch("/help", "{}", q4, capPath);
+			Assert(s4 == 404 && b4.Contains("help_not_found"), "404 fail: " + b4);
+		});
+
+		Console.WriteLine($"ContractGuard C# tests: pass={pass} fail={fail}");
+		return fail == 0 ? 0 : 1;
+	}
+}

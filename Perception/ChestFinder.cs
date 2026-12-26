@@ -271,6 +271,7 @@ namespace AiTerra
 			public int N = 10;
 			public int MaxDist;
 			public bool Peek, Unopened, Summary, Opened;
+			public int? CenterX, CenterY;
 		}
 
 		// 原始结果(只带 id,不带名字;联机由服务器做,语言按客户端的出)
@@ -323,7 +324,8 @@ namespace AiTerra
 		{
 			var raw = new Raw();
 			if (p == null || !p.active) { raw.Ok = false; raw.Err = "no_player"; return raw; }
-			float px = p.Center.X / 16f, py = p.Center.Y / 16f;
+			float px = q.CenterX.HasValue ? q.CenterX.Value : p.Center.X / 16f;
+			float py = q.CenterY.HasValue ? q.CenterY.Value : p.Center.Y / 16f;
 			raw.From = new[] { (int)px, (int)py };
 			var want = new HashSet<string>(q.Kinds);
 			var all = new List<(RawChest c, Kind k)>();
@@ -873,18 +875,39 @@ namespace AiTerra
 
 		static (int, string) Find(JsonElement o)
 		{
+			string rawJson = o.GetRawText();
+			if (!JsonReq.TryParse(rawJson, out var req, out var jerr))
+				return HttpParams.BadJson(jerr, rawJson);
+			var unknown = req.UnknownKeys("kind", "kinds", "item", "name", "item_name", "n", "limit", "max_dist",
+				"peek", "unopened", "opened", "go", "cx", "cy", "x", "y", "gx", "gy");
+			if (unknown.Count > 0)
+				return JsonReq.UnknownKeysFail("find_chests", unknown, "POST /find_chests {\"kind\":\"ivy\",\"item\":\"蜂膝弓\",\"cx\":X,\"cy\":Y,\"n\":10,\"max_dist\":800,\"unopened\":true}");
+
 			var kinds = KindList(o);
-			bool any = kinds.Count == 0 && (Str(o, "kind") ?? "").Trim().ToLowerInvariant() is "any" or "all" or "全部";
-			string itemText = Str(o, "item") ?? Str(o, "name");
+			string rawKind = req.Str("kind") ?? "";
+			bool any = kinds.Count == 0 && rawKind.Trim().ToLowerInvariant() is "any" or "all" or "全部";
+			string itemText = req.Str("item", "name", "item_name");
 			int item = 0; string itemNote = null;
 			if (!string.IsNullOrWhiteSpace(itemText))
 			{
 				bool okItem = HttpServerSystem.OnMain(() => ResolveItem(itemText, out itemNote), out item, 2500);
 				if (!okItem) return Fail("game_busy", null, 503);
-				if (item <= 0) return Fail("unknown_item", $"认不出物品「{itemText}」,换个名字或给 id");
+				if (item <= 0) return Fail("unknown_item", $"认不出物品「{itemText}」,换个名字或给 id;候选:{ItemFuzzy.CandidatesJson(itemText)}");
 			}
-			int n = Math.Clamp(Int(o, "n", 10), 1, MaxN);
-			var q = new Req { N = n, MaxDist = Math.Max(0, Int(o, "max_dist", 0)), Peek = Bool(o, "peek"), Unopened = Bool(o, "unopened"), Opened = Bool(o, "opened"), Item = item };
+			int n = Math.Clamp(req.Int("n", "limit") ?? 10, 1, MaxN);
+			int? cx = req.Int("cx", "x", "gx");
+			int? cy = req.Int("cy", "y", "gy");
+			var q = new Req
+			{
+				N = n,
+				MaxDist = Math.Max(0, req.Int("max_dist") ?? 0),
+				Peek = req.Bool("peek") == true,
+				Unopened = req.Bool("unopened") == true,
+				Opened = req.Bool("opened") == true,
+				Item = item,
+				CenterX = cx,
+				CenterY = cy,
+			};
 
 			// 按物品找:原版战利品表里它出在哪几种箱子,那几种也一起找(只给没开过的)
 			List<ChestLoot.Source> sources = null;

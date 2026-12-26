@@ -40,32 +40,36 @@ namespace AiTerra
 
 		public static (int Status, string Body) Dispatch(string path, string payload)
 		{
-			int itemId; string raw; int slot = -1; bool hasTarget;
+			int itemId = 0; string raw = ""; int slot = -1; bool hasTarget; int? targetWx = null, targetWy = null;
 			try
 			{
-				using var doc = JsonDocument.Parse(string.IsNullOrWhiteSpace(payload) ? "{}" : payload);
-				var o = doc.RootElement;
-				if (o.ValueKind != JsonValueKind.Object) return (400, "{\"ok\":false,\"error\":\"bad_request\"}");
-				itemId = HttpParams.PayloadItem(payload, "item", out raw);
-				if (o.TryGetProperty("slot", out var sv) && HttpParams.TryInt(sv, out long sl)) slot = (int)sl;
-				hasTarget = o.TryGetProperty("target_wx", out _) && o.TryGetProperty("target_wy", out _);
+				if (!JsonReq.TryParse(payload, out var req, out var jerr)) return HttpParams.BadJson(jerr, payload);
+				string itemKey = req.Has("item") ? "item" : req.Has("name") ? "name" : req.Has("item_name") ? "item_name" : null;
+				if (itemKey != null && req.TryGet(out var iv, itemKey))
+				{
+					raw = HttpParams.AsText(iv) ?? iv.GetRawText();
+					itemId = HttpParams.ItemId(iv);
+				}
+				slot = req.Int("slot") ?? -1;
+				hasTarget = req.Has("target_wx") && req.Has("target_wy");
+				if (hasTarget) { targetWx = req.Int("target_wx"); targetWy = req.Int("target_wy"); }
 			}
 			catch (JsonException e) { return HttpParams.BadJson(e, payload); }
-			// 【12-06 坐标读不出来别转】以前两个键在就转 /item_use;值是 null/"abc" 时 /item_use 读不出坐标,
-			// 又因为给了 slot/item 转回来,两边来回转到栈溢出,游戏直接没了。照 /item_use 自己的读法(BodyInt)
-			// 能读出来才转;键在、读不出就当参数错
 			if (hasTarget)
 			{
-				string rb = payload.Replace(" ", "");
-				if (HttpServerSystem.BodyInt(rb, "target_wx") == null || HttpServerSystem.BodyInt(rb, "target_wy") == null)
+				if (!targetWx.HasValue || !targetWy.HasValue)
 					return (400, "{\"ok\":false,\"error\":\"bad_params\",\"detail\":\"target_wx/target_wy 要是整数格坐标(给了但读不出来);不对着格子用就别带这两个键\""
 						+ ",\"usage\":\"POST /use_item {\\\"item\\\":\\\"名字或id\\\"} 或 {\\\"slot\\\":N};对着某格用再加 target_wx/target_wy\"}");
-				return ToItemUse(payload);
+				// 若调用方传了驼峰 targetWx/targetWy，补成规范键转交 /item_use
+				string fwdPayload = payload;
+				if (!payload.Contains("\"target_wx\""))
+					fwdPayload = payload.TrimEnd().TrimEnd('}') + $",\"target_wx\":{targetWx.Value},\"target_wy\":{targetWy.Value}}}";
+				return ToItemUse(fwdPayload);
 			}
 			// 下面要在 HTTP 线程上等主线程几帧;从主线程调(AgentTools)就会把游戏卡死,不接
 			if (MainThread.IsCurrent) return (409, "{\"ok\":false,\"error\":\"main_thread\",\"detail\":\"/use_item 要等几帧,只能从 HTTP 调\"}");
-			if (itemId < 0) return (400, "{\"ok\":false,\"error\":\"unknown_item\",\"item\":\"" + J(raw) + "\"}");
-			if (itemId == 0 && slot < 0) return (400, "{\"ok\":false,\"error\":\"bad_params\",\"usage\":\"POST /use_item {\\\"item\\\":\\\"名字或id\\\"} 或 {\\\"slot\\\":N};对着某格用再加 target_wx/target_wy\"}");
+			if (itemId < 0) return (400, "{\"ok\":false,\"error\":\"unknown_item\",\"item\":\"" + J(raw) + "\",\"candidates\":" + ItemFuzzy.CandidatesJson(raw) + ",\"help\":\"GET /help?op=use_item\"}");
+			if (itemId == 0 && slot < 0) return (400, "{\"ok\":false,\"error\":\"bad_params\",\"usage\":\"POST /use_item {\\\"item\\\":\\\"名字或id\\\"}(兼容 name) 或 {\\\"slot\\\":N};对着某格用再加 target_wx/target_wy\",\"help\":\"GET /help?op=use_item\"}");
 
 			// ① 主线程:找格子、能不能用的硬条件、拿上手、记下用之前的样子、按键
 			int type = 0, hot = -1, before = 0, reqId = 0; string evBefore = "", name = "", via = "";

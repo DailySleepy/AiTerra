@@ -32,6 +32,7 @@ namespace AiTerra
 			"/walk_place" => SegC.WalkPlaceStart(payload),
 			"/walk_place_status" => SegKit.Reply(WalkPlace.StatusJson()),
 			"/walk_place_stop" => SegKit.Reply(SegKit.Run(WalkPlace.Stop)),
+			// 注: /drop 和 /drop_status 优先由 Day2Http 接管(支持丢背包物品及 {} 穿平台),此处仅作后备
 			"/drop" => SegKit.Reply(DropDown.Start(out string dropWhy) ? "{\"accepted\":true,\"note\":\"poll /drop_status\"}" : SegKit.Refuse(dropWhy)),
 			"/drop_status" => SegKit.Reply(DropDown.StatusJson()),
 			"/drop_stop" => SegKit.Reply(SegKit.Run(DropDown.Stop)),
@@ -69,8 +70,8 @@ namespace AiTerra
 			"/debug_invasion" => SegKit.Reply(SegC.DebugInvasion(payload)),
 			"/nav_recede_stop" => SegKit.Reply(SegC.RecedeStop()),
 			"/instruction" => SegKit.Reply(AgentChat.Instructions.TryDequeue(out var said) ? SegKit.Obj(SegKit.Str("instruction", said)) : "{\"instruction\":null}"),
-			"/manual" => SegKit.Reply(SegC.ManualSwitch(payload)),
-			"/combat" => SegKit.Reply(SegC.CombatSwitch(payload)),
+			"/manual" => SegC.ManualSwitch(payload),
+			"/combat" => SegC.CombatSwitch(payload),
 			"/say" => SegC.Say(payload),
 			_ => null,
 		};
@@ -164,35 +165,33 @@ namespace AiTerra
 					SegKit.Raw("vel", Two(me.velocity.X, me.velocity.Y)), SegKit.Raw("pos", Two(me.position.X, me.position.Y)));
 			}
 
-			// 新导航:立刻回 id,结果查 /nav2/status
+			// 新导航:立刻回 id,结果查 /nav2/status(兼容 gx/gy 与 x/y)
 			internal static (int, string) Nav2Go(string payload)
 			{
-				string flat = SegKit.Squash(payload);
-				string gx = SegKit.Grab(flat, "\"gx\":(-?\\d+)"), gy = SegKit.Grab(flat, "\"gy\":(-?\\d+)");
-				if (gx == null || gy == null) return Reply("{\"ok\":false,\"reason\":\"bad_request\"}", 400);
-				int job = NvRun.Go(int.Parse(gx), int.Parse(gy));
+				if (!JsonReq.TryParse(payload, out var req, out var jerr))
+					return HttpParams.BadJson(jerr, payload);
+				if (!req.TryPoint(out int gx, out int gy))
+					return Reply("{\"ok\":false,\"reason\":\"bad_request\",\"usage\":\"POST /nav2/go {\\\"gx\\\":X,\\\"gy\\\":Y}(兼容 x/y)\",\"help\":\"GET /help?op=nav2/go\"}", 400);
+				int job = NvRun.Go(gx, gy);
 				NvRun.MarkTravel(job);
 				return Reply(SegKit.Obj("\"ok\":true", SegKit.Num("id", job)));
 			}
 
-			// 滚动视界导航(和 K 键同一个引擎),结果查 /nav_recede_done。目标语义必须由调用方明说,不能隐式改写:
-			// stand = 悬空格也要真站上去(盖房);reach = 够得着就行(开箱子);exact = 挖到那格;
-			// snap = "点空中 = 去它下面的地"(10-31 起必须显式要:以前默认 snap,(3183,436) 被一路穿到地下 (3183,515),报 done 时人在地下);
-			// 都没有 = Near。no_dig:这趟绝不挖,要挖才过得去就报 no_route
+			// 滚动视界导航(和 K 键同一个引擎),结果查 /nav_recede_done(兼容 gx/gy 与 x/y)
 			internal static (int, string) RecedeStart(string payload)
 			{
-				string flat = SegKit.Squash(payload);
-				string gx = SegKit.Grab(flat, "\"gx\":(-?\\d+)"), gy = SegKit.Grab(flat, "\"gy\":(-?\\d+)");
-				if (gx == null || gy == null) return Reply("{\"ok\":false,\"reason\":\"bad_request\"}", 400);
-				bool Has(string key) => Rx.IsMatch(flat, "\"" + key + "\":true");
-				var mode = Has("stand") ? RecedingNav.Mode.Stand
-					: Has("reach") ? RecedingNav.Mode.Reach
-					: Has("exact") ? RecedingNav.Mode.Mine
-					: Has("snap") ? RecedingNav.Mode.Snap
+				if (!JsonReq.TryParse(payload, out var req, out var jerr))
+					return HttpParams.BadJson(jerr, payload);
+				if (!req.TryPoint(out int gx, out int gy))
+					return Reply("{\"ok\":false,\"reason\":\"bad_request\",\"usage\":\"POST /nav_recede {\\\"gx\\\":X,\\\"gy\\\":Y,\\\"no_dig\\\":false}(兼容 x/y)\",\"help\":\"GET /help?op=nav_recede\"}", 400);
+				var mode = req.Bool("stand") == true ? RecedingNav.Mode.Stand
+					: req.Bool("reach") == true ? RecedingNav.Mode.Reach
+					: req.Bool("exact") == true ? RecedingNav.Mode.Mine
+					: req.Bool("snap") == true ? RecedingNav.Mode.Snap
 					: RecedingNav.Mode.Near;
 				OnMain(() => { Harvest.Stop(); return true; }, out _);   // 要去别处了,采集别再抢人
-				bool noDig = Has("no_dig");
-				RecedingNav.Start(int.Parse(gx), int.Parse(gy), mode, resumable: true, noMine: noDig);
+				bool noDig = req.Bool("no_dig") == true;
+				RecedingNav.Start(gx, gy, mode, resumable: true, noMine: noDig);
 				return Reply(SegKit.Ok);
 			}
 
@@ -723,49 +722,92 @@ namespace AiTerra
 				return SegKit.Ok;
 			}
 
-			// 外部"转人工":操控层入口统一按 Manual.On 收口。键盘注入对 Terraria 无效(Raw Input),只能开 HTTP 口切
-			internal static string ManualSwitch(string payload)
+			// 外部"转人工":操控层入口统一按 Manual.On 收口。{} 仅查看当前状态，必须显式传 on:true/false 才修改开关
+			internal static (int, string) ManualSwitch(string payload)
 			{
-				bool on = Rx.IsMatch(payload, "\"on\"\\s*:\\s*true");
-				if (!OnMain(() => { Manual.Set(on, "http"); return true; }, out _))
+				const string usage = "POST /manual {} 查看当前状态; {\"on\":true|false} 修改开关";
+				if (!JsonReq.TryParse(payload, out var req, out var jerr))
+					return HttpParams.BadJson(jerr, payload);
+				var unknown = req.UnknownKeys("on");
+				if (unknown.Count > 0)
+					return JsonReq.UnknownKeysFail("manual", unknown, usage);
+				bool changed = false;
+				if (req.Has("on"))
 				{
-					Manual.On = on;
-					DiagLog.Write($"[manual] http -> {(on ? "人工" : "自动")} (fallback)");
+					bool? onVal = req.Bool("on");
+					if (!onVal.HasValue)
+						return Day2Http.Fail("bad_params", 400, new { detail = "on 必须为布尔值 true 或 false", usage, help = "GET /help?op=manual" });
+					bool on = onVal.Value;
+					changed = true;
+					if (!OnMain(() => { Manual.Set(on, "http"); return true; }, out _))
+					{
+						Manual.On = on;
+						DiagLog.Write($"[manual] http -> {(on ? "人工" : "自动")} (fallback)");
+					}
 				}
-				return SegKit.Obj("\"ok\":true", SegKit.Bool("manual", Manual.On));
+				return Reply(SegKit.Obj("\"ok\":true", SegKit.Bool("manual", Manual.On), SegKit.Bool("changed", changed)));
 			}
 
-			// 攻击层单独开关(10-30 用户:拿到星怒前清怪效率低,Combat 每帧抢 Ax.Use 会让砍树/挖矿/导航卡死)。
-			// 和 /manual 不同:这里切 Combat.Enabled,Dodge 一起切(人被"带走"是 Dodge 干的:FightMinions 时它接管 20 格内地面小怪、40 格内飞怪),
-			// 关了攻击留着 Dodge 砍树照样被拽走。开的时候 Combat.Resume() 把 Manual.On 也清掉,不然回 true 人还是不打。
-			// 只带 minions / sentries(11-12)或 view_cap(11-13:auto 只在联机限、on 单人也限、off 不限)时不动 on
-			internal static string CombatSwitch(string payload)
+			// 攻击层单独开关:{} 仅查看当前状态，必须显式传 on:true/false 才修改战斗开关；
+			// 单独传 minions / sentries / view_cap 时不动 on。
+			internal static (int, string) CombatSwitch(string payload)
 			{
-				string body = payload ?? "";
-				bool? minions = SegKit.OnOff(body, "minions"), sentries = SegKit.OnOff(body, "sentries");
+				const string usage = "POST /combat {} 查看当前状态; {\"on\":true|false,\"minions\":bool,\"sentries\":bool,\"view_cap\":\"auto|on|off\"}";
+				if (!JsonReq.TryParse(payload, out var req, out var jerr))
+					return HttpParams.BadJson(jerr, payload);
+				var unknown = req.UnknownKeys("on", "minions", "sentries", "view_cap");
+				if (unknown.Count > 0)
+					return JsonReq.UnknownKeysFail("combat", unknown, usage);
+
+				// 先完成全部字段合法性校验，再写入状态，避免 400 脏副作用
+				bool? minions = null, sentries = null, onVal = null;
+				if (req.Has("minions"))
+				{
+					minions = req.Bool("minions");
+					if (!minions.HasValue)
+						return Day2Http.Fail("bad_params", 400, new { detail = "minions 必须为布尔值 true 或 false", usage, help = "GET /help?op=combat" });
+				}
+				if (req.Has("sentries"))
+				{
+					sentries = req.Bool("sentries");
+					if (!sentries.HasValue)
+						return Day2Http.Fail("bad_params", 400, new { detail = "sentries 必须为布尔值 true 或 false", usage, help = "GET /help?op=combat" });
+				}
+				string cap = req.Has("view_cap") ? (req.Str("view_cap") ?? "").ToLowerInvariant() : null;
+				if (cap != null && cap is not ("auto" or "on" or "off" or "true" or "false"))
+					return Day2Http.Fail("bad_params", 400, new { detail = "view_cap 仅支持 auto / on / off", usage, help = "GET /help?op=combat" });
+				if (req.Has("on"))
+				{
+					onVal = req.Bool("on");
+					if (!onVal.HasValue)
+						return Day2Http.Fail("bad_params", 400, new { detail = "on 必须为布尔值 true 或 false", usage, help = "GET /help?op=combat" });
+				}
+
 				if (minions is bool m) SummonUse.Minions = m;
 				if (sentries is bool s) SummonUse.Sentries = s;
-				string cap = SegKit.Grab(body, "\"view_cap\"\\s*:\\s*\"?(auto|on|off|true|false)\"?");
 				if (cap != null)
 				{
 					Combat.ViewCapMode = cap is "on" or "true" ? 1 : cap is "off" or "false" ? -1 : 0;
 					DiagLog.Write($"[combat] http -> view_cap {cap}");
 				}
-				bool summonOnly = (minions != null || sentries != null || cap != null) && !Rx.IsMatch(body, "\"on\"\\s*:");
-				bool on = summonOnly ? Combat.Enabled : !SegKit.Says(body, "on", "false");
-				if (summonOnly) DiagLog.Write($"[combat] http -> minions {SummonUse.Minions} sentries {SummonUse.Sentries}");
-				else
+				bool changedOn = false;
+				if (onVal is bool on)
 				{
+					changedOn = true;
 					Combat.Enabled = on;
 					Dodge.Enabled = on;
 					if (on) Combat.Resume(); else Combat.Stop();
 					DiagLog.Write($"[combat] http -> {(on ? "on" : "off")} (combat+dodge)");
 				}
+				else if (minions != null || sentries != null)
+				{
+					DiagLog.Write($"[combat] http -> minions {SummonUse.Minions} sentries {SummonUse.Sentries}");
+				}
 				string capMode = Combat.ViewCapMode > 0 ? "on" : Combat.ViewCapMode < 0 ? "off" : "auto";
 				string viewCap = SegKit.Obj(SegKit.Lit("mode", capMode), SegKit.Bool("active", Combat.ViewCapOn),
 					SegKit.Raw("half_cells", "[" + Combat.ViewHalfX + "," + Combat.ViewHalfY + "]"), SegKit.Raw("boss_mul", "" + Combat.BossViewMul));
-				return SegKit.Obj("\"ok\":true", SegKit.Bool("combat", on), SegKit.Bool("dodge", Dodge.Enabled), SegKit.Bool("manual", Manual.On),
-					SegKit.Raw("view_cap", viewCap), SegKit.Raw("summon", SummonUse.StatusJson(Main.LocalPlayer)));
+				return Reply(SegKit.Obj("\"ok\":true", SegKit.Bool("combat", Combat.Enabled), SegKit.Bool("dodge", Dodge.Enabled), SegKit.Bool("manual", Manual.On),
+					SegKit.Bool("changed", changedOn), SegKit.Raw("view_cap", viewCap), SegKit.Raw("summon", SummonUse.StatusJson(Main.LocalPlayer))));
 			}
 
 			// 头顶说一句。{"bot":true} = 脚本播报(灰蓝),缺省 = LLM 说的(橙)

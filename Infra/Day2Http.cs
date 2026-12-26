@@ -107,29 +107,49 @@ namespace AiTerra
                             if (!CursorItem.Holding) return Ok(new { cleared = false, note = "鼠标上本来就没东西" });
                             return Ok(new { cleared = true, result = CursorItem.Clear(cp, "/drop cursor") });
                         });
-                    int? slot = Number(obj, "slot"), count = Number(obj, "count");
+                    bool hasCountKey = obj.TryGetProperty("count", out _) || obj.TryGetProperty("qty", out _) || obj.TryGetProperty("amount", out _);
+                    int? slot = Number(obj, "slot"), count = Number(obj, "count") ?? Number(obj, "qty") ?? Number(obj, "amount");
+                    if (hasCountKey && (!count.HasValue || count.Value <= 0))
+                        return Fail("bad_params", 400, new { detail = "count/qty/amount 必须是 ≥1 的整数", help = "GET /help?op=drop" });
                     bool nearShimmer = Flag(obj, "near_shimmer");
                     InventoryDrop.AllowNearShimmer = nearShimmer;
                     bool allow = Flag(obj, "allow_favorited");
                     bool allowBuild = Flag(obj, "allow_building");   // 土和石头默认不让丢
-                    // 12-07 K2:{"items":["泥块",{"item":"木箭","count":50},1323]} 一次排好几样,按顺序每秒丢一个
-                    if (obj.TryGetProperty("items", out var itemsV) && itemsV.ValueKind == JsonValueKind.Array)
+                    // 批量按格号丢:{"slots":[12,13,14]}
+                    if (obj.TryGetProperty("slots", out var slotsV))
                     {
+                        if (slotsV.ValueKind != JsonValueKind.Array)
+                            return Fail("bad_params", 400, new { detail = "slots 要是背包格号数组:[12,13,14]", help = "GET /help?op=drop" });
+                        var slotList = new System.Collections.Generic.List<int>();
+                        foreach (var e in slotsV.EnumerateArray())
+                            if (HttpParams.TryInt(e, out long sv)) slotList.Add((int)sv);
+                        if (slotList.Count == 0) return Fail("bad_params", 400, new { detail = "slots 要是非空背包格号数组:[12,13,14]", help = "GET /help?op=drop" });
+                        _lastDropInventory = true;
+                        return Game(() => InventoryDrop.DropManySlots(slotList, allow, allowBuild, nearShimmer));
+                    }
+                    // 12-07 K2:{"items":["泥块",{"item":"木箭","count":50},1323]} 一次排好几样,按顺序每秒丢一个
+                    if (obj.TryGetProperty("items", out var itemsV))
+                    {
+                        if (itemsV.ValueKind != JsonValueKind.Array)
+                            return Fail("bad_params", 400, new { detail = "items 要是数组:[\"名字\", id, {\"item\":\"名字\",\"count\":N}]", help = "GET /help?op=drop" });
                         var list = new System.Collections.Generic.List<(string, int?)>();
                         foreach (var e in itemsV.EnumerateArray())
                         {
                             if (e.ValueKind == JsonValueKind.String) list.Add((e.GetString(), null));
                             else if (e.ValueKind == JsonValueKind.Number) list.Add((e.GetRawText(), null));
-                            else if (e.ValueKind == JsonValueKind.Object && e.TryGetProperty("item", out var ei))
-                                list.Add((ei.ValueKind == JsonValueKind.Number ? ei.GetRawText() : ei.GetString(), e.TryGetProperty("count", out var ec) && ec.ValueKind == JsonValueKind.Number ? ec.GetInt32() : null));
+                            else if (e.ValueKind == JsonValueKind.Object && (e.TryGetProperty("item", out var ei) || e.TryGetProperty("name", out ei)))
+                            {
+                                int? ecVal = null;
+                                if ((e.TryGetProperty("count", out var ec) || e.TryGetProperty("qty", out ec)) && HttpParams.TryInt(ec, out long n)) ecVal = (int)n;
+                                list.Add((ei.ValueKind == JsonValueKind.Number ? ei.GetRawText() : ei.GetString(), ecVal));
+                            }
                         }
-                        if (list.Count == 0) return Fail("bad_params", 400, "items 要是数组:[\"名字\", id, {\"item\":\"名字\",\"count\":N}]");
+                        if (list.Count == 0) return Fail("bad_params", 400, new { detail = "items 要是数组:[\"名字\", id, {\"item\":\"名字\",\"count\":N}]", help = "GET /help?op=drop" });
                         _lastDropInventory = true;
                         return Game(() => InventoryDrop.DropMany(list, allow, allowBuild, nearShimmer));
                     }
-                    // 按名字丢:{"item":"岩浆石"} 或 {"item":"MagmaStone"} 或 {"item":1323}。
-                    // slot 是背包真实格号,不是 /state 里列表的下标,1104 照下标丢错过黑曜石玫瑰和岩浆石
-                    string item = obj.TryGetProperty("item", out var iv)
+                    // 按名字丢:{"item":"岩浆石"}(兼容 name) 或 {"item":"MagmaStone"} 或 {"item":1323}。
+                    string item = obj.TryGetProperty("item", out var iv) || obj.TryGetProperty("name", out iv)
                         ? iv.ValueKind == JsonValueKind.Number ? iv.GetRawText() : iv.ValueKind == JsonValueKind.String ? iv.GetString() : null
                         : null;
                     if (item != null && !slot.HasValue)
@@ -148,7 +168,7 @@ namespace AiTerra
                             return InventoryDrop.DropOrQueue(item, s, count, allow, allowBuild, nearShimmer, byName: true);
                         });
                     }
-                    if (slot.HasValue || path == "/drop_item" || obj.TryGetProperty("count", out _))
+                    if (slot.HasValue || path == "/drop_item" || hasCountKey || obj.TryGetProperty("slot", out _))
                     {
                         if (!slot.HasValue || count is <= 0) return Fail("bad_params", 400, "POST /drop {\"item\":\"名字或id\",\"count\":N} 推荐;或 {\"slot\":背包格号 0~57,\"count\":N}(count 可省、要 ≥1);一次丢好几样 {\"items\":[\"泥块\",{\"item\":\"木箭\",\"count\":50}]}。{} 是从平台跳下去,{\"cursor\":true} 清鼠标");
                         _lastDropInventory = true;
@@ -164,11 +184,18 @@ namespace AiTerra
                     const string buyUsage = "POST /shop_buy(或 /buy) {\"item\":名字或物品id,\"amount\":数量} —— item 也认 item_id/type/id,amount 也认 count(默认 1,最多 9999)。"
                         + "要先 /shop_open {\"name\":\"商人\"} 开着这个 NPC 的商店、人在对话距离内;背包放不下会 409 inventory_full,加 \"force\":true 照买";
                     string itemKey = null; int iid = 0;
-                    foreach (var k in new[] { "item", "item_id", "type", "id", "item_type" })
+                    foreach (var k in new[] { "item", "name", "item_name", "item_id", "type", "id", "item_type" })
                         if (obj.TryGetProperty(k, out _)) { itemKey = k; iid = HttpParams.ItemId(obj, k); break; }
-                    if (iid < 0) return Fail("unknown_item", 400, new { asked = obj.TryGetProperty(itemKey, out var uiv) ? uiv.ToString() : "", usage = buyUsage });
+                    if (iid < 0)
+                    {
+                        string asked = obj.TryGetProperty(itemKey, out var uiv) ? (HttpParams.AsText(uiv) ?? uiv.ToString()) : "";
+                        return Fail("unknown_item", 400, new { asked, candidates = JsonSerializer.Deserialize<JsonElement>(ItemFuzzy.CandidatesJson(asked)), usage = buyUsage, help = "GET /help?op=shop_buy" });
+                    }
                     int? item = iid > 0 ? iid : null;
-                    int amount = (Number(obj, "amount") ?? Number(obj, "count") ?? 1);
+                    bool hasAmtKey = obj.TryGetProperty("amount", out _) || obj.TryGetProperty("count", out _) || obj.TryGetProperty("qty", out _);
+                    int? parsedAmt = Number(obj, "amount") ?? Number(obj, "count") ?? Number(obj, "qty");
+                    if (hasAmtKey && !parsedAmt.HasValue) return Fail("bad_params", 400, new { why = "amount/count/qty 必须是正整数", usage = buyUsage, help = "GET /help?op=shop_buy" });
+                    int amount = parsedAmt ?? 1;
                     if (!item.HasValue || item <= 0) return Fail("bad_params", 400, new { why = "没给要买的物品", usage = buyUsage });
                     if (amount < 1 || amount > 9999) return Fail("bad_params", 400, new { why = $"数量 {amount} 不在 1~9999", usage = buyUsage });
                     bool forceBuy = Flag(obj, "force");

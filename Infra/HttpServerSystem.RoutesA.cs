@@ -178,14 +178,14 @@ namespace AiTerra
 				return (409, "{\"ok\":false,\"error\":\"item_not_in_inventory\",\"item\":\"" + Esc(raw) + "\",\"detail\":\"背包里没有这件,身上也没穿着(存在小鲸鱼/箱子里的先拿出来)\"}");
 			}
 
-			// 脱回背包(11-12 主播):item 一件、armor_slot 一格(0~2 护甲 3~9 饰品 10~19 时装)、what 一整类;放不下的写在 left_on
+			// 脱回背包(11-12 主播):item 一件、armor_slot(兼容 slot) 一格(0~2 护甲 3~9 饰品 10~19 时装)、what 一整类;放不下的写在 left_on
 			static (int, string) Unequip(Req r)
 			{
-				string item = r.Str("item") ?? r.Int("item")?.ToString();
-				int? armorSlot = r.Int("armor_slot");
+				string item = r.Str("item") ?? r.Int("item")?.ToString() ?? r.Str("name");
+				int? armorSlot = r.Int("armor_slot") ?? r.Int("slot");
 				string what = r.Str("what");
 				if (item == null && armorSlot == null && what == null)
-					return (400, "{\"ok\":false,\"error\":\"bad_params\",\"usage\":\"POST /unequip {\\\"item\\\":\\\"名字或id\\\"} | {\\\"armor_slot\\\":3} | {\\\"what\\\":\\\"armor|accessories|vanity|all\\\"}\"}");
+					return (400, "{\"ok\":false,\"error\":\"bad_params\",\"usage\":\"POST /unequip {\\\"item\\\":\\\"名字或id\\\"} | {\\\"armor_slot\\\":3}(兼容 slot) | {\\\"what\\\":\\\"armor|accessories|vanity|all\\\"}\",\"help\":\"GET /help?op=unequip\"}");
 				return Main503((() => UnequipAnswer(item, armorSlot, what), BusyCn));
 			}
 
@@ -406,16 +406,25 @@ namespace AiTerra
 			// ───────── 战斗 ─────────
 			static (int, string) Fight(Req r)
 			{
-				string s = r.Squashed;
-				if (s.Contains("\"active\":false")) FightCoordinator.Stop();
+				if (!JsonReq.TryParse(r.Payload, out var req, out var jerr))
+					return HttpParams.BadJson(jerr, r.Payload);
+				bool? toggle = null;
+				if (req.Has("active", "on"))
+				{
+					toggle = req.Bool("active", "on");
+					if (!toggle.HasValue)
+						return (400, "{\"ok\":false,\"error\":\"bad_params\",\"detail\":\"active/on 必须为布尔值 true 或 false\",\"usage\":\"POST /fight {\\\"on\\\":true|false,\\\"max_dist\\\":20}\",\"help\":\"GET /help?op=fight\"}");
+				}
+				if (toggle == false) FightCoordinator.Stop();
 				else
 				{
-					var distHit = Regex.Match(s, "\"max_dist\":([0-9.]+)");
-					float reach = distHit.Success ? float.Parse(distHit.Groups[1].Value, CultureInfo.InvariantCulture) : 20f;
+					float reach = 20f;
+					if (req.Str("max_dist") is string ds && float.TryParse(ds, NumberStyles.Float, CultureInfo.InvariantCulture, out float parsed))
+						reach = parsed;
 					Combat.Resume();
 					FightCoordinator.Start(reach);
 				}
-				return (200, Ok);
+				return (200, "{\"ok\":true,\"active\":" + (FightCoordinator.IsActive ? "true" : "false") + "}");
 			}
 
 			static (int, string) FightActive(Req r) => (200, "{\"active\":" + (FightCoordinator.IsActive ? "true" : "false") + "}");

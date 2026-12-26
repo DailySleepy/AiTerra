@@ -312,6 +312,20 @@ namespace AiTerra
 		{
 			["淘气礼物"] = ItemID.NaughtyPresent,          // 1958,开霜月
 			["地狱烙印"] = ItemID.DD2SquireDemonSword,     // 3823
+			["丛林蜥蜴电池"] = ItemID.LihzahrdPowerCell,   // 1293,中文常见译名→神庙电池/丛林蜥蜴电池
+			["神庙电池"] = ItemID.LihzahrdPowerCell,
+			["蜥蜴电池"] = ItemID.LihzahrdPowerCell,
+			["绳索"] = ItemID.Rope,                        // 965,原版中文名仅一字「绳」
+			["绳子"] = ItemID.Rope,
+			["生命水晶"] = ItemID.LifeCrystal,
+			["红心水晶"] = ItemID.LifeCrystal,
+			["神庙钥匙"] = ItemID.TempleKey,
+			["松露虫"] = ItemID.TruffleWorm,
+			["暗影珠"] = ItemID.ShadowOrb,
+			["魔镜"] = ItemID.MagicMirror,
+			["土块"] = ItemID.DirtBlock,
+			["泥土"] = ItemID.DirtBlock,
+			["石头"] = ItemID.StoneBlock,
 		};
 
 		// 写死在文件里的名字(武器优先表、GearAdvice)只认精确匹配:Port145 没加载时 1.4.5 的物品名本来就认不出,

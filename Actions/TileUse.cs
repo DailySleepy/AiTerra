@@ -26,6 +26,11 @@ namespace AiTerra
 		// 右键床:这张床对应的重生点、按之前的重生点、结果(set / already / removed / sleeping / not_set / "")
 		static int _bedSX = -1, _bedSY = -1, _spawn0X = -1, _spawn0Y = -1;
 		static string _spawnResult = "";
+		static bool _beforeHasTile;
+		static ushort _beforeTileType;
+		static short _beforeFrameX, _beforeFrameY;
+		static System.Collections.Generic.Dictionary<int, int> _bagBefore = new();
+		static string _changeSummary = "";
 		const int BedCheckFrames = 6;
 
 		public static string Outcome = "idle";
@@ -61,7 +66,7 @@ namespace AiTerra
 				_spawn0X = p.SpawnX; _spawn0Y = p.SpawnY;
 				if (p.SpawnX == _bedSX && p.SpawnY == _bedSY)
 				{
-					_x = x; _y = y; _spawnResult = "already";
+					_x = x; _y = y; _spawnResult = "already"; _changeSummary = "重生点未变化(已指向该床)";
 					Finish("done", $"spawn_already(重生点本来就是这张床 ({_bedSX},{_bedSY}),没按:再右键一次原版会把重生点取消)");
 					return true;
 				}
@@ -69,6 +74,8 @@ namespace AiTerra
 			_x = x; _y = y; _frames = 0;
 			_batteries0 = Count(p, ItemID.LihzahrdPowerCell);
 			_golemBefore = NPC.AnyNPCs(NPCID.Golem);
+			SnapshotBefore(p, x, y);
+			_changeSummary = "";
 			_deadline = Main.GameUpdateCount + (uint)(System.Math.Clamp(seconds <= 0 ? 60 : seconds, 5, 600) * 60);
 			Outcome = "running"; Reason = "";
 			// 【召石巨人前先把祭坛房的陷阱清掉】(主播 11-10:"场地也是一个很大问题,你先把陷阱都挖了吧")。
@@ -96,8 +103,57 @@ namespace AiTerra
 			Finish("stopped", why);
 		}
 
+		static void SnapshotBefore(Player p, int x, int y)
+		{
+			var t = Main.tile[x, y];
+			_beforeHasTile = t.HasTile;
+			_beforeTileType = t.TileType;
+			_beforeFrameX = t.TileFrameX;
+			_beforeFrameY = t.TileFrameY;
+			_bagBefore.Clear();
+			if (p?.inventory == null) return;
+			for (int i = 0; i < 58 && i < p.inventory.Length; i++)
+			{
+				var it = p.inventory[i];
+				if (it == null || it.IsAir) continue;
+				_bagBefore[it.type] = _bagBefore.TryGetValue(it.type, out int cur) ? cur + it.stack : it.stack;
+			}
+		}
+
+		static string SummarizeChanges(Player p)
+		{
+			var parts = new System.Collections.Generic.List<string>();
+			if (Predicates.InBounds(_x, _y))
+			{
+				var t = Main.tile[_x, _y];
+				if (_beforeHasTile && !t.HasTile) parts.Add($"图格 {MineTable.TileName(_beforeTileType)} 已移除");
+				else if (t.HasTile && t.TileType != _beforeTileType) parts.Add($"图格由 {MineTable.TileName(_beforeTileType)} 变为 {MineTable.TileName(t.TileType)}");
+				else if (t.HasTile && (t.TileFrameX != _beforeFrameX || t.TileFrameY != _beforeFrameY)) parts.Add($"图格状态已变化(frame {_beforeFrameX},{_beforeFrameY}->{t.TileFrameX},{t.TileFrameY})");
+			}
+			if (p?.inventory != null && _bagBefore.Count > 0)
+			{
+				var after = new System.Collections.Generic.Dictionary<int, int>();
+				for (int i = 0; i < 58 && i < p.inventory.Length; i++)
+				{
+					var it = p.inventory[i];
+					if (it == null || it.IsAir) continue;
+					after[it.type] = after.TryGetValue(it.type, out int cur) ? cur + it.stack : it.stack;
+				}
+				var used = new System.Collections.Generic.List<string>();
+				foreach (var kv in _bagBefore)
+				{
+					int now = after.TryGetValue(kv.Key, out int v) ? v : 0;
+					if (now < kv.Value) used.Add($"{Lang.GetItemNameValue(kv.Key)}-{kv.Value - now}");
+				}
+				if (used.Count > 0) parts.Add("消耗:" + string.Join("、", used));
+			}
+			return parts.Count > 0 ? string.Join("; ", parts) : "图格与背包无明显变化";
+		}
+
 		static void Finish(string outcome, string reason)
 		{
+			if (string.IsNullOrEmpty(_changeSummary) && Main.LocalPlayer != null)
+				_changeSummary = SummarizeChanges(Main.LocalPlayer);
 			Outcome = outcome; Reason = reason; _ph = Ph.Done;
 			DiagLog.Write($"{Log} 结束 {outcome} {reason}");
 		}
@@ -238,7 +294,8 @@ namespace AiTerra
 						BedResult(p);
 						return;
 					}
-					Finish("done", "pressed(右键按过了,这种物件的效果自己看状态确认)");
+					_changeSummary = SummarizeChanges(p);
+					Finish("done", $"pressed({_changeSummary})");
 					return;
 			}
 		}
@@ -253,6 +310,7 @@ namespace AiTerra
 			  .Append(",\"tile\":[").Append(_x).Append(',').Append(_y).Append(']')
 			  .Append(",\"tile_type\":").Append(_type)
 			  .Append(",\"tile_name\":\"").Append(HttpServerSystem.JsonEscPublic(_ph == Ph.Idle ? "" : MineTable.TileName(_type))).Append('"')
+			  .Append(",\"changes\":\"").Append(HttpServerSystem.JsonEscPublic(_changeSummary)).Append('"')
 			  .Append(",\"reason\":\"").Append(HttpServerSystem.JsonEscPublic(Reason)).Append('"');
 			if (_type == TileID.LihzahrdAltar && _ph != Ph.Idle) sb.Append(",\"precheck\":").Append(BossPrecheck.Json(Precheck));
 			if (_type == TileID.Beds && _ph != Ph.Idle)

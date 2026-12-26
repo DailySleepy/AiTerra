@@ -121,7 +121,16 @@ namespace AiTerra
 			// 边跑边等:远处的球茎也行(不按离出生点筛),搜得更远
 			var b = bulb ?? NearestBulb(site, arenaBulb, useRecall ? (p.SpawnX, p.SpawnY) : null, _chaseRecall ? 900 : SearchCols);
 			if (b == null) { why = arenaBulb ? $"no_bulb: {Arena.Name(site)} 场地里没有世纪之花球茎" : useRecall ? $"no_bulb: 离出生点 {RecallMaxCells} 格内场地外没有世纪之花球茎" : $"no_bulb: {Arena.Name(site)} 周围 {SearchCols} 格内场地外没有世纪之花球茎"; return false; }
-			if (!IsBulb(b.Value.x, b.Value.y)) { why = $"not_bulb: ({b.Value.x},{b.Value.y}) 不是世纪之花球茎"; return false; }
+			if (!IsBulb(b.Value.x, b.Value.y))
+			{
+				var cell = Predicates.InBounds(b.Value.x, b.Value.y) ? Main.tile[b.Value.x, b.Value.y] : default;
+				string actual = !Predicates.InBounds(b.Value.x, b.Value.y) ? "越界"
+					: cell.HasTile ? $"{MineTable.TileName(cell.TileType)}({cell.TileType})" : "空气";
+				var near = NearestBulb(site, false, null, 900);
+				string nearTip = near.HasValue ? $";最近可用花苞在 [{near.Value.x},{near.Value.y}],可直接重发不填 bulb 自动选它" : ";附近 900 格内暂未扫到其他花苞";
+				why = $"not_bulb: ({b.Value.x},{b.Value.y}) 实际是 {actual},不是世纪之花球茎{nearTip}";
+				return false;
+			}
 
 			_site = site;
 			_recall = useRecall;

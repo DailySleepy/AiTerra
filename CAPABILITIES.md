@@ -16,10 +16,30 @@
   3. `POST /x_stop` 中止。
   很多任务结束时还会推一条 `task_done` 事件(带 `task` 字段),所以用 `/events` 等就行,不必死轮询。
   注意:部分 `_status` 在主线程忙时回占位 `{"outcome":"running","done":false}`,不一定真在跑。
-- **急停**:`POST /halt` 下一帧停掉所有动作并切到人工模式,自动战斗也会暂停。恢复用 `POST /combat {"on":true}`。
-- **开关类接口**:多数「不带参数 = 只查看」。例外:`/combat` 和 `/manual` 不带参数会**改**开关(见各自说明)。
+- **急停**:`POST /halt` 下一帧停掉所有动作并切到人工模式,自动战斗也会暂停;传 `{"all":true}` 同时停 `/give` 队列与 `/hunt`。恢复用 `POST /combat {"on":true}`。
+- **开关类接口**:统一「不带参数 `{}` = 只查看」(包括 `/combat` 和 `/manual`,必须显式传 `on:true/false` 才修改开关)。
+- **按需查单接口规格**:`GET /help?op=<接口名>`(如 `GET /help?op=give` 或 `/help?op=reforge`)返回该接口 200~400 字规格卡与参数示例;不带 `op` 返回高频接口索引。
 
-### 事件:`/events` 长轮询与 `/ws`
+### 事件:`/events` 长轮询、`tb_wait` 速查表与 `/ws`
+
+| 常用 `type` / `tb_wait` 值 | 触发时机 | 典型用法 |
+|---|---|---|
+| `task_done` | 任意异步任务结束(带 `data.task`、`outcome`、`reason`) | `tb_wait types=give` 或 `types=arena_build` |
+| `nav_done` | 寻路到达或失败(`arrived`/`no_route`/`stopped`/`died`) | `tb_nav noWait=true` 后 `tb_wait types=nav_done` |
+| `boss_end` (`tb_wait` 专用) | 整场 Boss 战结束(`boss_fight_end`,打完或跑掉) | Boss 战期间 `tb_wait types=boss_end` |
+| `boss_spawned` / `boss_defeated` / `boss_gone` / `boss_fight_end` | Boss 出现、击杀确认、脱战/消失、战斗结算 | `/events` 过滤或总结战况 |
+| `boss_loot_dropped` / `boss_bag` | Boss 战利品落地 / 背包收到宝藏袋 | 战后 `/boss_loot` 或 `/open_bags` |
+| `died` / `respawned` | 本机玩家死亡 / 复活完成 | 死后等 `respawned` 再发动作 |
+| `player_chat` | 真人玩家或队友在游戏聊天说话 | 立即响应协作或指令 |
+| `hp_low` / `hazard` | 血量过低 / 跌入岩浆或危险环境 | 紧急避险与回血 |
+| `inventory_full` | 背包已满 | 触发 `tb_stash` 或 `/drop` |
+| `teammate_bag_full` / `trade_bag_full` / `trade_dropped` | 交易时对方/自己背包满、队友扔在脚边 | 腾格子或 `/loot_go` |
+| `bound_npc_seen` / `npc_moved_in` | 发现被困 NPC / 城镇 NPC 入住 | `/rescue_npc` 或买东西 |
+| `dusk_soon` / `dawn` / `sleep_woken` | 即将天黑 / 天亮 / 睡觉被叫醒 | 夜间 Boss 或回城准备 |
+| `idle` / `afk` / `hunt_stuck` | 长时间闲置 / 卡住不动 / 狩猎卡住 | 检查当前卡点并换策略 |
+| `shimmer_done` / `game_resumed` | 微光转换完成 / 游戏从暂停恢复 | 衔接下一步动作 |
+
+> `tb_wait` 的 `types` 同时支持上述事件名与所有后台任务名(`arena_build`/`gem_farm`/`give`/`harvest`/`stash`/`home_stash`/`reforge`/`plantera_lure`/`tile_use`/`open_bags`/`dd2` 等),传入非法名会直接报错并列出合法表。
 
 - `GET /events?since=N&timeout_ms=25000&types=a,b&limit=100`(同名键也可以放进 JSON 体,query 优先)。
   - `since`:不给就回最近几条、不等待,用来拿游标;负数等于「从现在起」。
@@ -195,8 +215,8 @@
 
 | 接口 | 主要参数 | 做什么 / 回什么 |
 |---|---|---|
-| `POST /combat` | `on`(不写当 true)、`minions`、`sentries`、`view_cap`(auto/on/off) | 自动战斗和躲避总开关。**`{}` 会打开战斗并退出人工模式**;只给 minions/sentries/view_cap 时不动 on |
-| `POST /fight` | `max_dist`=20;`{"active":false}` 停 | 开启自动战斗(除 `active:false` 外任何请求都会开)。`GET /fight_active` 查 |
+| `POST /combat` | `on`(true/false,不写只查看)、`minions`、`sentries`、`view_cap`(auto/on/off) | 自动战斗和躲避总开关。**`{}` 仅查看当前状态**,必须显式传 `on:true/false` 才修改;只给 minions/sentries/view_cap 时不动 on |
+| `POST /fight` | `on`/`active`(true/false)、`max_dist`=20 | 开启或停止自动战斗(`active:false` 或 `on:false` 停)。`GET /fight_active` 查 |
 | `POST /hunt` | `on`、`radius`、`mode`(normal/underground/anchor)、`center`、`target_npcs`、`want_items`、`until_item`、`retreat_hp`、`dig` 等 | 狩猎:附近没怪就去找。参数很多,不带参数回当前全部设置。别名 `/hunter`、`/hunting` |
 | `POST /farm` | `mode`(stand/patrol)、`x,y`、`bx,by`(patrol 必填)、`radius`=40、`seconds`=600、`items`、`want:[{item,count}]` | 站桩或巡逻刷怪,攒够就停。`/farm_status`、`/farm_stop` |
 | `POST /summon` | `item`、`tries`=3、`force`、`here`、`walk`=true、`day` | 用召唤物召 boss,不在合适地形会先走过去。`/summon_status`、`/summon_stop` |
@@ -221,7 +241,7 @@
 | `POST /combat_tune` | 大量布尔 / 数值调参键 | 战斗走位调参,不带参数回当前值。一般不需要动 |
 | `POST /prime_bomb` | `on` | 机械骷髅王的炸弹不炸方块(默认开) |
 | `POST /rescue_npc` | `op`(list/go/stop)、`who` | 列出或去解救被困 NPC |
-| `POST /open_bags` | `op`(list/open/stop)、`what`(boss/crates/all)、`count` | 开宝藏袋 / 匣子 |
+| `POST /open_bags` | `what`(boss/crates/all,传了即默认 `op=open`)、`op`(list/open/stop,空 `{}` 仅查看并含所需空格与缺口)、`count` | 开宝藏袋 / 匣子 |
 | `POST /spray_guard` | `on` | 防止自己放的东西被喷漆器染色 |
 
 ## 6. 物品 / 背包 / 合成 / 商店
@@ -234,17 +254,17 @@
 | `POST /item_use` | `target_wx,target_wy`、`slot` 或 `item`、`duration_ticks` | 拿某物对着某格使用;boss 召唤物自动转 `/summon`,不给格子转 `/use_item`。`/item_use_status`、`/item_use_stop` |
 | `POST /hold` | `item` 或 `slot` | 把东西拿到手上 |
 | `POST /equip` | `slot` 或 `item`;`replace`(顶替哪件饰品)、`vanity` | 穿装备,穿完才回包 |
-| `POST /unequip` | `item` / `armor_slot`(0~2 护甲、3~9 饰品、10~19 时装)/ `what`(armor/accessories/vanity/all) | 脱回背包 |
+| `POST /unequip` | `item` / `armor_slot`(兼容 `slot`,0~2 护甲、3~9 饰品、10~19 时装)/ `what`(armor/accessories/vanity/all) | 脱回背包 |
 | `POST /accessory_fill` | — | 从背包挑饰品戴满空饰品格 |
 | `POST /swap?src=A&dst=B` | query:`src`、`dst`(背包格 0~57) | 交换两个背包格 |
-| `POST /drop` | `item` 或 `slot`、`count`;`{"cursor":true}` 清鼠标 | 丢背包物品(带 item/slot 时)。只丢物品用 `/drop_item` |
+| `POST /drop` | 单件:`item`/`slot`、`count`;批量:`items`(\["名",id,{"item","count"}\])、`slots`(\[格号\]);保护开关:`allow_building`、`allow_favorited`、`near_shimmer`;`{"cursor":true}` 清鼠标 | 丢背包物品(不带参数 `{}` 为从脚下平台穿下去)。土/石默认受保护需加 `allow_building:true` |
 | `POST /craft` | `item_id`/`item_name`、`amount`=1、`force` | 合成,同步回结果 |
 | `POST /recipe` | `item` | 查配方:材料、工作台、身上有多少 |
 | `POST /recipe_tree` | `name`、`qty`=1 | 配方展开到原材料:采集清单、合成顺序、工作台 |
 | `POST /gear_advice` | `class`、`stage` | 装备建议 |
 | `GET /buff_table` | `detail`=true | 增益药无尽表(持有量、门槛、配方)和放置物增益现状。别名 `/buffs_table`、`/infinite_buffs` |
 | `POST /stash` | `radius`=80、`all`、`sell`=true、`keep`、`only` | 把用不上的东西存进附近箱子。`/stash_status`、`/stash_stop` |
-| `POST /stash_take` | `item`/`name`、`count`=0(全部)、`radius`=80 | 从附近箱子取东西,进度同 `/stash_status` |
+| `POST /stash_take` | `item`/`name`(兼容 `id`)、`count`/`qty`=0(全部)、`radius`=80 | 从附近箱子取东西,未知字段直接 400 拒绝,进度同 `/stash_status` |
 | `GET /stash_list` | `radius`=80 | 附近箱子里有什么 |
 | `GET /stash_chests` | `name` | 存过东西的箱子清单 |
 | `POST /home_stash` | `keep`、`radius`、`all`、`only`、`mirror`、`home:[x,y]`、`sell`、`force` | 回家把背包存进箱子。`/home_stash_status`、`/home_stash_stop` |
@@ -258,7 +278,7 @@
 | `POST /inv_tidy` | `on`、`summons`、`weapons`、`hotbar`、`always_keep` 等 | 背包整理规则 |
 | `POST /shimmer` | `op`(check/status,不给=转换)、`item`、`count`、`go`=true | 丢进微光转换;`check` 只看会变成什么。完成推 `shimmer_done` |
 | `POST /shimmer_reroll` | `item` 或 `slot`、`want`(词条数组)、`max`=30、`mode`(recraft/shimmer) | 反复刷词条。`/shimmer_reroll_status`、`/shimmer_reroll_stop` |
-| `POST /reforge` | `item` 或 `slot`、`target`、`budget`/`budget_gold`、`max_tries`=30、`quote` | 找哥布林重铸到目标词缀。`/reforge_status`、`/reforge_stop` |
+| `POST /reforge` | `item`/`slot`、`target`、`accept`(次选词缀串或数组)、`budget_gold`(默认 100=1 铂)/`budget`(铜币)、`max_tries`=30、`force`(绕过微光重铸拦截)、`quote` | 找哥布林重铸到目标词缀。`/reforge_status`、`/reforge_stop` |
 | `POST /sell` | `items`、`keep`、`min_price`、`npc`、`preview` | 卖东西给 NPC;`preview` 只算。`/sell_status`、`/sell_stop` |
 | `POST /shop_open` | NPC:`who`(下标)/`type`/`name` | 直接打开该 NPC 的商店,回货单。别名 `/open_shop` |
 | `GET /shop_state` | — | 当前商店、钱、货单 |
@@ -307,8 +327,8 @@
 |---|---|---|
 | `GET /events` | 见上文 | 事件长轮询 |
 | `GET /ws` | WebSocket | 事件推送 |
-| `POST /halt` | — | 急停所有动作,切人工模式 |
-| `POST /manual` | `on`(不写当 false) | 人工模式开关(开着时战斗和躲避不接管) |
+| `POST /halt` | `all`(true=同时停 `/give` 队列与 `/hunt`) | 急停所有动作并切人工模式,回包附带仍在运行的未受管辖任务提示 |
+| `POST /manual` | `on`(true/false,不写 `{}` 仅查看当前状态) | 人工模式开关(开着时战斗和躲避不接管) |
 | `POST /control` | `left/right/up/down/jump/use_item/use_tile`(bool)、`selected_slot`、`mx,my`(光标格偏移)、`sc`(智能光标);`{}` 松开所有键 | 直接按键,持续生效直到下一次请求 |
 | `GET /keys` | — | 可按的键名列表 |
 | `POST /press` | `key`、`mode`(tap/hold/double)、`frames`=20 | 模拟按一次键 |
@@ -328,7 +348,7 @@
 | `GET /team` | — | 自己和队友的位置、血量、在做什么、打算 |
 | `POST /intent` | `text`(空串清掉) | 写自己的打算(≤60 字,10 分钟过期)同步给队友 |
 | `GET /jobs` | — | 没做完的共享工作(场地、房子、直通车)和接手方法 |
-| `POST /give` | `item`、`count`(0=全部)、`to`、`keep_favorited` | 当面把物品交给队友。`/give_status`、`/give_stop`;接收方 `/receive_status`、`/receive_stop` |
+| `POST /give` | `item`(兼容 `name`)、`count`(兼容 `qty`,0=全部)、`to`(兼容 `who`)、`slot`(可选指定背包格)、`keep_favorited`、`force` | 当面把物品交给队友;未知字段 400 拒收,多件同名优先交无前缀/非收藏格。`/give_status`、`/give_stop`;接收方 `/receive_status`、`/receive_stop` |
 | `POST /need` | `items:[{item,count}]` 或 `text`、`why` | 把缺的清单发给队友,队友自动补 |
 | `POST /tp_mate` | `who` | 队内传送到队友身边 |
 | `POST /guard` | `who`;`stop` | 跟随守护队友;`/guard_stop` |
@@ -339,7 +359,7 @@
 
 ## 11. 配置开关
 
-不带参数调用都会回当前状态(`/combat`、`/manual` 除外,见第 5、9 节)。
+不带参数 `{}` 调用都会回当前状态(含 `/combat`、`/manual`)。
 
 | 接口 | 主要参数 | 做什么 |
 |---|---|---|

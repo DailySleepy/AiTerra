@@ -796,7 +796,12 @@ namespace AiTerra
 		static string SiteProblem(Blueprint b, Blueprint self = null, ICollection<Blueprint> ignore = null)
 		{
 			if (b.Left - 2 < 41 || b.Right + 2 > Main.maxTilesX - 42 || b.Top - 2 < 41 || b.Bottom + MaxGroundBelow > Main.maxTilesY - 42)
-				return "out_of_world:场地出了世界边界";
+			{
+				int halfW = (b.Right - b.Left) / 2 + 2;
+				int minX = 43 + halfW, maxX = Main.maxTilesX - 44 - halfW;
+				int minY = 43 + (b.Bottom - b.Top), maxY = Main.maxTilesY - 43 - MaxGroundBelow;
+				return $"out_of_world:场地({b.Left}..{b.Right}, {b.Top}..{b.Bottom})超出世界边界;安全中心坐标范围 x:{minX}..{maxX}, y:{minY}..{maxY}(详见 GET /help?op=arena_build)";
+			}
 			// 宝石树苗只在地表层以下长(原版靠地下随机更新,主播 11-08 也提醒了):苗占地面上面两格,两格都要在地表线以下
 			if (Gem(b) && b.Bottom - 2 <= (int)Main.worldSurface)
 				return $"above_surface:宝石树只在地表层以下长,地面行 {b.Bottom} 要比地表线 {(int)Main.worldSurface} 低至少 3 行,往下走一点再建";

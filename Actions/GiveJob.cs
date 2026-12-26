@@ -54,7 +54,7 @@ public class GiveJob : ModSystem
 
 	enum Ph { Idle, Find, Dig, Walk, WaitMate, Throw, Confirm, Drop, WaitRoom, Recover }
 	static Ph _ph = Ph.Idle;
-	static int _mate = -1, _type, _count, _given, _frames, _phFrames, _navFrame, _id, _nextId = 1;
+	static int _mate = -1, _type, _count, _given, _frames, _phFrames, _navFrame, _id, _nextId = 1, _slot = -1;
 	static int _col = -1, _row = -1, _mateCol = -1;   // _col 给的一方站的列,_mateCol 收的一方站的列(空腔两端,离谁近谁站哪头)
 	static int _navTries;
 	static int _digC, _digY;   // 挖的空腔:左端列、脚站的行
@@ -392,15 +392,32 @@ public class GiveJob : ModSystem
 	// ───────── 给的一方 ─────────
 
 	// keepFav:true = 收藏格不给(HTTP {"keep_favorited":true});默认点名的东西收藏格也给
-	// fromQueue:队里排的那单开始(QueueTick),不清队列
-	public static bool Start(string item, int count, string to, out string why, bool keepFav = false, bool fromQueue = false)
+	// fromQueue:队里排的那单开始(QueueTick),不清队列;slot>=0 优先从该背包格交出
+	public static bool Start(string item, int count, string to, out string why, bool keepFav = false, bool fromQueue = false, int slot = -1)
 	{
 		why = "";
 		var p = Main.LocalPlayer;
 		if (p == null || !p.active || p.dead) { why = "no_player"; return false; }
 		if (Main.netMode != NetmodeID.MultiplayerClient) { why = "联机时才能给队友东西"; return false; }
-		int type = int.TryParse(item, out int id) ? id : HttpServerSystem.ResolveItemNamePublic(item);
-		if (type <= 0) { why = "认不出物品:" + item + CandText(item); return false; }
+		int type;
+		if (slot >= 0)
+		{
+			if (slot >= 58 || p.inventory[slot] == null || p.inventory[slot].IsAir) { why = $"背包第 {slot} 格为空或越界(0~57)"; return false; }
+			if (keepFav && p.inventory[slot].favorited) { why = $"背包第 {slot} 格({p.inventory[slot].Name})已收藏,去掉 keep_favorited 或加 force:true 再给"; return false; }
+			type = p.inventory[slot].type;
+			if (!string.IsNullOrWhiteSpace(item))
+			{
+				int named = int.TryParse(item, out int nid) ? nid : HttpServerSystem.ResolveItemNamePublic(item);
+				if (named <= 0) { why = $"认不出指定的 item:{item}，与第 {slot} 格({p.inventory[slot].Name})无法核对"; return false; }
+				if (named != type) { why = $"第 {slot} 格是 {p.inventory[slot].Name},与指定的 {item} 不一致"; return false; }
+			}
+			if (count <= 0) count = p.inventory[slot].stack;
+		}
+		else
+		{
+			type = int.TryParse(item, out int id) ? id : HttpServerSystem.ResolveItemNamePublic(item);
+			if (type <= 0) { why = "认不出物品:" + item + CandText(item); return false; }
+		}
 		int have = Have(p, type, !keepFav);
 		if (have <= 0)
 		{
@@ -438,6 +455,7 @@ public class GiveJob : ModSystem
 		if (!fromQueue) _queue.Clear();
 		_more.Clear(); _doneNotes = "";
 		_fav = !keepFav;
+		_slot = slot;
 		StartOne(mate, type, count);
 		return true;
 	}
@@ -475,23 +493,47 @@ public class GiveJob : ModSystem
 	// 每单照常推 task_done(task=give)。上一单结束后隔 QueueGapFrames 帧再开下一单(TaskWatcher 每帧比 Outcome,
 	// 当帧就开下一单它会看不到 done,上一单的 task_done 就丢了)。/give_stop 连队列一起清。
 	// 别的代码直接调 Start(渔夫任务、Supply 走 StartMany)照旧:顶掉在跑的那单、清空队列,原因里写清楚
-	sealed class Pending { public string Item, To; public int Count; public bool KeepFav; public string Name; }
+	sealed class Pending { public string Item, To; public int Count; public bool KeepFav; public string Name; public int Slot = -1; }
 	static readonly Queue<Pending> _queue = new();
 	static int _queueWait;
 	const int QueueGapFrames = 3, MaxQueue = 20;
 
 	// 排一单(HTTP /give 用)。先做 Start 那几样能当场判的检查(物品认得、身上有、队友在),别排了一单到时候才报"认不出"。
 	// 返回 false = 当场就给不了,why 是原因;true = 排上了,pos = 排第几(1 = 下一单就是它)
-	static bool Enqueue(string item, int count, string to, bool keepFav, out string why, out int pos)
+	static bool Enqueue(string item, int count, string to, bool keepFav, out string why, out int pos, int slot = -1)
 	{
 		why = ""; pos = 0;
 		var p = Main.LocalPlayer;
 		if (p == null || !p.active || p.dead) { why = "no_player"; return false; }
 		if (Main.netMode != NetmodeID.MultiplayerClient) { why = "联机时才能给队友东西"; return false; }
 		if (_queue.Count >= MaxQueue) { why = $"排队的 /give 已经有 {_queue.Count} 单了,等前面的给完再发(/give_status 看 queue)"; return false; }
-		int type = int.TryParse(item, out int id) ? id : HttpServerSystem.ResolveItemNamePublic(item);
-		if (type <= 0) { why = "认不出物品:" + item + CandText(item); return false; }
-		if (Have(p, type, true) <= 0) { why = $"身上没有 {Lang.GetItemNameValue(type)}" + Elsewhere(p, type, to); return false; }
+		int type;
+		if (slot >= 0)
+		{
+			if (slot >= 58 || p.inventory[slot] == null || p.inventory[slot].IsAir) { why = $"背包第 {slot} 格为空或越界(0~57)"; return false; }
+			if (keepFav && p.inventory[slot].favorited) { why = $"背包第 {slot} 格({p.inventory[slot].Name})已收藏,去掉 keep_favorited 或加 force:true 再给"; return false; }
+			type = p.inventory[slot].type;
+			if (!string.IsNullOrWhiteSpace(item))
+			{
+				int named = int.TryParse(item, out int nid) ? nid : HttpServerSystem.ResolveItemNamePublic(item);
+				if (named <= 0) { why = $"认不出指定的 item:{item}，与第 {slot} 格({p.inventory[slot].Name})无法核对"; return false; }
+				if (named != type) { why = $"第 {slot} 格是 {p.inventory[slot].Name},与指定的 {item} 不一致"; return false; }
+			}
+			if (count <= 0) count = p.inventory[slot].stack;
+		}
+		else
+		{
+			type = int.TryParse(item, out int id) ? id : HttpServerSystem.ResolveItemNamePublic(item);
+			if (type <= 0) { why = "认不出物品:" + item + CandText(item); return false; }
+		}
+		if (Have(p, type, !keepFav) <= 0)
+		{
+			string nm = Lang.GetItemNameValue(type);
+			int favN = Have(p, type, true);
+			why = keepFav && favN > 0 ? $"{nm} 被收藏了({favN} 个),去掉 keep_favorited 或加 force:true 再给"
+				: $"身上没有 {nm}" + Elsewhere(p, type, to);
+			return false;
+		}
 		if (!string.IsNullOrEmpty(to))
 		{
 			bool found = false;
@@ -502,7 +544,7 @@ public class GiveJob : ModSystem
 			}
 			if (!found) { why = $"没有叫 {to} 的队友"; return false; }
 		}
-		_queue.Enqueue(new Pending { Item = item, To = to, Count = count, KeepFav = keepFav, Name = Lang.GetItemNameValue(type) });
+		_queue.Enqueue(new Pending { Item = string.IsNullOrEmpty(item) ? type.ToString() : item, To = to, Count = count, KeepFav = keepFav, Name = Lang.GetItemNameValue(type), Slot = slot });
 		pos = _queue.Count;
 		DiagLog.Write($"[trade] /give 排队:{Lang.GetItemNameValue(type)} x{(count <= 0 ? "全部" : count.ToString())} 排第 {pos}(在给的:{_itemName} x{_count})");
 		return true;
@@ -515,7 +557,7 @@ public class GiveJob : ModSystem
 		if (++_queueWait < QueueGapFrames) return;
 		_queueWait = 0;
 		var next = _queue.Dequeue();
-		if (Start(next.Item, next.Count, next.To, out string why, next.KeepFav, fromQueue: true))
+		if (Start(next.Item, next.Count, next.To, out string why, next.KeepFav, fromQueue: true, slot: next.Slot))
 		{
 			DiagLog.Write($"[trade] 排队的 /give 开始:{next.Name}(队里还剩 {_queue.Count} 单)");
 			return;
@@ -637,6 +679,16 @@ public class GiveJob : ModSystem
 			return;
 		}
 		if (_phFrames - _roomNoticeAt >= RoomNoticeFrames) { _roomNoticeAt = _phFrames; NotifyBagFull(need, room, free, slots); }
+	}
+
+	public static int QueueCount => _queue.Count;
+
+	public static void StopAll(string why)
+	{
+		int dropped = _queue.Count;
+		_queue.Clear();
+		Stop(why + (dropped > 0 ? $"(排队的 {dropped} 单也取消了)" : ""));
+		if (RecvRunning) RecvFinish("stopped", why);
 	}
 
 	public static void Stop(string why)
@@ -1024,16 +1076,41 @@ public class GiveJob : ModSystem
 		// 扔之前记下地上已经有的同种东西(槽位→数量),之后按"新冒出来的/变多的"认哪些是这一单扔出去的(TrackGround)
 		if (_given == 0) SnapGround();
 		int left = _count - _given, given0 = _given;
-		// 【先给背包里的,热键栏的最后动】(11-13 联机直播:身上两把迷你鲨,给队友时把热键栏第 0 格正在用的那把给了,
-		// 召唤物随后占了空出来的第 0 格,战斗把背包里那把挪到第 7 格)。背包 10~57 先,热键栏 0~9 后
-		// 11-28:这一单允许给收藏格(_fav)时,没收藏的先给完,不够再给收藏的(第二轮);扔出去的是新造的一件,收的一方拿到的不带收藏标记
-		var order = System.Linq.Enumerable.Range(10, 48).Concat(System.Linq.Enumerable.Range(0, 10)).ToList();
-		foreach (int pass in _fav ? new[] { 0, 1 } : new[] { 0 })
+		// 【先给背包里的,热键栏的最后动】背包 10~57 先,热键栏 0~9 后;
+		// 若显式指定了 _slot,先从该格交出;默认优先交「非收藏+无前缀」→「非收藏+有前缀」→「收藏+无前缀」→「收藏+有前缀」
+		var order = new List<int>(58);
+		if (_slot >= 0 && _slot < 58) order.Add(_slot);
+		for (int i = 10; i < 58; i++) if (i != _slot) order.Add(i);
+		for (int i = 0; i < 10; i++) if (i != _slot) order.Add(i);
+		var passes = _fav
+			? new (bool fav, bool prefixed)[] { (false, false), (false, true), (true, false), (true, true) }
+			: new (bool fav, bool prefixed)[] { (false, false), (false, true) };
+		// 若指定了 _slot,只从该格交出，不越格送出背包其他格同种物品
+		if (_slot >= 0 && _slot < 58 && left > 0)
+		{
+			var sit = p.inventory[_slot];
+			if (sit != null && !sit.IsAir && sit.type == _type && (_fav || !sit.favorited))
+			{
+				int n = Math.Min(left, sit.stack);
+				int idx = Item.NewItem(p.GetSource_Misc("terrablind_trade"), at, 8, 8, _type, n);
+				if (idx >= 0 && idx <= Main.maxItems)
+				{
+					if (sit.prefix > 0) Main.item[idx].Prefix(sit.prefix);
+					Main.item[idx].velocity = new Vector2(dir * 1.5f, -2f);
+					NetMessage.SendData(MessageID.SyncItem, -1, -1, null, idx, 0f);
+					sit.stack -= n;
+					if (sit.stack <= 0) p.inventory[_slot] = new Item();
+					left -= n; _given += n;
+				}
+			}
+			left = 0;   // 显式指定 slot 时绝不波及别的格
+		}
+		foreach (var (wantFav, wantPrefixed) in passes)
 		foreach (int i in order)
 		{
 			if (left <= 0) break;
 			var it = p.inventory[i];
-			if (it == null || it.IsAir || it.type != _type || it.favorited != (pass == 1)) continue;
+			if (it == null || it.IsAir || it.type != _type || it.favorited != wantFav || (it.prefix > 0) != wantPrefixed) continue;
 			int n = Math.Min(left, it.stack);
 			int idx = Item.NewItem(p.GetSource_Misc("terrablind_trade"), at, 8, 8, _type, n);
 			// 联机客户端 NewItem 一律返回 400(Main.maxItems):那是客户端专门用来发 SyncItem 的临时格,服务器收到再分真格子。
@@ -1538,23 +1615,49 @@ public class GiveJob : ModSystem
 
 	internal static (int Status, string Body) Dispatch(string path, string payload)
 	{
-		string item = "", to = ""; int count = 0;
+		string item = "", to = ""; int count = 0; int slot = -1;
 		bool keepFav = false;
+		const string giveUsage = "POST /give {\"item\":\"木材\",\"count\":50,\"to\":\"队友名\",\"slot\":格号(可选),\"keep_favorited\":false}";
 		if (path == "/give")
 		{
-			try
+			if (!JsonReq.TryParse(payload, out var req, out var jerr))
+				return HttpParams.BadJson(jerr, payload);
+			var unknown = req.UnknownKeys("item", "name", "item_name", "count", "qty", "amount", "to", "who", "slot", "keep_favorited", "force");
+			if (unknown.Count > 0)
+				return JsonReq.UnknownKeysFail("give", unknown, giveUsage);
+
+			item = req.Str("item", "name", "item_name") ?? "";
+			to = req.Str("to", "who") ?? "";
+			if (req.Has("count", "qty", "amount"))
 			{
-				using var doc = JsonDocument.Parse(string.IsNullOrWhiteSpace(payload) ? "{}" : payload);
-				var o = doc.RootElement;
-				if (o.TryGetProperty("item", out var iv)) item = iv.ValueKind == JsonValueKind.Number ? iv.GetRawText() : iv.GetString() ?? "";
-				if (o.TryGetProperty("count", out var cv) && cv.ValueKind == JsonValueKind.Number) count = cv.GetInt32();
-				if (o.TryGetProperty("to", out var tv) && tv.ValueKind == JsonValueKind.String) to = tv.GetString() ?? "";
-				// 11-28:收藏格默认也给;{"keep_favorited":true} 不给收藏格;{"force":true} 一定给(压过 keep_favorited)
-				if (o.TryGetProperty("keep_favorited", out var kf) && kf.ValueKind == JsonValueKind.True) keepFav = true;
-				if (o.TryGetProperty("force", out var fv) && fv.ValueKind == JsonValueKind.True) keepFav = false;
+				int? cv = req.Int("count", "qty", "amount");
+				if (!cv.HasValue || cv.Value < 0)
+					return Day2Http.Fail("bad_params", 400, new { detail = "count/qty 必须为非负整数(0=全部)", usage = giveUsage, help = "GET /help?op=give" });
+				count = cv.Value;
 			}
-			catch (Exception e) { return Day2Http.Fail("bad_json", 400, e.Message); }
-			if (item.Length == 0) return Day2Http.Fail("bad_params", 400, "POST /give {\"item\":\"木材\",\"count\":50,\"to\":\"角色名(可省)\",\"keep_favorited\":false(true=收藏格不给)}");
+			if (req.Has("slot"))
+			{
+				int? sv = req.Int("slot");
+				if (!sv.HasValue || sv.Value < 0 || sv.Value >= 58)
+					return Day2Http.Fail("bad_params", 400, new { detail = "slot 必须为 0~57 的背包格号", usage = giveUsage, help = "GET /help?op=give" });
+				slot = sv.Value;
+			}
+			if (req.Has("keep_favorited"))
+			{
+				bool? kfVal = req.Bool("keep_favorited");
+				if (!kfVal.HasValue)
+					return Day2Http.Fail("bad_params", 400, new { detail = "keep_favorited 必须为布尔值 true 或 false", usage = giveUsage, help = "GET /help?op=give" });
+				keepFav = kfVal.Value;
+			}
+			if (req.Has("force"))
+			{
+				bool? fVal = req.Bool("force");
+				if (!fVal.HasValue)
+					return Day2Http.Fail("bad_params", 400, new { detail = "force 必须为布尔值 true 或 false", usage = giveUsage, help = "GET /help?op=give" });
+				if (fVal.Value) keepFav = false;
+			}
+			if (item.Length == 0 && slot < 0)
+				return Day2Http.Fail("bad_params", 400, new { detail = "缺少 item(或 slot)", usage = giveUsage, help = "GET /help?op=give" });
 		}
 		bool ok = HttpServerSystem.OnMain(() =>
 		{
@@ -1572,13 +1675,13 @@ public class GiveJob : ModSystem
 			if (IsRunning || _queue.Count > 0)
 			{
 				string now = IsRunning ? $"正在给 {(_mate >= 0 && Main.player[_mate] != null ? Main.player[_mate].name : "队友")} {_itemName} x{_count}" : "上一单刚结束,队里还有";
-				return Enqueue(item, count, to, keepFav, out string qwhy, out int pos)
+				return Enqueue(item, count, to, keepFav, out string qwhy, out int pos, slot)
 					? (200, "{\"accepted\":true,\"queued\":true,\"position\":" + pos + ",\"note\":\"" + HttpServerSystem.JsonEscPublic(
 						$"{now},这一单排在第 {pos} 个,前面的给完自动接着给(不会顶掉前面的)。每单结束各推一条 task_done(task=give);/give_status 的 queue 看还排着哪些,/give_stop 连排队的一起取消")
 						+ "\",\"status\":" + StatusJson() + "}")
 					: (409, "{\"accepted\":false,\"reason\":\"" + HttpServerSystem.JsonEscPublic(qwhy) + "\"}");
 			}
-			return Start(item, count, to, out string why, keepFav)
+			return Start(item, count, to, out string why, keepFav, slot: slot)
 				? (200, "{\"accepted\":true,\"to\":\"" + HttpServerSystem.JsonEscPublic(_mate >= 0 && Main.player[_mate] != null ? Main.player[_mate].name : "") + "\",\"picked\":\"" + HttpServerSystem.JsonEscPublic(PickNote)
 					+ "\",\"note\":\"poll /give_status,结束有 task_done(task=give)。连发多个 /give 会排队按顺序给\",\"status\":" + StatusJson() + "}")
 				: (409, "{\"accepted\":false,\"reason\":\"" + HttpServerSystem.JsonEscPublic(why) + "\"}");
